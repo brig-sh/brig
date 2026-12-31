@@ -127,6 +127,15 @@ type unhealthyRuntime struct {
 
 func (r *unhealthyRuntime) Running(string) (bool, error) { return r.running, nil }
 func (r *unhealthyRuntime) Probe(runtime.ExecSpec) bool  { return r.healthy }
+
+// A guest that does not answer answers no exec either. An empty answer would
+// be one: it is what a guest with no stale mount says of its mounts.
+func (r *unhealthyRuntime) Output(spec runtime.ExecSpec) (string, error) {
+	if !r.healthy {
+		return "", errors.New("the guest agent did not answer")
+	}
+	return r.relayRuntime.Output(spec)
+}
 func (r *unhealthyRuntime) Stop(string) error {
 	r.stops++
 	r.running, r.healthy = false, true

@@ -82,7 +82,6 @@ subcommands complete, and so do the names they take.
 | `policy attach` | Policies |
 | `agent edit`, `agent rm` | The agents that have their own file |
 | `--network` | Its three postures |
-| `--home` | Directories |
 
 ### Never offered
 

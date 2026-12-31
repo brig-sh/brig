@@ -533,7 +533,9 @@ func TestRunTargetCorruptApprovalsApproveNothing(t *testing.T) {
 	if got, _ := os.ReadFile(approvalsPath()); string(got) != string(corrupt) {
 		t.Errorf("approvals.json was written over: %s", got)
 	}
-	if len(rt.runs) != 2 {
+	// The approved run found the sandbox of the first one up, with the
+	// mounts this run asks for, and attached to it.
+	if len(rt.runs) != 1 {
 		t.Errorf("booted %d times", len(rt.runs))
 	}
 }
@@ -555,8 +557,9 @@ func TestRunTargetRefusesTheStateDirectoryInTheProject(t *testing.T) {
 }
 
 // A sandbox booted with another configuration is not started again with
-// this one. --recreate boots it again on the same guest home, and the entry
-// stands.
+// this one. --recreate boots it again with the same kept files, and the entry
+// stands. The profile keeps nothing, so the boot shares the project alone and
+// no host directory as the home.
 func TestRunTargetRecreatesOnlyWhenAsked(t *testing.T) {
 	rt := runHost(t, nil)
 	root, _ := os.Getwd()
@@ -586,8 +589,8 @@ func TestRunTargetRecreatesOnlyWhenAsked(t *testing.T) {
 	if !ok || after.Home != before.Home || after.ConfigDigest == before.ConfigDigest {
 		t.Errorf("after --recreate the entry is %+v (ok %v), was %+v", after, ok, before)
 	}
-	if len(rt.runs) != 2 || rt.runs[1].Shares[0].Host != before.Home {
-		t.Errorf("booted %d times, home %v", len(rt.runs), rt.runs[len(rt.runs)-1].Shares)
+	if len(rt.runs) != 2 || len(rt.runs[1].Shares) != 1 || rt.runs[1].Shares[0].Host != root {
+		t.Errorf("booted %d times, shares %v", len(rt.runs), rt.runs[len(rt.runs)-1].Shares)
 	}
 }
 

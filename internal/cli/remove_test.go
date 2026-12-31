@@ -195,13 +195,29 @@ func TestRemoveAllLeavesOtherSandboxesAlone(t *testing.T) {
 	}
 }
 
-// `brig rm <ref> --dry-run` names the one sandbox it would remove and its
-// workspace, and removes nothing. The preview is the output and goes to
-// stdout; the workspace sentence is a notice and goes to stderr, the same
-// split the real removal and `rm --all --dry-run` make.
+// oldHome plants the guest home an older brig mounted for sandbox by default,
+// <state>/homes/<sandbox>, with a file in it, and returns it. rm leaves it.
+func oldHome(t *testing.T, sandbox string) string {
+	t.Helper()
+	home := filepath.Join(os.Getenv("BRIG_STATE_DIR"), "homes", sandbox)
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "work"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return home
+}
+
+// `brig rm <ref> --dry-run` names the one sandbox it would remove and the
+// guest home an older brig mounted for it, and removes nothing. The preview
+// is the output and goes to stdout; the sentence about the home is a notice
+// and goes to stderr, the same split the real removal and `rm --all
+// --dry-run` make.
 func TestRemoveRefDryRun(t *testing.T) {
 	rt := twoSandboxes()
 	removeHost(t, rt)
+	home := oldHome(t, "brig-faker-refactor")
 	var out string
 	var err error
 	stderr := captureStderr(t, func() {
@@ -219,8 +235,8 @@ func TestRemoveRefDryRun(t *testing.T) {
 	if strings.Contains(out, "stays on the host") {
 		t.Errorf("the workspace notice is on stdout, want stderr:\n%s", out)
 	}
-	if !strings.Contains(stderr, "stays on the host") || !strings.Contains(stderr, os.Getenv("BRIG_WORKSPACE")) {
-		t.Errorf("the workspace is not named on stderr:\n%s", stderr)
+	if !strings.Contains(stderr, "stays on the host") || !strings.Contains(stderr, home) {
+		t.Errorf("the old home is not named on stderr:\n%s", stderr)
 	}
 }
 
@@ -264,10 +280,13 @@ func TestRemoveRefRefusesYes(t *testing.T) {
 	}
 }
 
-// After removing one sandbox, rm says the workspace is still there, and where.
+// After removing one sandbox, rm says the guest home an older brig mounted
+// for it is still there, and where. Nothing mounts it now, and rm deletes
+// only what this release keeps, so the files in it are untouched.
 func TestRemoveRefSaysTheWorkspaceStays(t *testing.T) {
 	rt := twoSandboxes()
 	removeHost(t, rt)
+	home := oldHome(t, "brig-faker")
 	var err error
 	stderr := captureStderr(t, func() {
 		_, err = captureStdout(t, func() error { return run([]string{"rm", "faker"}) })
@@ -278,8 +297,11 @@ func TestRemoveRefSaysTheWorkspaceStays(t *testing.T) {
 	if len(rt.removed) != 1 || rt.removed[0] != "brig-faker" {
 		t.Errorf("removed %v, want brig-faker", rt.removed)
 	}
-	if !strings.Contains(stderr, "stays on the host") || !strings.Contains(stderr, os.Getenv("BRIG_WORKSPACE")) {
-		t.Errorf("rm did not say where the workspace is:\n%s", stderr)
+	if !strings.Contains(stderr, "stays on the host") || !strings.Contains(stderr, home) {
+		t.Errorf("rm did not say where the old home is:\n%s", stderr)
+	}
+	if _, err := os.Stat(filepath.Join(home, "work")); err != nil {
+		t.Errorf("rm deleted a guest home an older brig mounted: %v", err)
 	}
 }
 

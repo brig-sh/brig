@@ -32,7 +32,10 @@ export HULL_TELEMETRY_DISABLED=1
 unset VISUAL
 export STUB_LOG="$WORK/argv.log"
 export STUB_STATE="$WORK/instance"
-WS="$WORK/ws"
+# The persist directory of the claude-code sandbox: the one host directory,
+# besides a project, that a run shares with the guest. It holds the paths the
+# profile keeps across boots. The guest home is in the guest.
+WS="$WORK/state/persist/brig-claude-code"
 
 # The guest home the claude-code profile mounts the workspace at, spelled once
 # because six assertions below check it. It follows that profile's guestHome:
@@ -111,17 +114,19 @@ case "$verb" in
     # Remember the instance name and the shared directory the way a real
     # runtime binds them at boot.
     #
-    # Every share is logged, and the FIRST one is the home: brig puts the
-    # workspace first and a project after it, and it is the home the marker is
-    # read back out of below.
+    # Every share is logged, and each is a mount point in the guest from
+    # boot. The one at /brig/persist is the sandbox's persist directory: the
+    # marker is read back out of it below. No share is the guest home.
     name=""; share=""
     : > "$STUB_STATE.shares"
+    : > "$STUB_STATE.mounts"
     while [ $# -gt 0 ]; do
       case "$1" in
         --name) name="$2"; shift 2 ;;
         --shared-dir)
           printf '%s\n' "$2" >> "$STUB_STATE.shares"
-          [ -z "$share" ] && share="$2"
+          printf '1 1 0:2 / %s rw - fuseblk\n' "${2#*:}" >> "$STUB_STATE.mounts"
+          [ "${2#*:}" = /brig/persist ] && share="$2"
           shift 2 ;;
         *) shift ;;
       esac
@@ -176,11 +181,28 @@ case "$verb" in
       esac
       exit 0
     fi
-    # The workspace marker is read through `sh -c 'cat -- "$1" 2>/dev/null || :'`,
-    # so a guest whose home has no marker answers with nothing rather than
-    # failing. Read it from the share this sandbox booted with.
-    if [ "$1" = sh ] && [ "${3:-}" = 'cat -- "$1" 2>/dev/null || :' ]; then
-      cat "$(cat "$STUB_STATE.share")/.brig-workspace" 2>/dev/null || :
+    # The marker of the persist directory is read through a script that ends
+    # `[ -z "$1" ] || cat -- "$1" 2>/dev/null || :`, so a guest with no marker
+    # answers with nothing rather than failing, and a profile that keeps
+    # nothing passes no marker path and is asked for none. Read it from the
+    # share this sandbox booted with. STUB_HOME_MOUNTED answers as a sandbox
+    # an older brig booted, whose home is a mount point.
+    if [ "$1" = sh ] && case "${3:-}" in *'[ -z "$1" ] || cat -- "$1" 2>/dev/null || :') true ;; *) false ;; esac; then
+      [ -n "${STUB_HOME_MOUNTED:-}" ] && echo home-mounted
+      [ -n "${5:-}" ] && [ -s "$STUB_STATE.share" ] && cat "$(cat "$STUB_STATE.share")/.brig-workspace" 2>/dev/null
+      exit 0
+    fi
+    # What brig writes into the guest home with an exec of its own: the home
+    # itself, the git files, a seed. And its look for an identity the image
+    # ships, which finds none. None of them is the agent, so none is logged
+    # as one or takes the agent's exit status.
+    if [ "$1" = sh ] && case "${3:-}" in
+        '[ -d "$1" ] || mkdir -p -- "$1"'|*.brig-new*|*.brig-seed*|*brig-identity-checked*) true ;; *) false ;; esac; then
+      case "$3" in
+        *.brig-new*) printf 'git-files:%s\n' "${5:-}" >> "$STUB_LOG" ;;
+        *brig-identity-checked*) echo brig-identity-checked ;;
+      esac
+      cat > /dev/null 2>&1 < /dev/null || :
       exit 0
     fi
     # The plugin installer, which says how it went in its last line.
@@ -318,7 +340,6 @@ go build -o "$WORK/brig" ./cmd/brig || { echo "build failed"; exit 1; }
 
 export BRIG_RUNTIME=hull
 export BRIG_RUNTIME_BIN="$WORK/hull"
-export BRIG_WORKSPACE="$WS"
 export BRIG_READY_TIMEOUT=5
 # brig remembers which workspace each sandbox was started with, in a file under
 # its state directory. Scratch, like the profile directory: the test creates and
@@ -421,8 +442,11 @@ shared_dir() {
     '/^argv: run / && index($0 " ", want) { found = 1 } END { exit !found }' "$STUB_LOG"
 }
 
-shared_dir "$WS:$GUEST_HOME" \
-  && ok "the workspace is mounted as the guest home" || bad "workspace is mounted as the guest home"
+shared_dir "$WS:/brig/persist" \
+  && ok "the persist directory is shared at /brig/persist" || bad "the persist directory is shared at /brig/persist"
+grep '^argv: run ' "$STUB_LOG" | grep -q -- ":$GUEST_HOME\( \|\$\)" \
+  && bad "a host directory is shared as the guest home -- got: $(grep '^argv: run' "$STUB_LOG")" \
+  || ok "no host directory is shared as the guest home"
 grep -q -- '-- claude -p hi' "$STUB_LOG" \
   && ok "agent arguments pass through" || bad "agent arguments pass through"
 
@@ -445,8 +469,11 @@ CLAUDE_CODE_OAUTH_TOKEN=env-token-secret GH_TOKEN=gh-secret \
 grep -q '^SANDBOX .*brig-claude-code' "$WORK/env.err" \
   && ok "--verbose prints the execution envelope" \
   || bad "--verbose prints the execution envelope: $(cat "$WORK/env.err")"
-grep -q '^WORKSPACE ' "$WORK/env.err" \
-  && ok "the envelope names the workspace" || bad "the envelope names the workspace"
+grep -q "^HOME  *$GUEST_HOME (in the sandbox" "$WORK/env.err" \
+  && ok "the envelope says the home is in the sandbox" || bad "the envelope says the home is in the sandbox"
+grep -q "^KEPT  *$WS (read-write): ~/.claude/.claude.json" "$WORK/env.err" \
+  && ok "the envelope names the persist directory and the paths kept in it" \
+  || bad "the envelope names the persist directory and the paths kept in it -- got: $(cat "$WORK/env.err")"
 # What the sandbox stands on, not only what drives it. The stub is a hull
 # stand-in and BRIG_HYPERVISOR is pinned to vz above, so the row names that
 # backend; which containerd shim maps to which boundary is settled in the
@@ -516,9 +543,9 @@ rc=$?
 shared_dir "$PROJ:/work/myproject" \
   && ok "the project is mounted at /work/<basename>" \
   || bad "the project is mounted at /work/<basename> -- got: $(grep '^argv: run' "$STUB_LOG")"
-grep -q -- "--shared-dir $WS:$GUEST_HOME" "$STUB_LOG" \
-  && ok "the home share is unchanged by a project" \
-  || bad "the home share is unchanged by a project -- got: $(grep '^argv: run' "$STUB_LOG")"
+grep -q -- "--shared-dir $WS:/brig/persist" "$STUB_LOG" \
+  && ok "the persist share is unchanged by a project" \
+  || bad "the persist share is unchanged by a project -- got: $(grep '^argv: run' "$STUB_LOG")"
 grep -q -- '--cwd /work/myproject' "$STUB_LOG" \
   && ok "the agent starts in the project" \
   || bad "the agent starts in the project -- got: $(grep '^argv: exec' "$STUB_LOG" | tail -1)"
@@ -756,19 +783,33 @@ grep -q "^PROJECT .*/work (in the sandbox's root filesystem, no host directory; 
 "$WORK/brig" rm --all -y > /dev/null 2>&1
 
 echo "== the home flag =="
-# --home is what sets the guest home. v0.5.0 removed -w and --workspace: after
-# the ref they are the agent's, and before it they are refused naming --home,
-# with nothing booted.
+# --home named a host directory to mount as the guest home, and is removed:
+# the home is in the sandbox. It is a usage error wherever it is on the line,
+# with nothing booted, and BRIG_WORKSPACE stops the run the same way. v0.5.0
+# removed -w and --workspace: before the ref they are refused, and name what a
+# line that wanted a host directory uses now.
 HOMEDIR="$WORK/named-home"
+for line in "run claude --home $HOMEDIR -d" "run --home $HOMEDIR claude -d"; do
+  : > "$STUB_LOG"
+  "$WORK/brig" $line > /dev/null 2> "$WORK/home.err"
+  rc=$?
+  [ "$rc" = 2 ] && ok "--home is a usage error ($line)" \
+    || bad "--home is a usage error ($line) -- got $rc: $(cat "$WORK/home.err")"
+  grep -q 'brig run <ref> <dir>' "$WORK/home.err" \
+    && ok "the --home refusal names a project as the way to keep work" \
+    || bad "the --home refusal names a project -- got: $(cat "$WORK/home.err")"
+  grep -q '^argv: run ' "$STUB_LOG" \
+    && bad "a line with --home booted a sandbox" || ok "a line with --home boots nothing"
+done
+[ -e "$HOMEDIR" ] && bad "a refused --home created $HOMEDIR" || ok "a refused --home creates no directory"
 : > "$STUB_LOG"
-env -u BRIG_WORKSPACE "$WORK/brig" run claude --home "$HOMEDIR" -d \
-  > /dev/null 2> "$WORK/home.err"
-grep -q -- "--shared-dir $HOMEDIR:$GUEST_HOME" "$STUB_LOG" \
-  && ok "--home is mounted as the guest home" \
-  || bad "--home is mounted as the guest home -- got: $(grep '^argv: run' "$STUB_LOG")"
-grep -q 'is now' "$WORK/home.err" \
-  && bad "--home printed a deprecation notice -- got: $(cat "$WORK/home.err")" \
-  || ok "--home prints no notice"
+BRIG_WORKSPACE="$HOMEDIR" "$WORK/brig" run claude -d > /dev/null 2> "$WORK/home.err"
+rc=$?
+if [ "$rc" != 0 ] && grep -q 'BRIG_WORKSPACE has been removed' "$WORK/home.err" && ! grep -q '^argv: run ' "$STUB_LOG"; then
+  ok "BRIG_WORKSPACE stops the run and boots nothing"
+else
+  bad "BRIG_WORKSPACE stops the run and boots nothing -- got $rc: $(cat "$WORK/home.err")"
+fi
 "$WORK/brig" rm --all -y > /dev/null 2>&1
 for spelling in -w --workspace; do
   : > "$STUB_LOG"
@@ -778,9 +819,9 @@ for spelling in -w --workspace; do
   [ "$rc" = 2 ] \
     && ok "$spelling before the ref is a usage error" \
     || bad "$spelling before the ref is a usage error -- got $rc: $(cat "$WORK/oldhome.err")"
-  grep -q "\`$spelling\` was removed; use \`--home\`" "$WORK/oldhome.err" \
-    && ok "$spelling names --home as its replacement" \
-    || bad "$spelling names --home -- got: $(cat "$WORK/oldhome.err")"
+  grep -q "\`$spelling\` was removed; use \`brig run <ref> <dir>\`" "$WORK/oldhome.err" \
+    && ok "$spelling names a project as its replacement" \
+    || bad "$spelling names a project as its replacement -- got: $(cat "$WORK/oldhome.err")"
   grep -q '^argv: run ' "$STUB_LOG" \
     && bad "$spelling before the ref booted a sandbox" \
     || ok "$spelling before the ref boots nothing"
@@ -2087,8 +2128,8 @@ grep '^argv: run ' "$STUB_LOG" | grep -q -- '--hostname' \
 echo "== named session =="
 : > "$STUB_LOG"
 STUB_HULL_HOSTNAME=1 "$WORK/brig" run claude@my-big-refactor -p hi > /dev/null 2>&1
-grep -q -- "--shared-dir $WS-my-big-refactor:$GUEST_HOME" "$STUB_LOG" \
-  && ok "a named session gets its own workspace" || bad "named session gets its own workspace"
+grep -q -- "--shared-dir $WS-my-big-refactor:/brig/persist" "$STUB_LOG" \
+  && ok "a named session gets its own persist directory" || bad "named session gets its own persist directory"
 grep -q -- '--name brig-claude-code-my-big-refactor' "$STUB_LOG" \
   && ok "a named session gets its own sandbox" || bad "named session gets its own sandbox"
 grep -Eq -- '--hostname claude-code-my-big-refactor-[0-9a-f]{8}( |$)' "$STUB_LOG" \
@@ -2197,14 +2238,15 @@ echo "== the slug migration =="
 # old guest is not. Say so, and name both directories so the old one can be
 # moved or deleted.
 "$WORK/brig" rm --all -y > /dev/null 2>&1
-mkdir -p "$WS-refactorin"
-"$WORK/brig" run claude@refactoring -d > /dev/null 2> "$WORK/moved.err"
-grep -q -- "nothing reads the old ones now: $WS-refactorin (brig-claude-code-refactorin)" "$WORK/moved.err" \
+OLDSLUG="$WORK/home/brig/claude-code"
+mkdir -p "$OLDSLUG-refactorin"
+HOME="$WORK/home" "$WORK/brig" run claude@refactoring -d > /dev/null 2> "$WORK/moved.err"
+grep -q -- "nothing reads the old home and sandbox now: $OLDSLUG-refactorin (brig-claude-code-refactorin)" "$WORK/moved.err" \
   && ok "the migration notice names the home that was left behind" \
   || bad "the notice does not name the old home -- got: $(cat "$WORK/moved.err")"
-grep -q -- "its new home and sandbox: $WS-refactoring (brig-claude-code-refactoring)" "$WORK/moved.err" \
-  && ok "the migration notice names the home in use now" \
-  || bad "the notice does not name the new home -- got: $(cat "$WORK/moved.err")"
+grep -q -- "its new sandbox: brig-claude-code-refactoring" "$WORK/moved.err" \
+  && ok "the migration notice names the sandbox in use now" \
+  || bad "the notice does not name the new sandbox -- got: $(cat "$WORK/moved.err")"
 
 # Nothing orphaned, nothing said. This name slugs differently than it used to,
 # but no directory was ever created under the old slug, so there is nothing for
@@ -2402,10 +2444,10 @@ esac
 out="$("$WORK/brig" rm claude 2>&1)"
 grep -q '^argv: rm brig-claude-code' "$STUB_LOG" \
   && ok "rm removes the sandbox" || bad "rm removes the sandbox"
-[ -d "$WS" ] && ok "rm leaves the workspace alone" || bad "rm deleted the workspace"
+[ ! -e "$WS" ] && ok "rm deletes the persist directory" || bad "rm left the persist directory at $WS"
 case "$out" in
-  *"guest home $WS stays on the host"*) ok "rm says where the workspace still is" ;;
-  *) bad "rm says where the workspace still is -- got: $out" ;;
+  *"removed claude and its kept files in $WS"*) ok "rm names the persist directory it deleted" ;;
+  *) bad "rm names the persist directory it deleted -- got: $out" ;;
 esac
 
 # A sandbox for `rm --all` to remove.
@@ -2416,39 +2458,51 @@ esac
 grep -q '^argv: rm brig-claude-code' "$STUB_LOG" \
   && ok "rm --all removes brig sandboxes" || bad "rm --all removes brig sandboxes"
 
-echo "== ephemeral guest home =="
-# Every other case runs with BRIG_WORKSPACE set. With it unset, brig creates the
-# guest home under its state directory, says so once, and rm deletes it. HOME
-# is scratch too: an older release's ~/brig/claude-code on the machine running
-# this would otherwise be picked up as the session's home.
-EPH="$BRIG_STATE_DIR/homes/brig-claude-code"
-mkdir -p "$WORK/home"
-out="$(env -u BRIG_WORKSPACE HOME="$WORK/home" "$WORK/brig" run claude -d 2>&1)"
+echo "== the guest home is in the sandbox =="
+# brig creates the persist directory under its state directory, says once
+# that the home goes when the sandbox stops, and rm deletes the directory. A
+# guest home an older release left under homes/ is never mounted and never
+# deleted: the first run and rm both say where it is.
+EPH="$BRIG_STATE_DIR/persist/brig-claude-code"
+OLDHOME="$BRIG_STATE_DIR/homes/brig-claude-code"
+mkdir -p "$WORK/home" "$OLDHOME"
+echo keep > "$OLDHOME/work.txt"
+: > "$STUB_LOG"
+out="$(HOME="$WORK/home" "$WORK/brig" run claude -d 2>&1)"
 case "$out" in
-  *"the guest home of claude-code is temporary"*) ok "a run with no --home says its home is ephemeral" ;;
-  *) bad "a run with no --home says its home is ephemeral -- got: $out" ;;
+  *"the guest home of claude-code is in the sandbox, and goes when it stops"*) ok "a new session says its home goes when the sandbox stops" ;;
+  *) bad "a new session says its home goes when the sandbox stops -- got: $out" ;;
 esac
-[ -d "$EPH" ] && ok "a run with no --home creates its home under the state dir" \
-  || bad "a run with no --home creates its home under the state dir"
-out="$(env -u BRIG_WORKSPACE HOME="$WORK/home" "$WORK/brig" rm claude 2>&1)"
 case "$out" in
-  *"removed claude and its guest home $EPH"*) ok "rm names the ephemeral home it deleted" ;;
-  *) bad "rm names the ephemeral home it deleted -- got: $out" ;;
+  *"the home an older release kept for it stays on the host: $OLDHOME"*) ok "the first run names the home an older release left" ;;
+  *) bad "the first run names the home an older release left -- got: $out" ;;
 esac
-[ ! -e "$EPH" ] && ok "rm deletes the ephemeral home" || bad "rm left the ephemeral home at $EPH"
-[ -d "$WS" ] && ok "rm leaves a named workspace alone" || bad "rm deleted the named workspace"
+grep '^argv: run ' "$STUB_LOG" | grep -q -- "$OLDHOME" \
+  && bad "the home an older release left was shared with the guest" \
+  || ok "the home an older release left is not shared with the guest"
+[ -d "$EPH" ] && ok "a run creates its persist directory under the state dir" \
+  || bad "a run creates its persist directory under the state dir"
+out="$(HOME="$WORK/home" "$WORK/brig" rm claude 2>&1)"
+case "$out" in
+  *"removed claude and its kept files in $EPH"*) ok "rm names the persist directory it deleted" ;;
+  *) bad "rm names the persist directory it deleted -- got: $out" ;;
+esac
+[ ! -e "$EPH" ] && ok "rm deletes the persist directory" || bad "rm left the persist directory at $EPH"
+case "$out" in
+  *"the guest home $OLDHOME, which an older brig mounted, stays on the host"*) ok "rm says the home an older release left stays" ;;
+  *) bad "rm says the home an older release left stays -- got: $out" ;;
+esac
+[ -f "$OLDHOME/work.txt" ] && ok "rm leaves the home an older release left alone" \
+  || bad "rm deleted the home an older release left"
+rm -rf "$OLDHOME"
 
 # A first boot that fails records no session, so rm finds nothing to remove.
-# The home brig created for it goes with the failure. A --home it created stays.
-env -u BRIG_WORKSPACE HOME="$WORK/home" STUB_RUN_FAIL=1 \
+# The persist directory brig created for it goes with the failure.
+HOME="$WORK/home" STUB_RUN_FAIL=1 \
   "$WORK/brig" run claude -d > "$WORK/failboot.out" 2>&1 \
   && bad "a boot the runtime refused exited 0"
-[ ! -e "$EPH" ] && ok "a failed first boot deletes the home it created" \
-  || bad "a failed first boot left its home at $EPH: $(cat "$WORK/failboot.out")"
-env -u BRIG_WORKSPACE HOME="$WORK/home" STUB_RUN_FAIL=1 \
-  "$WORK/brig" run claude --home "$WORK/failhome" -d > /dev/null 2>&1
-[ -f "$WORK/failhome/.brig-workspace" ] && ok "a failed boot keeps a --home it created" \
-  || bad "a failed boot deleted the --home $WORK/failhome"
+[ ! -e "$EPH" ] && ok "a failed first boot deletes the persist directory it created" \
+  || bad "a failed first boot left its persist directory at $EPH: $(cat "$WORK/failboot.out")"
 
 echo "== rm and logs with no sandbox =="
 # Nothing holds the name now, so rm and logs name a sandbox that resolves to
@@ -2507,40 +2561,33 @@ grep -q '^NETWORK .*shared' "$WORK/lost.out" && grep -q -- '--net shared' "$STUB
 "$WORK/brig" rm vz-lost > /dev/null 2>&1
 rm -f "$BRIG_PROFILE_DIR/vz-lost.yaml"
 
-echo "== remembered workspace =="
-# A session created with --home used to be restarted by the next verb that left the
-# flag off: the workspace resolved back to the default, the running sandbox was
-# mounting something else, and that read as a stale share. The workspace
-# survives a restart because it is on the host; the guest's memory-only state
-# does not, an in-sandbox login included.
-#
-# BRIG_WORKSPACE is removed from the environment for these, because it is a
-# setting that names a directory and this is about the case where nothing does.
-RC="$WORK/ws-rc23"
-brig_bare() { env -u BRIG_WORKSPACE "$WORK/brig" "$@"; }
-brig_bare run claude@rc23 --home "$RC" -d > /dev/null 2>&1
+echo "== the session index =="
+# A verb that finds the session's sandbox up uses it. The persist directory is
+# named after the sandbox, so every verb resolves the same one, and nothing
+# reads as a stale share.
+RC="$BRIG_STATE_DIR/persist/brig-claude-code"
+brig_bare() { "$WORK/brig" "$@"; }
+brig_bare run claude@rc23 -d > /dev/null 2>&1
 : > "$STUB_LOG"
 brig_bare sh claude@rc23 -- uname -a > /dev/null 2>&1
 grep -q '^argv: run ' "$STUB_LOG" \
-  && bad "sh without --home restarted the session" \
-  || ok "sh without --home finds the workspace the session was created with"
+  && bad "a later sh restarted the session" \
+  || ok "a later sh finds the session's sandbox and does not restart it"
 
-# The listing says what the sandbox is mounting, so the remembered directory
-# wins there over the one the sandbox name would derive -- and over the
-# BRIG_WORKSPACE this shell is carrying, which names neither.
+# The listing names the directory of the files brig keeps for the sandbox.
 listing="$("$WORK/brig" ls 2>/dev/null)"
 case "$listing" in
-  *"$RC-rc23"*) ok "ls names the workspace the session was created with" ;;
-  *) bad "ls names the workspace the session was created with -- got: $listing" ;;
+  *"$RC-rc23"*) ok "ls names the persist directory of the session" ;;
+  *) bad "ls names the persist directory of the session -- got: $listing" ;;
 esac
 
-# An explicit directory is a request rather than a guess, so it still wins and
-# still restarts: a share cannot be moved on a live guest.
+# A sandbox an older brig booted has a host directory mounted as its home.
+# The guest says so, and the next command restarts it without that share.
 : > "$STUB_LOG"
-brig_bare sh claude@rc23 --home "$WORK/ws-other" -- uname -a > /dev/null 2>&1
-grep -q '^argv: run ' "$STUB_LOG" \
-  && ok "a --home naming a different directory still restarts the sandbox" \
-  || bad "a --home naming a different directory still restarts the sandbox"
+STUB_HOME_MOUNTED=1 brig_bare sh claude@rc23 -- uname -a > /dev/null 2> "$WORK/oldboot.err"
+grep -q '^argv: run ' "$STUB_LOG" && grep -q 'booted by an older brig' "$WORK/oldboot.err" \
+  && ok "a sandbox with its home mounted from the host is restarted, and the run says why" \
+  || bad "a sandbox with its home mounted from the host is restarted -- got: $(cat "$WORK/oldboot.err")"
 
 # The index is keyed by the ref, so a session started under one spelling of the
 # profile is the entry the other spelling reads -- claude and claude-code are
@@ -2552,15 +2599,15 @@ grep -q '"claude-code@rc23"' "$BRIG_STATE_DIR/sessions.json" \
 : > "$STUB_LOG"
 brig_bare sh claude-code@rc23 -- uname -a > /dev/null 2>&1
 grep -q '^argv: run ' "$STUB_LOG" \
-  && bad "the alias did not find the session's workspace" \
-  || ok "the alias finds the workspace the session was created with"
+  && bad "the alias did not find the session" \
+  || ok "the alias finds the session the other spelling started"
 
 brig_bare rm claude@rc23 > /dev/null 2>&1
 grep -q 'brig-claude-code-rc23' "$BRIG_STATE_DIR/sessions.json" \
   && bad "rm left the sandbox in the session index" \
   || ok "rm drops the remembered workspace"
 
-brig_bare run claude@rc23 --home "$RC" -d > /dev/null 2>&1
+brig_bare run claude@rc23 -d > /dev/null 2>&1
 "$WORK/brig" rm --all -y > /dev/null 2>&1
 grep -q 'brig-claude-code-rc23' "$BRIG_STATE_DIR/sessions.json" \
   && bad "rm --all left a sandbox in the session index" \
@@ -2570,7 +2617,7 @@ grep -q 'brig-claude-code-rc23' "$BRIG_STATE_DIR/sessions.json" \
 # spelling for a session that has no label, rather than a trailing '@' or an
 # invented default one, either of which would be a key no ref types.
 rm -f "$BRIG_STATE_DIR/sessions.json"
-brig_bare run claude --home "$WORK/ws-bare" -d > /dev/null 2>&1
+brig_bare run claude -d > /dev/null 2>&1
 grep -q '"claude-code":' "$BRIG_STATE_DIR/sessions.json" \
   && ok "an unlabelled session is filed under the bare agent name" \
   || bad "the unlabelled session is not keyed claude-code -- got: $(cat "$BRIG_STATE_DIR/sessions.json" 2>&1)"
@@ -2582,7 +2629,7 @@ grep -q 'claude-code@' "$BRIG_STATE_DIR/sessions.json" \
 # And the '@' form on the command line reaches the file: a session created as
 # claude@label is filed under that ref, key and value both.
 rm -f "$BRIG_STATE_DIR/sessions.json"
-brig_bare run claude@rc23ref --home "$WORK/ws-ref" -d > /dev/null 2>&1
+brig_bare run claude@rc23ref -d > /dev/null 2>&1
 grep -q '"claude-code@rc23ref":' "$BRIG_STATE_DIR/sessions.json" \
   && ok "a session created as a ref is filed under that ref" \
   || bad "the ref form is not keyed claude-code@rc23ref -- got: $(cat "$BRIG_STATE_DIR/sessions.json" 2>&1)"
@@ -2596,7 +2643,7 @@ grep -q '"sandbox": "brig-claude-code-rc23ref"' "$BRIG_STATE_DIR/sessions.json" 
 # separated the agent from its label. One restart per session in it, which is
 # what an absent entry has always cost.
 printf '{"brig-claude-code-rc23": "%s"}' "$WORK/ws-legacy" > "$BRIG_STATE_DIR/workspaces.json"
-brig_bare run claude@rc23 --home "$RC" -d > /dev/null 2>&1
+brig_bare run claude@rc23 -d > /dev/null 2>&1
 [ -e "$BRIG_STATE_DIR/workspaces.json" ] \
   && bad "the old sandbox-keyed index was left behind" \
   || ok "the old sandbox-keyed index is deleted on sight"
@@ -2631,8 +2678,8 @@ grep -q '^argv: rm ' "$STUB_LOG" \
 [ "$rc" = 0 ] && ok "rm --all --dry-run exits 0" || bad "rm --all --dry-run exits 0 -- got $rc"
 grep -q '^claude-code ' "$WORK/dry.out" \
   && ok "rm --all --dry-run lists the ref" || bad "rm --all --dry-run lists the ref -- got: $(cat "$WORK/dry.out")"
-grep -q 'named with --home and projects stay on the host' "$WORK/dry.err" \
-  && ok "rm --all --dry-run says workspaces stay" || bad "rm --all --dry-run says workspaces stay -- got: $(cat "$WORK/dry.err")"
+grep -q 'projects, and guest homes an older brig mounted, stay on the host' "$WORK/dry.err" \
+  && ok "rm --all --dry-run says what stays" || bad "rm --all --dry-run says what stays -- got: $(cat "$WORK/dry.err")"
 grep -q '^argv: rm ' "$STUB_LOG" \
   && bad "rm --all --dry-run removed a sandbox" || ok "rm --all --dry-run removes nothing"
 # The same preview for one sandbox.
@@ -2783,10 +2830,10 @@ echo "== hull on Linux: refusals and run line =="
 # the macOS hull and the section is skipped.
 if [ "$(uname -s)" = Linux ]; then
   lh="$WORK/lh"
-  mkdir -p "$lh/ws" "$lh/state" "$lh/gw" "$lh/policies"
+  mkdir -p "$lh/state" "$lh/gw" "$lh/policies"
   lh_brig() {
     STUB_HULL_VERSION='dev (go1.26.8, linux/amd64)' STUB_LOG="$lh/argv.log" STUB_STATE="$lh/sandbox" \
-      BRIG_WORKSPACE="$lh/ws" BRIG_STATE_DIR="$lh/state" BRIG_GATEWAY_DIR="$lh/gw" \
+      BRIG_STATE_DIR="$lh/state" BRIG_GATEWAY_DIR="$lh/gw" \
       BRIG_POLICY_DIR="$lh/policies" "$WORK/brig" "$@"
   }
 
@@ -2863,7 +2910,7 @@ YAML
   lh_brig policy attach lh-route claude-code > /dev/null 2>&1
   lh_stored() {
     STUB_HULL_VERSION='dev (go1.26.8, linux/amd64)' STUB_LOG="$lh/argv.log" STUB_STATE="$lh/sandbox" \
-      BRIG_WORKSPACE="$lh/ws" BRIG_STATE_DIR="$lh/state" BRIG_GATEWAY_DIR="$lh/gw" \
+      BRIG_STATE_DIR="$lh/state" BRIG_GATEWAY_DIR="$lh/gw" \
       BRIG_POLICY_DIR="$lh/policies" BRIG_BROKER_BIN="$WORK/brig-broker-helper" \
       BRIG_TEST_SECRETS=claude-credentials "$WORK/brig-stored" "$@"
   }
@@ -2944,15 +2991,15 @@ YAML
 
   # The command line of that run, as hull on Linux takes it: the network
   # is named and is the shared gateway, vz (a macOS backend) boots on the
-  # bundle's hvi, the kernel and initrd go as urunc annotations, the workspace
-  # is a share, and the guest stays up on sleep infinity. Nothing else of the
+  # bundle's hvi, the kernel and initrd go as urunc annotations, the persist
+  # directory is a share, and the guest stays up on sleep infinity. Nothing else of the
   # macOS line reaches it: no rootfs type or window. A forwarded credential
   # goes by name, and its value only through the environment, which is the
   # second promise. Read from the words: line, so each argument is matched
   # whole.
   words="$(grep '^words:\[run\]' "$lh/argv.log" | tail -1)"
   for want in '[--net][shared]' "[--gateway-sock][$lh_shared" '[--gateway-cidr][' \
-      '[--hypervisor][hvi]' '[--snapshotter][' "[--shared-dir][$lh/ws:" '[--env][GH_TOKEN]'; do
+      '[--hypervisor][hvi]' '[--snapshotter][' "[--shared-dir][$lh/state/persist/" '[--env][GH_TOKEN]'; do
     case "$words" in
       *"$want"*) ok "hull on Linux's run line carries $want" ;;
       *) bad "hull on Linux's run line carries $want -- got: $words" ;;
@@ -3235,12 +3282,10 @@ esac
 
 echo "== flags =="
 : > "$STUB_LOG"
-"$WORK/brig" run claude --image ghcr.io/me/img:latest --home "$WORK/other" --mem 8192 --cpus 2 -d \
+"$WORK/brig" run claude --image ghcr.io/me/img:latest --mem 8192 --cpus 2 -d \
   > /dev/null 2>&1
 grep -q -- '--mem 8192 --cpus 2' "$STUB_LOG" \
   && ok "--mem and --cpus reach the runtime" || bad "--mem and --cpus reach the runtime"
-grep -q -- "--shared-dir $WORK/other:$GUEST_HOME" "$STUB_LOG" \
-  && ok "--home overrides the workspace" || bad "--home overrides the workspace"
 grep -q 'ghcr.io/me/img:latest' "$STUB_LOG" \
   && ok "--image overrides the image" || bad "--image overrides the image"
 "$WORK/brig" rm --all -y > /dev/null 2>&1
@@ -3254,8 +3299,11 @@ echo "== ubuntu =="
 grep -qF -- '[--][bash][-lc]["$@"][bash][uname][-a]' "$STUB_LOG" \
   && ok "a shell profile runs the command in a shell" \
   || bad "a shell profile runs the command in a shell"
-grep -q -- ':/root/work' "$STUB_LOG" \
-  && ok "ubuntu mounts the workspace at /root/work" || bad "ubuntu mounts at /root/work"
+# ubuntu keeps nothing across boots and this run names no project, so the
+# guest gets no host directory at all.
+grep '^argv: run ' "$STUB_LOG" | grep -q -- '--shared-dir' \
+  && bad "ubuntu with no project was handed a host directory -- got: $(grep '^argv: run' "$STUB_LOG")" \
+  || ok "ubuntu with no project is handed no host directory"
 
 echo "== agents =="
 # YAML is the default spelling, and the header is what makes a printed agent a
@@ -3494,7 +3542,7 @@ EDITOR="$WORK/bin/fake-editor" "$WORK/brig" agent edit mytool > /dev/null 2>&1 \
   && ok "the copy edits under the name it was given" \
   || bad "the copy edits under the name it was given"
 : > "$STUB_LOG"
-"$WORK/brig" run mytool --home "$WORK/ws-mytool" -p hi > /dev/null 2>&1
+"$WORK/brig" run mytool -p hi > /dev/null 2>&1
 grep -q -- '--name brig-mytool' "$STUB_LOG" \
   && ok "the copy runs under the name it was given" \
   || bad "the copy runs under the name it was given"
@@ -4360,7 +4408,7 @@ esac
 # sandbox in a state file of its own.
 sb="$(cd "$proj" && "$WORK/brig" --json plan --target dev 2>/dev/null |
   sed -n 's/.*"sandbox": "\(brig--dev-[^"]*\)".*/\1/p' | head -n 1)"
-bf_home="$BRIG_STATE_DIR/homes/$sb"
+bf_home="$BRIG_STATE_DIR/persist/$sb"
 bf_inst="$WORK/bf-instance"
 mkdir -p "$bf_home" && : > "$bf_home/agent-state"
 printf '{"version": 1, "sessions": {"%s": {"root": "%s", "target": "dev", "home": "%s", "guestHome": "%s"}}}\n' \
@@ -4434,12 +4482,12 @@ case "$seen" in
 esac
 out="$(cd "$proj/sub" && STUB_STATE="$bf_inst" "$WORK/brig" rm --target dev 2>&1)"; rc=$?
 case "$rc:$out" in
-  "0:"*"removed target dev and its guest home $bf_home"*) ok "rm --target removes the session and its home" ;;
-  *) bad "rm --target removes the session and its home -- got $rc: $out" ;;
+  "0:"*"removed target dev and its kept files in $bf_home"*) ok "rm --target removes the session and its kept files" ;;
+  *) bad "rm --target removes the session and its kept files -- got $rc: $out" ;;
 esac
 grep -q "^argv: rm $sb\$" "$STUB_LOG" && [ ! -e "$bf_home" ] && ! grep -q "$sb" "$BRIG_STATE_DIR/projects.json" \
-  && ok "rm --target took the sandbox, the home and the entry" \
-  || bad "rm --target took the sandbox, the home and the entry -- $(cat "$BRIG_STATE_DIR/projects.json")"
+  && ok "rm --target took the sandbox, its kept files and the entry" \
+  || bad "rm --target took the sandbox, its kept files and the entry -- $(cat "$BRIG_STATE_DIR/projects.json")"
 out="$(cd "$proj/sub" && STUB_STATE="$bf_inst" "$WORK/brig" rm --target dev 2>&1)"; rc=$?
 case "$rc:$out" in
   "3:"*"no target dev in the project $proj"*) ok "rm --target of a session brig does not know exits 3 and names the project" ;;
@@ -4643,7 +4691,9 @@ case "$rc:$out" in
   *) bad "two routes that conflict stop the run before anything is asked -- got $rc: $out" ;;
 esac
 
-# Two checkouts of one Brigfile are two projects: two sandboxes, two homes.
+# Two checkouts of one Brigfile are two projects: two sandboxes, and so two
+# persist directories, which are named after the sandbox. The home of each is
+# in its own sandbox.
 mkdir -p "$WORK/bf-c4/.git" "$WORK/bf-c4/.brig"
 c4="$(cd "$WORK/bf-c4" && pwd -P)"
 cp "$c1/Brigfile" "$c4/Brigfile"; cp "$c1/.brig/"*.yaml "$c4/.brig/"
@@ -4651,12 +4701,13 @@ first="$(cd "$c1" && "${bf_c[@]}" plan --target dev 2>&1)"
 second="$(cd "$c4" && "${bf_c[@]}" plan --target dev 2>&1)"
 sb1="$(printf '%s\n' "$first" | sed -n 's/^SANDBOX  *//p')"
 sb2="$(printf '%s\n' "$second" | sed -n 's/^SANDBOX  *//p')"
-h1="$(printf '%s\n' "$first" | sed -n 's/^HOME  *\([^ ]*\).*/\1/p')"
-h2="$(printf '%s\n' "$second" | sed -n 's/^HOME  *\([^ ]*\).*/\1/p')"
-if [ -n "$sb1" ] && [ -n "$h1" ] && [ -n "$sb2" ] && [ -n "$h2" ] && [ "$sb1" != "$sb2" ] && [ "$h1" != "$h2" ]; then
-  ok "two checkouts of one Brigfile get different sandbox names and homes"
+h1="$(printf '%s\n' "$first" | sed -n 's/^HOME  *\(.*\)/\1/p')"
+h2="$(printf '%s\n' "$second" | sed -n 's/^HOME  *\(.*\)/\1/p')"
+if [ -n "$sb1" ] && [ -n "$sb2" ] && [ "$sb1" != "$sb2" ] &&
+  case "$h1$h2" in *"in the sandbox"*"in the sandbox"*) true ;; *) false ;; esac; then
+  ok "two checkouts of one Brigfile get different sandboxes, each with its home inside"
 else
-  bad "two checkouts of one Brigfile get different sandbox names and homes -- $sb1 $h1 / $sb2 $h2"
+  bad "two checkouts of one Brigfile get different sandboxes, each with its home inside -- $sb1 $h1 / $sb2 $h2"
 fi
 
 echo "== completion =="

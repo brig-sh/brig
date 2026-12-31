@@ -328,7 +328,6 @@ func newLeaseHost(t *testing.T) *leaseHost {
 		t.Fatal(err)
 	}
 	t.Setenv("BRIG_STATE_DIR", filepath.Join(dir, "state"))
-	t.Setenv("BRIG_WORKSPACE", filepath.Join(dir, "ws"))
 	t.Setenv("BRIG_POLICY_DIR", h.policies)
 	t.Setenv("BRIG_GATEWAY_DIR", filepath.Join(dir, "gateway"))
 	leases := hostlease.NewLeaseStore(filepath.Join(dir, "state"))

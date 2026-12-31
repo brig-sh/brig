@@ -73,15 +73,15 @@ func TestPlanOfAProfileIsPinned(t *testing.T) {
 	}
 }
 
-const pinnedPlanDigest = "sha256:316c791e024a9005c74dd0d147af8ea5273e5f4d47a7b849f8cd91995bc8431e"
+const pinnedPlanDigest = "sha256:c9993ae3eac7daaf5fa664ae8df429b8092861d9612f8786e47aee5df497ec04"
 
-const pinnedPlanJSON = `{"profile":"x","sandbox":"brig-x","runtime":{"available":false},"isolation":"unknown (no runtime, so brig cannot tell what a sandbox here would stand on)","home":{"host":"/home-dir","guest":"/home/x","mode":"read-write"},"project":{"host":"/real/p","guest":"/work/p","mode":"read-write"},"skills":[],"image":{"ref":"ghcr.io/brig-sh/x:1","pull":"missing"},"verify":{"mode":"warn","policy":"brig"},"network":"isolated (a network of this sandbox's own)","posture":"isolated","ports":[],"policies":["base","locked"],"noPolicy":false,"egress":{"default":"deny","allow":[{"host":"a.example"}],"deny":[]},"broker":{"transport":"brig.internal","routes":["plain"],"keptOnHost":["routed"],"modes":[],"unavailable":{"endpoint":"cannot enforce: there is no runtime here"}},"credentials":[{"name":"GH_TOKEN","delivery":"env","secret":"gh","required":true,"state":"unresolved","reason":"the secret gh is not in the store"},{"name":"SHELL_TOK","delivery":"env","required":false,"state":"unresolved","reason":"no source in the chain has a value"},{"name":".config/cred","delivery":"file","source":"secret","secret":"tok","required":true,"state":"resolved"}],"limits":{"mem":2048,"cpus":2},"digest":"sha256:316c791e024a9005c74dd0d147af8ea5273e5f4d47a7b849f8cd91995bc8431e"}`
+const pinnedPlanJSON = `{"profile":"x","sandbox":"brig-x","runtime":{"available":false},"isolation":"unknown (no runtime, so brig cannot tell what a sandbox here would stand on)","home":{"host":"","guest":"/home/x","mode":"sandbox"},"project":{"host":"/real/p","guest":"/work/p","mode":"read-write"},"skills":[],"image":{"ref":"ghcr.io/brig-sh/x:1","pull":"missing"},"verify":{"mode":"warn","policy":"brig"},"network":"isolated (a network of this sandbox's own)","posture":"isolated","ports":[],"policies":["base","locked"],"noPolicy":false,"egress":{"default":"deny","allow":[{"host":"a.example"}],"deny":[]},"broker":{"transport":"brig.internal","routes":["plain"],"keptOnHost":["routed"],"modes":[],"unavailable":{"endpoint":"cannot enforce: there is no runtime here"}},"credentials":[{"name":"GH_TOKEN","delivery":"env","secret":"gh","required":true,"state":"unresolved","reason":"the secret gh is not in the store"},{"name":"SHELL_TOK","delivery":"env","required":false,"state":"unresolved","reason":"no source in the chain has a value"},{"name":".config/cred","delivery":"file","source":"secret","secret":"tok","required":true,"state":"resolved"}],"limits":{"mem":2048,"cpus":2},"digest":"sha256:c9993ae3eac7daaf5fa664ae8df429b8092861d9612f8786e47aee5df497ec04"}`
 
 const pinnedPlanText = `PROFILE      x
 SANDBOX      brig-x
 RUNTIME      unavailable (no runtime on PATH)
 ISOLATION    unknown (no runtime, so brig cannot tell what a sandbox here would stand on)
-HOME         /home-dir (read-write, mounted at /home/x)
+HOME         /home/x (in the sandbox, goes when it stops)
 PROJECT      /real/p (read-write, mounted at /work/p)
 IMAGE        ghcr.io/brig-sh/x:1 (pull missing)
 VERIFY       warn, against brig's own trust policy
@@ -94,5 +94,5 @@ CREDENTIALS  GH_TOKEN (env) unresolved: the secret gh is not in the store (requi
              SHELL_TOK (env) unresolved: no source in the chain has a value
              .config/cred (file) from the secret tok
 LIMITS       2048 MB, 2 vCPUs
-DIGEST       sha256:316c791e024a9005c74dd0d147af8ea5273e5f4d47a7b849f8cd91995bc8431e
+DIGEST       sha256:c9993ae3eac7daaf5fa664ae8df429b8092861d9612f8786e47aee5df497ec04
 `

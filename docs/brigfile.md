@@ -160,7 +160,7 @@ repository. Read the plan before you run a target. The plan shows:
 
 `brig plan --target` takes the flags `--session`, `--image`, `--mem`,
 `--cpus`, `--network`, `--offline`, `--publish`, `--skills` and `--json`. It
-takes no profile and no project, and it refuses `--home` and `--no-project`.
+takes no profile and no project, and it refuses `--no-project`.
 [`brig plan`](cli.md#brig-plan) describes each row and field.
 
 ### Where each value comes from
@@ -186,8 +186,8 @@ For a target on a `file:` or `inline:` profile, only the global settings
 apply. A repository profile named `claude-code` does not read
 `BRIG_CLAUDE_CODE_IMAGE` or any other `BRIG_CLAUDE_CODE_*` setting.
 
-`BRIG_NAME` and `BRIG_WORKSPACE` do not apply to a target. Each session of a
-target has its own sandbox and its own guest home, named after the project,
+`BRIG_NAME` does not apply to a target. Each session of a target has its own
+sandbox, and so its own guest home. The sandbox is named after the project,
 the target and the session. The sandbox name of a target starts with
 `brig--`. See [Sessions of a target](#sessions-of-a-target).
 
@@ -245,8 +245,8 @@ agent. The project is the directory that holds the Brigfile, or the target's
 The line takes no profile and no project. A word before `--` that is not one
 of Brig's flags is a usage error. The line takes `--session`, `-f`,
 `--image`, `--mem`, `--cpus`, `--network`, `--offline`, `--publish`,
-`--skills`, `-d`, `--json`, `--approve` and `--recreate`. It refuses `--home`
-and `--no-project`.
+`--skills`, `-d`, `--json`, `--approve` and `--recreate`. It refuses
+`--no-project`.
 
 Before the run boots anything, it asks for your approval.
 
@@ -297,10 +297,11 @@ what it works on itself, and no directory of yours should change.
   agent inside it.
 - `/work` starts empty in Brig's images. An image that ships files in
   `/work` keeps them there.
-- The guest home is still a host directory, shared read-write. Code that
-  the agent runs can write there, and what it writes is still there in the
-  next session. Remove the session with `brig rm` before you reuse the
-  target for unrelated work.
+- The paths the profile keeps across boots are still on the host, shared
+  read-write. Code that the agent runs can write there, and what it writes
+  is still there at the next boot. Remove the session with `brig rm` before
+  you reuse the target for unrelated work. The rest of the guest home goes
+  when the sandbox stops.
 
 A change to `projectDir` changes what the guest reaches, so Brig asks for
 approval again and recreates the sandbox.
@@ -361,7 +362,8 @@ needs that is not in your store.
 - the memory and the vCPUs
 - the network that a flag or a setting asked for, and the network the
   sandbox gets
-- the guest home, the project, and the directories that `--skills` copies
+- the directory of the paths the profile keeps, the project, and the
+  directories that `--skills` copies
 - the `BRIG_*` settings that take effect, by name and value, such as
   `BRIG_FORWARD_ENV`, `BRIG_IMAGE` and `BRIG_ENV_ARGV`
 - each credential binding, and each host variable the run reads into the
@@ -440,11 +442,11 @@ A session name follows the rules of a label in a ref. It must already be its
 own slug: lowercase letters, digits, `.`, `-` and `_`. See
 [What a label can contain](sessions.md#what-a-label-can-contain).
 
-Each session has its own sandbox and its own guest home. Both are named after
-the project root, the target and the session, so two checkouts of one
-repository never share a session. The guest home is
-`~/.brig/homes/<sandbox name>`. Brig creates it and deletes it with the
-sandbox. The sandbox keeps running after the agent exits, so the next run is
+Each session has its own sandbox and its own guest home. The sandbox is named
+after the project root, the target and the session, so two checkouts of one
+repository never share a session. The guest home is in the sandbox. The paths
+the profile keeps across boots are in `~/.brig/persist/<sandbox name>`. Brig
+creates that directory and deletes it with the sandbox. The sandbox keeps running after the agent exits, so the next run is
 quick.
 
 `brig run <profile>` in the same checkout is not a session of a target. It
@@ -465,8 +467,8 @@ Brigfile is deleted, and after the target is gone from it.
 
 - `-f <path>` names the project: the directory of the path. The file does not
   have to exist.
-- `brig rm --target` removes the sandbox and its guest home, as
-  `brig rm <ref>` does for a guest home that Brig created. `--dry-run` works
+- `brig rm --target` removes the sandbox and the paths its profile keeps, as
+  `brig rm <ref>` does. `--dry-run` works
   as it does there.
 - If Brig has no record of the session and the runtime has no sandbox for
   it, the command exits `3`. The error names the project and the target.
@@ -547,12 +549,13 @@ does not change. `brig plan --target` then says so in a `NOTE` row.
 refuses, names what changed since your approval, and names two ways on:
 
 ```bash
-brig run --target dev --recreate   # boots the new configuration on the same guest home
-brig rm --target dev               # removes the session and its guest home
+brig run --target dev --recreate   # boots the new configuration
+brig rm --target dev               # removes the session and the paths its profile keeps
 ```
 
 `--recreate` asks for your approval of the new configuration first. Then it
-removes the sandbox and boots a new one. The guest home stays.
+removes the sandbox and boots a new one. The paths the profile keeps stay,
+and the rest of the guest home starts again from the image.
 
 ### The state directory
 
@@ -686,7 +689,7 @@ brig target ls -f ci/Brigfile.ci
 | [`brig plan --target`](cli.md#brig-plan) | Shows the permissions that a run of one target would get |
 | [`brig run --target`](cli.md#run-a-brigfile-target) | Runs a target, once you approve it |
 | [`brig stop --target`](cli.md#brig-stop) | Stops a session of a target |
-| [`brig rm --target`](cli.md#brig-rm) | Removes a session of a target, with its guest home |
+| [`brig rm --target`](cli.md#brig-rm) | Removes a session of a target, with the paths its profile keeps |
 
 The first three commands read files and write nothing, except the one file
 `brig init` creates. They start no sandbox, open no secret and need no

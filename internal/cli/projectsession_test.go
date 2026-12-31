@@ -93,7 +93,7 @@ func projectsHost(t *testing.T, rt runtime.Runtime) string {
 func seedProject(t *testing.T, rt *projectRuntime, root, target, session string) wrap.ProjectSession {
 	t.Helper()
 	id := wrap.ProjectIdentity(root, target, session, "")
-	home := filepath.Join(os.Getenv("BRIG_STATE_DIR"), "homes", id.Sandbox)
+	home := filepath.Join(os.Getenv("BRIG_STATE_DIR"), "persist", id.Sandbox)
 	writeGuestState(t, home)
 	ps := wrap.ProjectSession{Sandbox: id.Sandbox, Root: root, Target: target, Session: session,
 		Home: home, Brigfile: filepath.Join(root, brigfile.FileName)}
@@ -111,7 +111,7 @@ func seedProject(t *testing.T, rt *projectRuntime, root, target, session string)
 func seedProfile(t *testing.T, rt *projectRuntime) string {
 	t.Helper()
 	state := os.Getenv("BRIG_STATE_DIR")
-	home := filepath.Join(state, "homes", "brig-claude-code")
+	home := filepath.Join(state, "persist", "brig-claude-code")
 	writeGuestState(t, home)
 	index := `{"claude-code": {"home": "` + home + `", "sandbox": "brig-claude-code", "ephemeral": true, "runtime": "hull"}}`
 	if err := os.WriteFile(filepath.Join(state, "sessions.json"), []byte(index), 0o600); err != nil {
@@ -187,7 +187,7 @@ func TestStopAndRemoveATargetWithoutItsBrigfile(t *testing.T) {
 			if !slices.Equal(rt.removed, []string{fix.Sandbox}) {
 				t.Errorf("removed %q, want %s", rt.removed, fix.Sandbox)
 			}
-			if !strings.Contains(stderr, "removed session fix of target dev and its guest home "+fix.Home) {
+			if !strings.Contains(stderr, "removed session fix of target dev and its kept files in "+fix.Home) {
 				t.Errorf("rm said:\n%s", stderr)
 			}
 			if there(fix.Home) {
@@ -294,7 +294,7 @@ func mustList(t *testing.T, rt runtime.Runtime) []runtime.Instance {
 }
 
 // rm --target of a session the runtime reports missing forgets the session
-// and keeps the home, as rm of a ref does: hull reports a sandbox whose
+// and keeps its kept files, as rm of a ref does: hull reports a sandbox whose
 // metadata it cannot read as missing too.
 func TestRemoveATargetTheRuntimeLost(t *testing.T) {
 	rt := &projectRuntime{have: map[string]string{}}
@@ -308,7 +308,7 @@ func TestRemoveATargetTheRuntimeLost(t *testing.T) {
 		t.Fatal("the dry run forgot the session")
 	}
 	if !strings.Contains(err.Error(), "`brig rm --target dev` would forget its session") ||
-		!strings.Contains(stderr, "the guest home "+dev.Home+" stays") {
+		!strings.Contains(stderr, "its kept files in "+dev.Home+" stay") {
 		t.Errorf("dry run: %v\n%s", err, stderr)
 	}
 
@@ -318,7 +318,7 @@ func TestRemoveATargetTheRuntimeLost(t *testing.T) {
 		t.Error("the session is still recorded")
 	}
 	if !there(filepath.Join(dev.Home, "agent-state")) {
-		t.Error("rm deleted the home of a sandbox the runtime may still hold")
+		t.Error("rm deleted the kept files of a sandbox the runtime may still hold")
 	}
 	if len(rt.removed) != 0 {
 		t.Errorf("removed %q", rt.removed)
@@ -599,16 +599,21 @@ func TestStopAndRemoveRefuseAStateDirectoryInsideTheProject(t *testing.T) {
 	}
 }
 
-// --session names a session of the target with its own sandbox and home, and
-// the plan shows it.
+// --session names a session of the target with its own sandbox, and the plan
+// shows it. Its home is in that sandbox, so the plan names no host directory
+// for it.
 func TestPlanTargetSession(t *testing.T) {
 	root, _ := targetHost(t, map[string]string{brigfile.FileName: projectBrigfile,
 		".brig/tool.yaml": projectTool, ".brig/agent.yaml": projectAgentPolicy})
 	plain := planTargetJSON(t, "--target", "ci").Data
 	named := planTargetJSON(t, "--target", "ci", "--session", "fix").Data
 	want := wrap.ProjectIdentity(root, "ci", "fix", "")
-	if named.Sandbox != want.Sandbox || named.Sandbox == plain.Sandbox || named.Home.Host == plain.Home.Host {
-		t.Errorf("ci.fix plans %s %s, ci %s %s", named.Sandbox, named.Home.Host, plain.Sandbox, plain.Home.Host)
+	if named.Sandbox != want.Sandbox || named.Sandbox == plain.Sandbox {
+		t.Errorf("ci.fix plans %s, ci %s", named.Sandbox, plain.Sandbox)
+	}
+	if plain.Home.Host != "" || plain.Home.Mode != "sandbox" || named.Home != plain.Home {
+		t.Errorf("the plans name the homes %+v and %+v, want a directory in the sandbox and no host one",
+			plain.Home, named.Home)
 	}
 	if !strings.HasPrefix(named.Sandbox, "brig--ci.fix-") {
 		t.Errorf("the session is not in the sandbox name: %s", named.Sandbox)
@@ -628,7 +633,7 @@ func TestPlanTargetSaysTheConfigurationChanged(t *testing.T) {
 	}
 	id := wrap.ProjectIdentity(root, "ci", "", "")
 	ps := wrap.ProjectSession{Sandbox: id.Sandbox, Root: root, Target: "ci",
-		Home: filepath.Join(os.Getenv("BRIG_STATE_DIR"), "homes", id.Sandbox), ConfigDigest: "an older digest"}
+		Home: filepath.Join(os.Getenv("BRIG_STATE_DIR"), "persist", id.Sandbox), ConfigDigest: "an older digest"}
 	if err := wrap.RecordProject(ps); err != nil {
 		t.Fatal(err)
 	}

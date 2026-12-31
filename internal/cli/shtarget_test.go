@@ -161,7 +161,7 @@ func TestShATargetNeverBootsAStoppedSession(t *testing.T) {
 			target = "ci"
 		}
 		id := wrap.ProjectIdentity(root, target, s, "")
-		if there(filepath.Join(os.Getenv("BRIG_STATE_DIR"), "homes", id.Sandbox)) {
+		if there(filepath.Join(os.Getenv("BRIG_STATE_DIR"), "persist", id.Sandbox)) {
 			t.Errorf("a refused line made a home for %s", id.Sandbox)
 		}
 		if _, ok := wrap.LookupProject(id.Sandbox); ok {
@@ -188,7 +188,7 @@ func TestTheShellLineOfATarget(t *testing.T) {
 		{[]string{"sh", "--target", "dev", "--mem", "512", "--", "true"}, "--mem goes with"},
 		{[]string{"exec", "--target", "dev", "-d", "--", "true"}, "-d goes with"},
 		{[]string{"sh", "--target", "dev", "--approve", "abc", "--", "true"}, "--approve and --recreate"},
-		{[]string{"sh", "--target", "dev", "--home", "/tmp/x", "--", "true"}, "--home and --target"},
+		{[]string{"sh", "--target", "dev", "--home", "/tmp/x", "--", "true"}, "`--home` was removed"},
 		{[]string{"sh", "--target", "Dev", "--", "true"}, "is not a target name"},
 		{[]string{"sh", "--target", "dev", "--session", "Fix", "--", "true"}, "is not usable"},
 		{[]string{"sh", "--target", "dev", "--", "-c"}, "needs a script"},
@@ -323,7 +323,7 @@ func TestInfoOfATarget(t *testing.T) {
 	// The columns are padded to the widest label, so the words are compared.
 	flat := strings.Join(strings.Fields(out), " ")
 	for _, want := range []string{"TARGET dev", "SANDBOX " + dev.Sandbox, "STATE running",
-		root + " (mounted at " + guest + ")", dev.Home + " (mounted at /home/agent)", "PROFILE claude-code",
+		root + " (mounted at " + guest + ")", "HOME /home/agent (in the sandbox)", "KEPT " + dev.Home, "PROFILE claude-code",
 		"`brig plan --target dev`", "`brig sh --target dev` runs a command in it, and hands it no credential"} {
 		if !strings.Contains(flat, want) {
 			t.Errorf("info --target dev does not say %q:\n%s", want, out)

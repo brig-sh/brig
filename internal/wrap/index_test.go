@@ -102,62 +102,10 @@ func (r *removingRuntime) Remove(name string) error {
 	return nil
 }
 
-// The transcript in issue #72: a session created with --workspace, then a verb
-// that names none. Before the index, the second one resolved the default
-// ~/brig/<profile>-<name>, found the running sandbox mounting something else,
-// called that a stale share and restarted it -- discarding the guest's
-// memory-only state, an in-sandbox login included.
-func TestAWorkspaceGivenOnceIsFoundAgainWithoutTheFlag(t *testing.T) {
-	isolateState(t)
-	base := t.TempDir()
-	// --workspace names the base, and a named session suffixes its slug onto
-	// whatever the base is, so this is the directory the session actually gets.
-	ws := base + "-rc23test"
-
-	created := mustLoad(t, Options{Name: "rc23test", Workspace: base})
-	if created.Workspace != ws {
-		t.Fatalf("--workspace resolved to %q, want %q", created.Workspace, ws)
-	}
-	created.rememberSession()
-
-	next := mustLoad(t, Options{Name: "rc23test"})
-	if next.VMName != created.VMName {
-		t.Fatalf("the two invocations addressed different sandboxes: %q and %q",
-			created.VMName, next.VMName)
-	}
-	if next.Workspace != ws {
-		t.Errorf("a flagless verb resolved %q, want the workspace the session was "+
-			"created with (%q)", next.Workspace, ws)
-	}
-}
-
-// An explicit directory is a request, not a guess, so it still beats what was
-// recorded -- and still restarts the sandbox, because a share cannot be moved
-// on a live guest. Both spellings, since either one is the user saying it.
-func TestAnExplicitWorkspaceBeatsTheRememberedOne(t *testing.T) {
-	isolateState(t)
-	remembered, other := t.TempDir(), t.TempDir()
-
-	created := mustLoad(t, Options{Name: "rc23test", Workspace: remembered})
-	created.rememberSession()
-
-	byFlag := mustLoad(t, Options{Name: "rc23test", Workspace: other})
-	if want := other + "-rc23test"; byFlag.Workspace != want {
-		t.Errorf("--workspace resolved to %q, want %q", byFlag.Workspace, want)
-	}
-
-	// Either spelling names the base rather than the session's own directory,
-	// so the slug is suffixed onto it exactly as it is without an index.
-	t.Setenv("BRIG_WORKSPACE", other)
-	bySetting := mustLoad(t, Options{Name: "rc23test"})
-	if want := other + "-rc23test"; bySetting.Workspace != want {
-		t.Errorf("BRIG_WORKSPACE resolved to %q, want %q", bySetting.Workspace, want)
-	}
-}
-
-// An unnamed run records and reads back its own entry too: the default
-// workspace is one a flag can override just as well. Its ref has no label, so
-// it is filed under the bare agent name.
+// An unnamed run records its own entry too. Its ref has no label, so it is
+// filed under the bare agent name. A directory a caller named for one run is
+// not read back for the next: the caller names it every time, and a flagless
+// run takes brig's own.
 func TestTheUnnamedSandboxIsRememberedToo(t *testing.T) {
 	isolateState(t)
 	ws := t.TempDir()
@@ -171,8 +119,8 @@ func TestTheUnnamedSandboxIsRememberedToo(t *testing.T) {
 	if got := indexKeys(t); len(got) != 1 || got[0] != "claude-code" {
 		t.Errorf("the unnamed session is filed under %v, want [claude-code]", got)
 	}
-	if got := mustLoad(t, Options{}).Workspace; got != ws {
-		t.Errorf("a flagless verb resolved %q, want %q", got, ws)
+	if got := mustLoad(t, Options{}).Workspace; got == ws {
+		t.Errorf("a flagless verb resolved %q, which only the caller that named it owns", got)
 	}
 }
 
@@ -191,11 +139,8 @@ func TestABareAgentDoesNotCollideWithALabelledSession(t *testing.T) {
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Fatalf("the index is keyed %v, want %v", got, want)
 	}
-	if got := mustLoad(t, Options{}).Workspace; got != bare {
-		t.Errorf("the default session resolved %q, want %q", got, bare)
-	}
-	if got, want := mustLoad(t, Options{Name: "rc23test"}).Workspace, labelled+"-rc23test"; got != want {
-		t.Errorf("the labelled session resolved %q, want %q", got, want)
+	if a, b := mustLoad(t, Options{}).Workspace, mustLoad(t, Options{Name: "rc23test"}).Workspace; a == b {
+		t.Errorf("the default session and the labelled one both resolved %q", a)
 	}
 }
 
@@ -205,7 +150,6 @@ func TestABareAgentDoesNotCollideWithALabelledSession(t *testing.T) {
 func TestAnAliasFindsTheSameEntry(t *testing.T) {
 	isolateState(t)
 	base := t.TempDir()
-	ws := base + "-refactor"
 
 	mustLoadAs(t, "claude", Options{Name: "refactor", Workspace: base}).rememberSession()
 
@@ -214,10 +158,9 @@ func TestAnAliasFindsTheSameEntry(t *testing.T) {
 	if got := indexKeys(t); len(got) != 1 || got[0] != "claude-code@refactor" {
 		t.Fatalf("the index is keyed %v, want [claude-code@refactor]", got)
 	}
-	for _, agent := range []string{"claude", "claude-code"} {
-		if got := mustLoadAs(t, agent, Options{Name: "refactor"}).Workspace; got != ws {
-			t.Errorf("addressed as %s, a flagless verb resolved %q, want %q", agent, got, ws)
-		}
+	ws := mustLoadAs(t, "claude", Options{Name: "refactor"}).Workspace
+	if got := mustLoadAs(t, "claude-code", Options{Name: "refactor"}).Workspace; got != ws {
+		t.Errorf("the two spellings resolved %q and %q", ws, got)
 	}
 
 	// And recording again under the other spelling stays one entry, so the two
@@ -246,8 +189,8 @@ func TestTheKeyIsTheSlugAndNotTheNameAsTyped(t *testing.T) {
 	if got := indexKeys(t); len(got) != 1 || got[0] != "claude-code@rc23-test" {
 		t.Fatalf("the index is keyed %v, want [claude-code@rc23-test]", got)
 	}
-	if got, want := mustLoad(t, Options{Name: "RC23 Test"}).Workspace, base+"-rc23-test"; got != want {
-		t.Errorf("a flagless verb resolved %q, want %q", got, want)
+	if got, want := created.Workspace, base+"-rc23-test"; got != want {
+		t.Errorf("the named directory resolved %q, want %q", got, want)
 	}
 }
 

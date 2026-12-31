@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -32,6 +33,9 @@ type livenessRuntime struct {
 	removes int
 	// onRun, when set, runs at the start of each boot.
 	onRun func()
+	// guest, when set, answers every exec but the marker read: the mounts of
+	// a profile that keeps paths, which this machine cannot make.
+	guest *guestFake
 }
 
 func (r *livenessRuntime) Kind() string                 { return "hull" }
@@ -55,6 +59,19 @@ func (r *livenessRuntime) LogsHint(name string) string { return "hull logs " + n
 // marker brig put there, and one whose home went empty finds no marker, with
 // whatever the command does about that.
 func (r *livenessRuntime) Output(spec runtime.ExecSpec) (string, error) {
+	// What brig writes into the guest home, and what it asks about it, has
+	// no home on this machine to land in. The guest takes it as done.
+	if len(spec.Cmd) > 2 && spec.Cmd[0] == "sh" && homeScript(spec.Cmd[2]) {
+		return "", nil
+	}
+	// And its home holds no cloud identity.
+	if len(spec.Cmd) > 2 && spec.Cmd[0] == "sh" && spec.Cmd[2] == guestIdentityScript {
+		return identityChecked + "\n", nil
+	}
+	// A guest with volumes answers the mounts as guestFake does.
+	if r.guest != nil && !slices.Contains(spec.Cmd, markerReadScript) {
+		return r.guest.Output(spec)
+	}
 	argv := make([]string, len(spec.Cmd))
 	for i, arg := range spec.Cmd {
 		if strings.HasSuffix(arg, "/"+markerFile) {
@@ -81,8 +98,32 @@ func livenessConfig(t *testing.T, rt *livenessRuntime) *Config {
 		CPUs:      1,
 	})
 	c.Verify = verify.Off
+	// The case names the directory, as a caller that keeps its own does, so
+	// the run neither reaps it nor deletes it.
+	c.persistGiven = true
 	rt.workspace = ws
 	c.Runtime = rt
+	return c
+}
+
+// keptVolumes are the volumes of a profile that keeps one path across boots,
+// which is what gives a run a share of its persist directory.
+func keptVolumes() []profile.Volume {
+	return []profile.Volume{
+		{Kind: profile.VolumeTmpfs, Path: ".state"},
+		{Kind: profile.VolumeHostMount, Path: ".state/kept"},
+	}
+}
+
+// livenessKeptConfig is livenessConfig for a profile that keeps a path across
+// boots, so the run shares its persist directory and the guest has a marker
+// to read back. The mounts are answered by a guestFake.
+func livenessKeptConfig(t *testing.T, rt *livenessRuntime) *Config {
+	t.Helper()
+	c := livenessConfig(t, rt)
+	c.Profile.Volumes = keptVolumes()
+	rt.guest = newGuestFake()
+	rt.guest.sharePersist(".state/kept")
 	return c
 }
 

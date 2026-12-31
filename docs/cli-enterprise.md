@@ -899,7 +899,7 @@ The enrollment sends what `brig login` sends, with a new signing key of the
 host's own, and keeps the record only when the deployment answers `201`. A
 managed host's enrollment accepts containment: once it is enrolled, the Control
 Room may stop sandboxes on this host, remove them, which deletes each sandbox
-and the guest home Brig made for it, and revoke their credentials. It may also
+and the files Brig kept for it, and revoke their credentials. It may also
 create a sandbox on it, which boots under the deployment's sandbox policy, and
 run a command in a sandbox it created, with the environment values the command
 carries. A sandbox it creates gets the credentials its profile names, so the
@@ -1199,7 +1199,7 @@ line could not be written, a run for another deployment took the name since, or
 Brig remembers a session for the name that is not the Control Room's. When
 `boots.json` holds another boot time for the name, as when a `brig run` took the
 name meanwhile, or the runtime never reported a boot, the agent leaves the
-sandbox and its guest home as they are, deletes only its own record, and says so
+sandbox and the files kept for it as they are, deletes only its own record, and says so
 in the answer. A name already taken by a sandbox is refused: the agent does not
 take over or replace a sandbox it did not create. A stopped sandbox takes its
 name too, also one that the runtime's list leaves out, and when the runtime
@@ -1207,24 +1207,23 @@ cannot say whether there is one, nothing is started. The agent looks before it
 prepares the sandbox and again just before the start. A name that Brig records
 on another runtime, or in another containerd namespace or address than the
 agent's, is refused in the same way, at both looks, and nothing is started. So
-is a name that Brig remembers a session for, unless that session is on the guest
-home the agent keeps for the name and `boots.json` holds the boot in the agent's
-record, or no boot, for the name. Another boot there is a person's run that
-resumed that home, whose files stay. The answer says that the session is not the
-Control Room's, and neither the directory a person gave with `--workspace` nor
-the guest home of their run is mounted. A create is refused too while Brig
+is a name that Brig remembers a session for, unless that session is on the
+directory the agent keeps for the name and `boots.json` holds the boot in the
+agent's record, or no boot, for the name. The answer says that the session is
+not the Control Room's, and the files Brig keeps for a person's run of the name
+are not mounted. A create is refused too while Brig
 remembers a session of its `profile@name` under another sandbox name, as after a
 run with `BRIG_NAME`: starting it would replace what Brig remembers of that run.
 The answer does not give that sandbox name, and the agent's log on the host
 does. `brig rm` of that session, with the same `BRIG_NAME` if it had one, frees
-the name. The guest home of a created sandbox is a directory the agent makes for
-it, empty and with mode `0700`, beside its record. Do not keep your own files
-there. A remove from the Control Room deletes it with the sandbox, and a create
-of the same name starts on a new one. A `brig rm` on the host leaves it, as it
-leaves any guest home Brig did not choose itself. A person's `brig run` of the
-name can resume that home, and Brig tells their session from the agent's only by
-the boot in `boots.json`. Once no boot is there, a later create or remove of the
-name deletes the home with the files of that run. When their sandbox was removed
+the name. The guest home of a created sandbox is in the sandbox, as every guest
+home is, and goes when the sandbox stops. The paths its profile keeps across
+boots are in a directory the agent makes for the sandbox, empty and with mode
+`0700`, beside its record. Do not keep your own files there. A remove from the
+Control Room deletes it with the sandbox, and a create of the same name starts
+on a new one. A `brig rm` on the host leaves it: Brig deletes only the directory
+it made itself. A person's `brig run` of the name never mounts it, since that
+run keeps its files under `~/.brig/persist`. When their sandbox was removed
 with the runtime's own tool, `brig ls` drops both the session and the boot, and
 `brig rm --all` drops the boot and leaves the session, which then counts as the
 agent's. `brig rm` of the name drops both and leaves the home, whether it

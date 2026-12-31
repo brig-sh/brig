@@ -136,8 +136,8 @@ func TestRemovedFlagsAreRefusedBeforeTheRefAndTheAgentsAfterIt(t *testing.T) {
 		{[]string{"-n", "refactor", "claude"}, "-n", "<agent>@<label>"},
 		{[]string{"--name", "refactor", "claude"}, "--name", "<agent>@<label>"},
 		{[]string{"--name=refactor", "claude"}, "--name", "<agent>@<label>"},
-		{[]string{"-w", "/tmp/h", "claude"}, "-w", "--home"},
-		{[]string{"--workspace", "/tmp/h", "claude"}, "--workspace", "--home"},
+		{[]string{"-w", "/tmp/h", "claude"}, "-w", "brig run <ref> <dir>"},
+		{[]string{"--workspace", "/tmp/h", "claude"}, "--workspace", "brig run <ref> <dir>"},
 		{[]string{"-q", "claude"}, "brig <verb> <ref> -q", "brig -q <verb> <ref>"},
 		{[]string{"--quiet", "claude"}, "brig <verb> <ref> --quiet", "brig --quiet <verb> <ref>"},
 	} {
@@ -188,11 +188,11 @@ func TestRemovedFlagsAreRefusedBeforeTheRefAndTheAgentsAfterIt(t *testing.T) {
 	}
 	// The long spellings are current, so they say nothing.
 	warning := captureStderr(t, func() {
-		o, _, _, err := parse("run", []string{"claude", "--image", "img:1", "--mem", "8", "--memory", "9", "--home", "/h"})
+		o, _, _, err := parse("run", []string{"claude", "--image", "img:1", "--mem", "8", "--memory", "9"})
 		if err != nil {
 			t.Errorf("parse: %v", err)
 		}
-		if o.load.Image != "img:1" || o.load.Mem != 9 || o.load.Workspace != "/h" {
+		if o.load.Image != "img:1" || o.load.Mem != 9 {
 			t.Errorf("the current spellings did not land: %+v", o.load)
 		}
 	})

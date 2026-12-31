@@ -42,12 +42,16 @@ var duringPathWalk = func() {}
 // check after the open is what closes it.
 var betweenLstatAndOpen = func(name string) {}
 
-// workspaceRoot is the workspace opened once as an [os.Root]. Every host-side
-// read and write brig makes inside the workspace goes through it.
+// workspaceRoot is the sandbox's persist directory opened once as an
+// [os.Root]. Every host-side read and write brig makes inside it goes through
+// it. The type and its methods say workspace, the name the directory had when
+// it was the whole guest home.
 //
-// The workspace is the guest's home, mounted read-write, and brig writes into
-// it from the host on every invocation -- the marker, the onboarding seed, the
-// trust key. So its contents are the sandbox's to choose: plant a symlink
+// The directory holds the paths the profile keeps across boots. A profile
+// with one has it mounted read-write in the guest, and brig writes into it
+// from the host on every invocation -- the marker, and for a kept path the
+// onboarding seed, the trust key and the skills. So its contents are the
+// sandbox's to choose: plant a symlink
 // where brig writes next and brig, which runs as you and outside the sandbox,
 // follows it to a host path the guest could never reach. os.Root is the
 // control for exactly that, and the only one that holds: it resolves every
@@ -86,11 +90,12 @@ type pathSubject struct {
 }
 
 var workspaceSubject = pathSubject{
-	what: "the workspace",
-	leafWhy: "the workspace is mounted read-write as the sandbox's home, so brig will not " +
-		"write a guest's home through a link",
-	pathWhy: "the sandbox's home would be created somewhere other than where you asked for it",
-	remedy:  "Point --home (or BRIG_WORKSPACE) at the real directory",
+	what: "the directory of the files brig keeps for the sandbox",
+	leafWhy: "the sandbox can write that directory, so brig will not write the files " +
+		"it keeps there through a link",
+	pathWhy: "the files brig keeps for the sandbox would be created somewhere other than " +
+		"under its state directory",
+	remedy: "Remove the link, or point BRIG_STATE_DIR at the real directory",
 }
 
 // projectSubject is the same standard applied to the directory named on the

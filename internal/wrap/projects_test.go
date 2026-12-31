@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/runtime"
 )
 
@@ -207,22 +208,27 @@ func TestAMountMayNotReachTheGatewayDirectory(t *testing.T) {
 	if err := CheckProjectState(home); err != nil {
 		t.Errorf("CheckProjectState of a project holding the gateway directory: %v", err)
 	}
+	// The persist directory is mounted only for a profile that keeps a path,
+	// so only such a run is held to the refusal for it.
+	kept := profile.Profile{Volumes: keptVolumes()}
 	for name, c := range map[string]*Config{
-		"a guest home holding the gateway directory": {Workspace: home},
-		"a project holding the gateway directory":    {Workspace: filepath.Join(base, "w"), Project: home, ProjectReal: home},
-		"a guest home that is the gateway directory": {Workspace: gw},
-		"a guest home inside the egress directory":   {Workspace: filepath.Join(gw, "egress", "x")},
-		"a project inside the egress directory":      {Workspace: filepath.Join(base, "w"), Project: filepath.Join(gw, "egress"), ProjectReal: filepath.Join(gw, "egress")},
+		"a persist directory holding the gateway directory": {Profile: kept, Workspace: home},
+		"a project holding the gateway directory":           {Workspace: filepath.Join(base, "w"), Project: home, ProjectReal: home},
+		"a persist directory that is the gateway directory": {Profile: kept, Workspace: gw},
+		"a persist directory inside the egress directory":   {Profile: kept, Workspace: filepath.Join(gw, "egress", "x")},
+		"a project inside the egress directory":             {Workspace: filepath.Join(base, "w"), Project: filepath.Join(gw, "egress"), ProjectReal: filepath.Join(gw, "egress")},
 	} {
 		if err := c.mountRefusal(); err == nil {
 			t.Errorf("%s was not refused", name)
 		}
 	}
-	// A guest home brig chose lies inside the gateway directory by default,
-	// under homes/, and is fine. So is a sibling.
+	// A persist directory brig chose lies inside the gateway directory by
+	// default, under persist/, and is fine. So is a sibling, and so is one
+	// that no guest mounts, wherever it is.
 	for name, c := range map[string]*Config{
-		"a home beside the egress directory": {Workspace: filepath.Join(gw, "homes", "brig-x")},
-		"a sibling":                          {Workspace: filepath.Join(base, "home2"), Project: filepath.Join(base, "repo"), ProjectReal: filepath.Join(base, "repo")},
+		"a directory beside the egress directory": {Profile: kept, Workspace: filepath.Join(gw, "persist", "brig-x")},
+		"a sibling":                          {Profile: kept, Workspace: filepath.Join(base, "home2"), Project: filepath.Join(base, "repo"), ProjectReal: filepath.Join(base, "repo")},
+		"a persist directory nothing mounts": {Workspace: gw},
 	} {
 		if err := c.mountRefusal(); err != nil {
 			t.Errorf("%s: %v", name, err)
@@ -230,11 +236,11 @@ func TestAMountMayNotReachTheGatewayDirectory(t *testing.T) {
 	}
 }
 
-// Only a runtime that bind-mounts the guest home and the project is held to
-// the gateway refusal. A container that shares the host kernel connects to a
+// Only a runtime that bind-mounts the persist directory and the project is
+// held to the gateway refusal. A container that shares the host kernel connects to a
 // host unix socket through a bind mount; a hull microVM, on vz, hvi or
 // Linux, gets its shares over virtio-fs or 9p, where a socket file has
-// nothing behind it in the guest. So `--home ~` holding the gateway directory
+// nothing behind it in the guest. So a mount holding the gateway directory
 // runs on hull, and is refused on a runtime brig cannot name: only hull is
 // known to mount over virtio-fs or 9p.
 func TestTheGatewayRefusalFollowsTheBackend(t *testing.T) {
@@ -248,8 +254,8 @@ func TestTheGatewayRefusalFollowsTheBackend(t *testing.T) {
 	t.Setenv("BRIG_STATE_DIR", filepath.Join(base, "state"))
 	home := filepath.Join(base, "home")
 	mounts := map[string]func(rt runtime.Runtime) *Config{
-		"a guest home holding the gateway directory": func(rt runtime.Runtime) *Config {
-			return &Config{Runtime: rt, Workspace: home}
+		"a persist directory holding the gateway directory": func(rt runtime.Runtime) *Config {
+			return &Config{Runtime: rt, Profile: profile.Profile{Volumes: keptVolumes()}, Workspace: home}
 		},
 		"a project inside the egress directory": func(rt runtime.Runtime) *Config {
 			p := filepath.Join(gw, "egress")

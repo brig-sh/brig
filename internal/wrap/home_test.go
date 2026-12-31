@@ -42,44 +42,57 @@ func TestNoWorkspaceGivesAnEphemeralHomeUnderTheStateDir(t *testing.T) {
 	state, _ := isolateHome(t)
 	for _, name := range []string{"", "refactor"} {
 		c := mustLoad(t, Options{Name: name})
-		want := filepath.Join(state, "homes", "brig-claude-code")
+		want := filepath.Join(state, "persist", "brig-claude-code")
 		if name != "" {
 			want += "-" + name
 		}
 		if c.Workspace != want {
-			t.Errorf("--name %q: home %q, want %q", name, c.Workspace, want)
+			t.Errorf("--name %q: persist directory %q, want %q", name, c.Workspace, want)
 		}
-		if !c.EphemeralHome {
-			t.Errorf("--name %q: a home brig chose is not ephemeral", name)
+		if c.persistGiven {
+			t.Errorf("--name %q: a directory brig chose reads as the caller's", name)
 		}
 	}
 }
 
+// A directory a caller names is the caller's: the host agent keeps its own
+// and deletes them itself. BRIG_WORKSPACE named a guest home, and no run
+// mounts one, so it is refused and never taken for such a directory.
 func TestANamedWorkspaceIsNeverEphemeral(t *testing.T) {
 	isolateHome(t)
 	ws := t.TempDir()
-	if c := mustLoad(t, Options{Workspace: ws}); c.EphemeralHome {
-		t.Error("a -w home is ephemeral")
+	c := mustLoad(t, Options{Workspace: ws})
+	if !c.persistGiven || c.Workspace != ws {
+		t.Errorf("a named directory resolved %q (given %v)", c.Workspace, c.persistGiven)
+	}
+	c.rememberSession()
+	if entry := readSessionIndex()["claude-code"]; entry.Ephemeral || !entry.Persist {
+		t.Errorf("recorded %+v, want a persist directory brig does not delete", entry)
 	}
 	t.Setenv("BRIG_WORKSPACE", ws)
-	if c := mustLoad(t, Options{}); c.EphemeralHome {
-		t.Error("a BRIG_WORKSPACE home is ephemeral")
+	p, _ := profile.Lookup("claude-code")
+	if _, err := Load(p, Options{}, nil); err == nil {
+		t.Error("BRIG_WORKSPACE still names a directory")
 	}
 }
 
-// A session an older release started has an index entry with no ephemeral
-// flag and a home under ~/brig. A flagless verb resolves that home and has to
-// keep it.
+// A session an older release started has an index entry that names the guest
+// home it mounted. Nothing mounts that home now, so a flagless verb resolves
+// the persist directory, and rm leaves the home where it is and says where.
 func TestAnOlderSessionKeepsItsHome(t *testing.T) {
 	isolateHome(t)
 	legacy := t.TempDir()
-	c := mustLoad(t, Options{Workspace: legacy})
-	c.rememberSession()
+	if err := os.WriteFile(filepath.Join(legacy, "notes"), []byte("work"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	index := map[string]sessionEntry{"claude-code": {Home: legacy, Sandbox: "brig-claude-code"}}
+	if err := writeSessionIndex(index); err != nil {
+		t.Fatal(err)
+	}
 
 	again := mustLoad(t, Options{})
-	if again.Workspace != legacy || again.EphemeralHome {
-		t.Fatalf("resolved %q (ephemeral %v), want %q kept", again.Workspace,
-			again.EphemeralHome, legacy)
+	if again.Workspace == legacy {
+		t.Fatalf("resolved the old home %q as the persist directory", legacy)
 	}
 	again.Runtime = &removingRuntime{}
 	if err := again.Remove(); err != nil {
@@ -88,7 +101,10 @@ func TestAnOlderSessionKeepsItsHome(t *testing.T) {
 	if again.RemovedHome != "" {
 		t.Errorf("rm reported deleting %q", again.RemovedHome)
 	}
-	if _, err := os.Stat(legacy); err != nil {
+	if again.OldHome != legacy {
+		t.Errorf("OldHome = %q, want %q, so rm can say it stays", again.OldHome, legacy)
+	}
+	if _, err := os.Stat(filepath.Join(legacy, "notes")); err != nil {
 		t.Errorf("rm deleted the home of an older session: %v", err)
 	}
 }
@@ -221,11 +237,14 @@ func TestDropEphemeralHomeDoesNotFollowGuestSymlinks(t *testing.T) {
 	}
 }
 
-// Only a direct child of the homes directory is ever deleted, whatever the
-// index says.
+// Only the sandbox's own child of the persist directory is ever deleted,
+// whatever the index says: the delete goes by the sandbox's name, and an
+// entry that names another path, or the persist directory itself, moves
+// nothing.
 func TestDropEphemeralHomeRefusesAPathOutsideHomes(t *testing.T) {
 	isolateHome(t)
-	for _, home := range []string{t.TempDir(), filepath.Join(os.Getenv("BRIG_STATE_DIR"), "homes")} {
+	for _, home := range []string{t.TempDir(), filepath.Join(os.Getenv("BRIG_STATE_DIR"), "persist"),
+		filepath.Join(os.Getenv("BRIG_STATE_DIR"), "homes")} {
 		index := map[string]sessionEntry{
 			"claude-code": {Home: home, Sandbox: "brig-claude-code", Ephemeral: true},
 		}
@@ -236,8 +255,8 @@ func TestDropEphemeralHomeRefusesAPathOutsideHomes(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, err := DropEphemeralHome("brig-claude-code")
-		if err == nil || got != "" {
-			t.Errorf("home %q: deleted %q, err %v; want a refusal", home, got, err)
+		if err != nil || got != "" {
+			t.Errorf("home %q: deleted %q, err %v; want nothing deleted", home, got, err)
 		}
 		if _, err := os.Stat(home); err != nil {
 			t.Errorf("home %q was deleted: %v", home, err)
@@ -252,8 +271,11 @@ func TestEphemeralNoticeOnceAndOnlyForBrigHomes(t *testing.T) {
 	c := mustLoad(t, Options{})
 	c.Err, c.Verbosity = &errOut, Normal
 	c.ephemeralNotice()
-	if !strings.Contains(errOut.String(), "brig rm claude-code") {
-		t.Errorf("a new ephemeral home said nothing:\n%s", errOut.String())
+	for _, want := range []string{"is in the sandbox, and goes when it stops",
+		"brig rm claude-code", "~/.claude/sessions"} {
+		if !strings.Contains(errOut.String(), want) {
+			t.Errorf("the notice of a new session does not say %q:\n%s", want, errOut.String())
+		}
 	}
 
 	errOut.Reset()
@@ -263,28 +285,18 @@ func TestEphemeralNoticeOnceAndOnlyForBrigHomes(t *testing.T) {
 		t.Errorf("an existing home repeated the notice:\n%s", errOut.String())
 	}
 
+	// A caller that names the directory has made it, as the host agent does,
+	// so its runs read as later runs of a session and say nothing.
 	errOut.Reset()
-	named := mustLoad(t, Options{Workspace: filepath.Join(home, "mine")})
+	mine := filepath.Join(home, "mine")
+	if err := os.MkdirAll(mine, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	named := mustLoad(t, Options{Workspace: mine})
 	named.Err, named.Verbosity = &errOut, Normal
 	named.ephemeralNotice()
 	if errOut.Len() != 0 {
-		t.Errorf("a -w home got the notice:\n%s", errOut.String())
-	}
-}
-
-// A user who kept work in ~/brig/<profile> is told how to keep using it.
-func TestEphemeralNoticeNamesTheLegacyHome(t *testing.T) {
-	_, home := isolateHome(t)
-	legacy := filepath.Join(home, "brig", "claude-code")
-	if err := os.MkdirAll(legacy+"-refactor", 0o755); err != nil {
-		t.Fatal(err)
-	}
-	var errOut bytes.Buffer
-	c := mustLoad(t, Options{Name: "refactor"})
-	c.Err, c.Verbosity = &errOut, Normal
-	c.ephemeralNotice()
-	if want := "--home " + legacy + "\n"; !strings.Contains(errOut.String(), want) {
-		t.Errorf("the notice does not say %q:\n%s", want, errOut.String())
+		t.Errorf("a directory the caller made got the notice:\n%s", errOut.String())
 	}
 }
 
@@ -334,10 +346,11 @@ func TestAPartialListingReapsNothing(t *testing.T) {
 	}
 }
 
-// A home the run named is the user's, even inside the homes directory.
+// A directory the caller named is the caller's, even inside the persist
+// directory.
 func TestANamedHomeIsNeverReaped(t *testing.T) {
 	state, _ := isolateHome(t)
-	home := filepath.Join(state, "homes", "brig-mine")
+	home := filepath.Join(state, "persist", "brig-mine")
 	c := mustLoad(t, Options{Workspace: home})
 	bootHome(t, c)
 	ForgetSandbox(c.VMName)
@@ -346,12 +359,13 @@ func TestANamedHomeIsNeverReaped(t *testing.T) {
 	next.Runtime = &listingRuntime{}
 	next.reapOrphanHome()
 	if _, err := os.Stat(filepath.Join(home, ".local", "bin", "claude")); err != nil {
-		t.Errorf("a --home home was reaped: %v", err)
+		t.Errorf("a directory the caller named was reaped: %v", err)
 	}
 }
 
-// The ephemeral flag alone decides: a recorded home inside the homes
-// directory without it is kept.
+// The default guest home of an older release, <state>/homes/<sandbox>, is
+// not the persist directory. brig reports it and never deletes it, whatever
+// flag its entry carries.
 func TestANonEphemeralEntryInsideHomesIsKept(t *testing.T) {
 	state, _ := isolateHome(t)
 	home := filepath.Join(state, "homes", "brig-claude-code")
@@ -364,14 +378,23 @@ func TestANonEphemeralEntryInsideHomesIsKept(t *testing.T) {
 	if err := writeSessionIndex(index); err != nil {
 		t.Fatal(err)
 	}
-	if got := EphemeralHomeOf("brig-claude-code"); got != "" {
-		t.Errorf("EphemeralHomeOf = %q for a non-ephemeral entry", got)
-	}
-	if got, err := DropEphemeralHome("brig-claude-code"); got != "" || err != nil {
-		t.Errorf("deleted %q, err %v", got, err)
-	}
-	if _, err := os.Stat(home); err != nil {
-		t.Errorf("a non-ephemeral home was deleted: %v", err)
+	for _, ephemeral := range []bool{false, true} {
+		index["claude-code"] = sessionEntry{Home: home, Sandbox: "brig-claude-code", Ephemeral: ephemeral}
+		if err := writeSessionIndex(index); err != nil {
+			t.Fatal(err)
+		}
+		if got := EphemeralHomeOf("brig-claude-code"); got != "" {
+			t.Errorf("ephemeral %v: EphemeralHomeOf = %q for an old home", ephemeral, got)
+		}
+		if got := OldHomeOf("brig-claude-code"); got != home {
+			t.Errorf("ephemeral %v: OldHomeOf = %q, want %q", ephemeral, got, home)
+		}
+		if got, err := DropEphemeralHome("brig-claude-code"); got != "" || err != nil {
+			t.Errorf("ephemeral %v: deleted %q, err %v", ephemeral, got, err)
+		}
+		if _, err := os.Stat(home); err != nil {
+			t.Errorf("ephemeral %v: an old home was deleted: %v", ephemeral, err)
+		}
 	}
 }
 
@@ -461,24 +484,6 @@ func TestAHomeWithALiveSandboxIsNotReaped(t *testing.T) {
 	}
 }
 
-// A sandbox an older release booted on ~/brig, with no index entry, keeps
-// that home instead of restarting onto an empty one.
-func TestALiveLegacySandboxKeepsItsHome(t *testing.T) {
-	_, home := isolateHome(t)
-	legacy := filepath.Join(home, "brig", "claude-code")
-	if err := os.MkdirAll(legacy, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	p, _ := profile.Lookup("claude-code")
-	c, err := Load(p, Options{}, &listingRuntime{names: []string{"brig-claude-code"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.Workspace != legacy || c.EphemeralHome {
-		t.Errorf("resolved %q (ephemeral %v), want %q kept", c.Workspace, c.EphemeralHome, legacy)
-	}
-}
-
 func TestARelativeStateDirStillDeletes(t *testing.T) {
 	isolateHome(t)
 	t.Chdir(t.TempDir())
@@ -494,14 +499,14 @@ func TestARelativeStateDirStillDeletes(t *testing.T) {
 	}
 }
 
-// A home the run named is the user's, even inside brig's homes directory, so
-// rm keeps it.
+// A directory the caller named is the caller's, even inside brig's persist
+// directory, so rm keeps it.
 func TestANamedHomeInsideHomesDirIsKept(t *testing.T) {
 	state, _ := isolateHome(t)
-	home := filepath.Join(state, "homes", "brig-x")
+	home := filepath.Join(state, "persist", "brig-x")
 	c := mustLoad(t, Options{Workspace: home})
-	if c.EphemeralHome {
-		t.Error("a --home inside the homes directory is ephemeral")
+	if !c.persistGiven {
+		t.Error("a named directory inside the persist directory reads as brig's own")
 	}
 	bootHome(t, c)
 	c.Runtime = &removingRuntime{}
@@ -509,7 +514,7 @@ func TestANamedHomeInsideHomesDirIsKept(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(home, ".local", "bin", "claude")); err != nil {
-		t.Errorf("rm deleted a --home inside the homes directory: %v", err)
+		t.Errorf("rm deleted a named directory inside the persist directory: %v", err)
 	}
 }
 
@@ -564,37 +569,25 @@ func TestAFailedFirstBootDeletesTheHomeItCreated(t *testing.T) {
 	}
 }
 
-// The failure path deletes only a home brig created. A --home or
-// BRIG_WORKSPACE directory is the user's even when this run created it, and
-// even inside the homes directory.
+// The failure path deletes only a directory brig created. One the caller
+// named is the caller's even when this run created it, and even inside the
+// persist directory.
 func TestAFailedBootNeverDeletesANamedHome(t *testing.T) {
 	state, _ := isolateHome(t)
 	for _, tc := range []struct {
 		name string
 		home string
-		env  bool
 	}{
-		{"--home, new", filepath.Join(t.TempDir(), "mine"), false},
-		{"--home in the homes dir", filepath.Join(state, "homes", "brig-claude-code"), false},
-		{"BRIG_WORKSPACE, new", filepath.Join(t.TempDir(), "env"), true},
+		{"named, new", filepath.Join(t.TempDir(), "mine")},
+		{"named, in the persist dir", filepath.Join(state, "persist", "brig-claude-code")},
 	} {
-		o := Options{Workspace: tc.home}
-		if tc.env {
-			o = Options{}
-			t.Setenv("BRIG_WORKSPACE", tc.home)
-		}
-		c := mustLoad(t, o)
-		if c.Workspace != tc.home || c.EphemeralHome {
-			t.Fatalf("%s: resolved %q (ephemeral %v)", tc.name, c.Workspace, c.EphemeralHome)
+		c := mustLoad(t, Options{Workspace: tc.home})
+		if c.Workspace != tc.home || !c.persistGiven {
+			t.Fatalf("%s: resolved %q (given %v)", tc.name, c.Workspace, c.persistGiven)
 		}
 		failBoot(t, c, &bootFailRuntime{})
 		if _, err := os.Stat(filepath.Join(tc.home, markerFile)); err != nil {
-			t.Errorf("%s: a failed boot deleted the named home: %v", tc.name, err)
-		}
-		if tc.env {
-			if err := os.Unsetenv("BRIG_WORKSPACE"); err != nil {
-				t.Fatal(err)
-			}
+			t.Errorf("%s: a failed boot deleted the named directory: %v", tc.name, err)
 		}
 	}
 }

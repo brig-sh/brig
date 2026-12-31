@@ -133,9 +133,6 @@ func findProjectSessionFor(opts options, reaching, forgetting bool) (projectSess
 		// name: a word no Brigfile accepts as a target names no session.
 		return projectSessionAt{}, usagef("--target %q is not a target name. Target names use lowercase "+
 			"letters, digits, dot, dash and underscore, and start with a letter or digit", opts.target)
-	case opts.load.Workspace != "":
-		return projectSessionAt{}, usagef("--home and --target ask for different things: a target's " +
-			"guest home is brig's own, named after the project and the target")
 	}
 	root, err := projectRoot(opts.file)
 	if err != nil {
@@ -274,7 +271,7 @@ func removeProject(cfg *wrap.Config, ref projectRef, dryRun bool) error {
 	}
 	if dryRun {
 		if home := wrap.EphemeralHomeOf(cfg.VMName); home != "" {
-			fmt.Printf("would remove %s (sandbox %s) and its guest home %s\n", ref, cfg.VMName, home)
+			fmt.Printf("would remove %s (sandbox %s) and its kept files in %s\n", ref, cfg.VMName, home)
 			for _, n := range kept(cfg, false) {
 				warnf("%s", n)
 			}
@@ -296,7 +293,7 @@ func removeProject(cfg *wrap.Config, ref projectRef, dryRun bool) error {
 		}
 		return fmt.Errorf("removed %s, but %w", ref, cfg.HomeErr)
 	case cfg.RemovedHome != "":
-		warnf("%s", notes(notice.New("removed "+ref.String()+" and its guest home "+cfg.RemovedHome), kept(cfg, false)))
+		warnf("%s", notes(notice.New("removed "+ref.String()+" and its kept files in "+cfg.RemovedHome), kept(cfg, false)))
 	default:
 		warnf("%s", notes(notice.New("removed "+ref.String()), kept(cfg, true)))
 	}

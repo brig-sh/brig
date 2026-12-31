@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -22,6 +23,11 @@ type flakyMarker struct {
 }
 
 func (f *flakyMarker) Output(spec runtime.ExecSpec) (string, error) {
+	// Only the marker read is counted and failed. What a run delivers into
+	// the guest afterwards is not a question about its share.
+	if !slices.Contains(spec.Cmd, markerReadScript) {
+		return f.livenessRuntime.Output(spec)
+	}
 	f.reads++
 	if f.failures < 0 || f.reads <= f.failures {
 		return "", f.err
@@ -35,7 +41,8 @@ func flakyConfig(t *testing.T, failures int) (*Config, *flakyMarker) {
 	mountReadBackoff = 0
 	t.Cleanup(func() { mountReadBackoff = saved })
 	rt := &livenessRuntime{running: true}
-	c := livenessConfig(t, rt)
+	// A profile that keeps a path, so the guest has a share to answer for.
+	c := livenessKeptConfig(t, rt)
 	// What hull's exec client prints when the agent connection drops, and it
 	// exits 1 for it, as it does for a cat that failed.
 	f := &flakyMarker{livenessRuntime: rt, failures: failures,
@@ -103,9 +110,9 @@ func TestEnsureRunningRestartsAfterARetryReadsAnotherMarker(t *testing.T) {
 	}
 }
 
-// The workspace was deleted and created again at the same path. The guest
-// stays bound to the directory that went, so its home is empty and it has no
-// marker to read back. That is an answer, and the share is stale, as in
+// The persist directory was deleted and created again at the same path. The
+// guest stays bound to the directory that went, so its share is empty and it
+// has no marker to read back. That is an answer, and the share is stale, as in
 // v0.7.0. Folding it into a failed read refused this run and every one after.
 func TestEnsureRunningRestartsAGuestWhoseHomeWentEmpty(t *testing.T) {
 	c, f := flakyConfig(t, 0)

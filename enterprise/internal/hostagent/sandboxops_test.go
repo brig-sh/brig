@@ -289,15 +289,20 @@ func TestAFailedRemoveIsConfirmedOnlyWhenTheSandboxDoesNotExist(t *testing.T) {
 	}
 }
 
-// A remove whose guest home could not be deleted is confirmed, since the
-// sandbox is gone, and its detail says that the home is still on the host.
-// The home here is one brig refuses to delete, as it is outside brig's homes
-// directory: a permission error would not stop a test run as root.
+// A remove whose kept files could not be deleted is confirmed, since the
+// sandbox is gone, and its detail says that they are still on the host.
+// brig keeps them in <state>/persist/<sandbox>, and here a file is where
+// that persist directory should be, so the delete fails: a permission error
+// would not stop a test run as root.
 func TestAConfirmedRemoveSaysThatTheGuestHomeIsLeft(t *testing.T) {
-	state, home := t.TempDir(), t.TempDir()
+	state := t.TempDir()
+	home := filepath.Join(state, "persist")
 	t.Setenv("BRIG_STATE_DIR", state)
 	t.Setenv("BRIG_GATEWAY_DIR", t.TempDir())
-	index := []byte(`{"ubuntu@build-1":{"home":"` + home + `","sandbox":"` + managedSandbox + `","ephemeral":true,"runtime":"hull"}}`)
+	if err := os.WriteFile(home, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	index := []byte(`{"ubuntu@build-1":{"home":"` + filepath.Join(home, managedSandbox) + `","sandbox":"` + managedSandbox + `","ephemeral":true,"persist":true,"runtime":"hull"}}`)
 	if err := os.WriteFile(filepath.Join(state, "sessions.json"), index, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -307,7 +312,7 @@ func TestAConfirmedRemoveSaysThatTheGuestHomeIsLeft(t *testing.T) {
 		t.Errorf("read-back %+v, want confirmed, absent, with %q", rb, want)
 	}
 	if _, err := os.Stat(home); err != nil {
-		t.Errorf("the home this case is about is gone: %v", err)
+		t.Errorf("what this case put in the way is gone: %v", err)
 	}
 }
 

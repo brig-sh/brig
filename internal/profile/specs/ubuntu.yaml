@@ -10,11 +10,10 @@ hypervisor: hvi
 network: isolated
 genericBoot: true
 
-# The workspace is mounted at /root/work rather than over the home directory:
-# this guest runs as root and the point of it is the machine, not an agent's
-# state. guestHome names where the workspace lands, which is what every path
-# calculation needs.
-guestHome: /root/work
+# The image's own home for root. It is on the sandbox's disk and goes when the
+# sandbox stops: this profile keeps nothing, and the point of it is the
+# machine, not an agent's state.
+guestHome: /root
 
 env:
   - name: GH_TOKEN

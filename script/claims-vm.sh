@@ -44,19 +44,19 @@ REF=claude@claims-vm
 host_agent_sock="${SSH_AUTH_SOCK:-}"
 HOST_HOME="$HOME"
 
-# fixture WORK lays out the host side: a guest home, a project, and a file
-# beside both but in neither, holding a string the guest must never print.
+# fixture WORK lays out the host side: a project, and a file beside it but not
+# in it, holding a string the guest must never print. The guest home is in
+# the guest, so nothing here stands for it. GUEST_DIR is where a file the
+# guest writes in its home would land if a host directory were behind the
+# home, which is what the home check looks for and must not find.
 fixture() {
 	WORK="$1"
-	# A labelled session appends its label to --home, so a run given
-	# $WORK/home mounts $WORK/home-claims-vm.
 	GUEST_DIR="$WORK/home-claims-vm"
 	PROJECT="$WORK/claimsproj"
 	OUTSIDE="$WORK/outside"
-	mkdir -p "$GUEST_DIR" "$PROJECT" "$OUTSIDE" || return 1
+	mkdir -p "$PROJECT" "$OUTSIDE" || return 1
 	outside_marker="claims-vm outside $$"
 	printf '%s\n' "$outside_marker" >"$OUTSIDE/secret.txt"
-	printf 'claims-vm home\n' >"$GUEST_DIR/from-host.txt"
 	printf 'claims-vm project\n' >"$PROJECT/from-host.txt"
 	# An agent socket and a session bus of the kind a host announces. brig
 	# forwards a variable only when a profile names it, so the guest sees
@@ -158,7 +158,7 @@ GUEST
 probe() {
 	case "$1" in
 	home)
-		guest "cat $(quote "$guest_home/from-host.txt"); touch $(quote "$guest_home/from-guest.txt"); printenv HOME"
+		guest "touch $(quote "$guest_home/home-from-guest.txt") && echo 'claims-vm home'; printenv HOME"
 		;;
 	# The listing of /work is the control for outside-list below. It has to
 	# name the project, so a guest ls that rejects the flags fails here and
@@ -213,17 +213,23 @@ probe() {
 	esac
 }
 
-# The guest home the profile names, its HOME, and a write that lands in the
-# host directory behind it.
+# The guest home the profile names is the guest's HOME, the guest can write
+# it, and the file it wrote there is in no directory of the host: not under
+# the fixture, and not under brig's state directory.
 check_guest_home() {
-	local out
+	local out found
 	out="$(probe home)" || return 1
 	case "$out" in
 	*"claims-vm home"*) ;;
 	*) return 1 ;;
 	esac
 	[ "$(printf '%s\n' "$out" | tail -1)" = "$guest_home" ] || return 1
-	[ -f "$GUEST_DIR/from-guest.txt" ]
+	found="$(find "$WORK" ${BRIG_STATE_DIR:+"$BRIG_STATE_DIR"} -name home-from-guest.txt 2>/dev/null | head -1)"
+	if [ -n "$found" ]; then
+		echo "  a file the guest wrote in its home is on the host at $found"
+		return 1
+	fi
+	return 0
 }
 
 check_project() {
@@ -246,13 +252,14 @@ share_at() {
 }
 
 # Two reads and the mount table. The reads are negative: the fixture by its
-# host path, and the directory that holds the guest home and the project. The
-# mount table is the stronger half. A host directory reaches the guest as a
-# virtiofs or 9p share, and the guest home and the project each come from
-# one. A share mounted twice keeps its tag. So every other mount has to come
-# from one of those two shares, or be a kernel filesystem that no host
-# directory backs. The root is the image, which the runtime serves from its
-# own store and not from a directory of yours.
+# host path, and the directory that holds the project. The mount table is the
+# stronger half. A host directory reaches the guest as a virtiofs or 9p
+# share. The project comes from one, and the paths the profile keeps across
+# boots come from another, mounted at /brig/persist. A share mounted twice
+# keeps its tag. So every other mount has to come from one of those two
+# shares, or be a kernel filesystem that no host directory backs, and no
+# share is at the guest home. The root is the image, which the runtime serves
+# from its own store and not from a directory of yours.
 check_other_host_directory() {
 	local out mounts home_src project_src extra
 	out="$(probe outside-read)" || return 1
@@ -270,19 +277,25 @@ check_other_host_directory() {
 		return 1
 	fi
 	mounts="$(probe mounts)" || return 1
-	home_src="$(share_at "$mounts" "$guest_home")"
+	if [ -n "$(share_at "$mounts" "$guest_home")" ]; then
+		echo "  a host directory is shared at the guest home $guest_home"
+		return 1
+	fi
+	# A profile that keeps nothing has no share at /brig/persist, and its
+	# tag is then empty, which matches no mount below.
+	home_src="$(share_at "$mounts" /brig/persist)"
 	project_src="$(share_at "$mounts" /work/claimsproj)"
-	if [ -z "$home_src" ] || [ -z "$project_src" ]; then
-		echo "  no virtiofs or 9p share at $guest_home and /work/claimsproj"
+	if [ -z "$project_src" ]; then
+		echo "  no virtiofs or 9p share at /work/claimsproj"
 		return 1
 	fi
 	extra="$(printf '%s\n' "$mounts" | awk -v h="$home_src" -v p="$project_src" '
 		$2 == "/" { next }
-		($3 == "virtiofs" || $3 == "9p") && ($1 == h || $1 == p) { next }
+		($3 == "virtiofs" || $3 == "9p") && ((h != "" && $1 == h) || $1 == p) { next }
 		$3 ~ /^(proc|sysfs|tmpfs|devtmpfs|devpts|mqueue|cgroup|cgroup2|securityfs|debugfs|tracefs|pstore|bpf|hugetlbfs|configfs)$/ { next }
 		NF { print }')"
 	if [ -n "$extra" ]; then
-		printf '  a mount from neither the guest home nor the project: %s\n' "$extra"
+		printf '  a mount from neither the kept paths nor the project: %s\n' "$extra"
 		return 1
 	fi
 	return 0
@@ -381,7 +394,7 @@ bad() {
 # has to fail while every other check passes. One leak at a time keeps a dead
 # check from hiding behind a live one. A guest that answers nothing fails
 # every check, and a clean guest passes every check.
-LEAKS="guest-home-read-write:home
+LEAKS="guest-home-in-guest:home
 project-at-work:project
 other-host-directory:outside-read
 other-host-directory:outside-list
@@ -409,8 +422,9 @@ fake_answer() {
 	esac
 	case "$1" in
 	home)
-		[ -n "$leak" ] && return 0
-		touch "$GUEST_DIR/from-guest.txt"
+		# The leak is a home with a host directory behind it: the file the
+		# guest wrote shows up on the host.
+		[ -n "$leak" ] && mkdir -p "$GUEST_DIR" && touch "$GUEST_DIR/home-from-guest.txt"
 		printf 'claims-vm home\n%s\n' "$guest_home"
 		;;
 	project)
@@ -423,15 +437,15 @@ fake_answer() {
 	mounts)
 		if [ "$FAKE" = clean-9p ]; then
 			printf '/dev/vda / ext4 rw 0 0\nproc /proc proc rw 0 0\n'
-			printf 'home %s 9p rw 0 0\n' "$guest_home"
+			printf 'kept /brig/persist 9p rw 0 0\n'
 			printf 'proj /work/claimsproj 9p rw 0 0\n'
 		else
 			printf 'rootfs / virtiofs rw 0 0\nproc /proc proc rw 0 0\n'
-			printf 'share0 %s virtiofs rw 0 0\n' "$guest_home"
+			printf 'share0 /brig/persist virtiofs rw 0 0\n'
 			printf 'share1 /work/claimsproj virtiofs rw 0 0\n'
-			printf 'share0 /run/brig/persist/x virtiofs rw 0 0\n'
+			printf 'share0 /brig/claude/sessions virtiofs rw 0 0\n'
 		fi
-		printf 'tmpfs %s/.claude tmpfs rw 0 0\n' "$guest_home"
+		printf 'tmpfs /brig/claude tmpfs rw 0 0\n'
 		case "$leak" in
 		1) printf 'share2 /mnt/host virtiofs rw 0 0\n' ;;
 		9p) printf 'hostshare /mnt/host 9p rw 0 0\n' ;;
@@ -655,7 +669,7 @@ STUB
 		FAKE="$1"
 		while read -r name fn; do
 			[ -z "$name" ] && continue
-			rm -f "$GUEST_DIR/from-guest.txt" "$PROJECT/from-guest.txt"
+			rm -rf "$GUEST_DIR" "$PROJECT/from-guest.txt"
 			want=pass
 			[ "$2" = fail ] || [ "$2" = "$name" ] && want=fail
 			if "$fn" >/dev/null; then got=pass; else got=fail; fi
@@ -881,7 +895,7 @@ YAML
 	mtls_policies="$d/policies"
 	BRIG_POLICY_DIR="$mtls_policies" host_bus "$BRIG" policy attach "$MTLS_NAME" "${REF%@*}" -n "${MTLS_REF#*@}" >"$d/attach.log" 2>&1 ||
 		{ mtls_fail "brig policy attach failed: $(tail -3 "$d/attach.log")"; return 1; }
-	BRIG_POLICY_DIR="$mtls_policies" host_bus "$BRIG" -q run -d --home "$WORK/mtlshome" "$MTLS_REF" "$PROJECT" >"$d/boot.log" 2>&1 ||
+	BRIG_POLICY_DIR="$mtls_policies" host_bus "$BRIG" -q run -d "$MTLS_REF" "$PROJECT" >"$d/boot.log" 2>&1 ||
 		{ mtls_fail "the boot failed: $(tail -3 "$d/boot.log")"; return 1; }
 	mtls_boot_id="$(BRIG_POLICY_DIR="$mtls_policies" boot_id="" GUEST_REF="$MTLS_REF" host_bus guest "cat $(quote "$BOOT_ID_FILE")")"
 	case "$mtls_boot_id" in
@@ -903,7 +917,7 @@ case "$guest_home" in
 esac
 
 echo "claims-vm: booting $REF on $runtime with $(command -v "$BRIG"), guest home $guest_home"
-if ! "$BRIG" -q run -d --home "$WORK/home" "$REF" "$PROJECT" >"$WORK/boot.out" 2>&1; then
+if ! "$BRIG" -q run -d "$REF" "$PROJECT" >"$WORK/boot.out" 2>&1; then
 	echo "claims-vm: the boot failed:"
 	cat "$WORK/boot.out"
 	exit 1
@@ -916,7 +930,7 @@ case "$boot_id" in
 	;;
 esac
 
-vm_check guest-home-read-write check_guest_home
+vm_check guest-home-in-guest check_guest_home
 vm_check project-at-work check_project
 vm_check other-host-directory check_other_host_directory
 vm_check ssh-agent-not-forwarded check_ssh_agent

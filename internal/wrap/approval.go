@@ -235,7 +235,9 @@ func (c *Config) ApprovalSubject(in ApprovalInput) (ApprovalSubject, bool) {
 	if c.netExplicit {
 		s.Network.Asked, s.Network.AskedBy = string(c.askedNetwork), c.networkSource
 	}
-	s.Mounts = append(s.Mounts, PlanMount{Host: c.Workspace, Guest: c.Profile.GuestHome, Mode: "read-write"})
+	if p := c.planPersist(); p != nil {
+		s.Mounts = append(s.Mounts, *p)
+	}
 	if c.Project != "" {
 		s.Mounts = append(s.Mounts, PlanMount{Host: c.ProjectReal, Guest: c.GuestProject, Mode: "read-write"})
 	}
@@ -329,7 +331,7 @@ var approvalGlobalSettings = []string{
 // approvalExempt are the settings an approval does not cover, each with why.
 var approvalExempt = map[string]string{
 	"NAME":            "a target's sandbox name is its own; Load refuses to let BRIG_NAME take it",
-	"WORKSPACE":       "a target's guest home is its own; Load does not read BRIG_WORKSPACE for one",
+	"WORKSPACE":       "removed; Load refuses a run of a profile that sets it, and does not read it for a target",
 	"CREDENTIALS_CMD": "removed; Load refuses a run that sets it",
 	"READY_TIMEOUT":   "how long to wait for the guest, which grants nothing",
 	"TITLE":           "the title of a graphical agent's window",

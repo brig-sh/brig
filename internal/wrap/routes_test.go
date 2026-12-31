@@ -291,7 +291,6 @@ func routedConfig(t *testing.T, doc string, rt runtime.Runtime) *Config {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("BRIG_STATE_DIR", filepath.Join(dir, "state"))
-	t.Setenv("BRIG_WORKSPACE", filepath.Join(dir, "ws"))
 	t.Setenv("BRIG_POLICY_DIR", filepath.Join(dir, "policies"))
 	t.Setenv("GH_TOKEN", "ambient-gh-token-value")
 	if err := os.MkdirAll(filepath.Join(dir, "policies"), 0o700); err != nil {
@@ -500,9 +499,9 @@ func TestABootForgetsTheGuestBeforeIt(t *testing.T) {
 	for name, running := range map[string]bool{"restart": true, "first boot": false} {
 		t.Run(name, func(t *testing.T) {
 			rt := &livenessRuntime{running: running}
-			c := livenessConfig(t, rt)
-			// The running guest no longer mounts this workspace, so brig
-			// restarts it.
+			c := livenessKeptConfig(t, rt)
+			// The running guest no longer mounts this persist directory, so
+			// brig restarts it.
 			rt.workspace = t.TempDir()
 			broker := &fakeBroker{}
 			c.broker = broker

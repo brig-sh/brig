@@ -19,7 +19,10 @@ that defend them. To report a flaw in a boundary privately, see
 
 The guest can reach:
 
-- its guest home, read-write
+- its guest home, which is a directory on the sandbox's own disk and not a
+  host directory. It goes when the sandbox stops
+- the paths of that home the profile keeps across boots, read-write (see
+  [What persists](#what-persists))
 - the project you name on the run line, read-write at `/work/<name>`. For a
   [Brigfile target](#brigfile-targets), the project is the directory that
   holds the Brigfile, or the target's `projectDir` inside it. A target with
@@ -29,7 +32,6 @@ The guest can reach:
   [Network egress](#network-egress) and [Host services](#host-services))
 - a port another sandbox listens on, when both use `shared`, on `hvi` and on
   Linux (see [Sandbox to sandbox](#sandbox-to-sandbox))
-- any hostmount volume a profile declares (see [The boundary](#the-boundary))
 
 The guest cannot reach:
 
@@ -54,8 +56,7 @@ lists. No credential reaches the guest for it. See
 The host can reach the guest only on a port you publish. See
 [Published ports](#published-ports).
 
-The agent changes your real files in the guest home and in the project, not a
-copy of them. It can send anything it reads there over the network. It can
+The agent changes your real files in the project, not a copy of them. It can send anything it reads there over the network. It can
 use a delivered credential, as any holder can, for as long as it holds it.
 
 ### Network posture
@@ -108,14 +109,34 @@ ISOLATION    microVM (hull over containerd, io.containerd.urunc.v2, hypervisor u
 The row also names the guest root. See
 [The guest root of a generic boot](runtimes.md#the-guest-root-of-a-generic-boot).
 
-Inside Brig, the guest has your guest home mounted as its home, read-write.
-Name a project on the run line and that project is a second host directory,
-also mounted read-write, at `/work/<name>`.
+Inside Brig, no host directory is the guest home. `HOME` is the profile's
+`guestHome` on the sandbox's own writable disk. Name a project on the run
+line and that project is a host directory mounted read-write at
+`/work/<name>`.
 
-Each hostmount volume in the profile is one more share. Every hostmount
-volume in a shipped profile is inside the guest home, so it exposes nothing
-more. A hostmount that your own profile declares outside a tmpfs cover is a
-host path the guest can see.
+### What persists
+
+Brig makes the sandbox again at every boot, so a file in the guest home does
+not outlive `brig stop`, a resize, or a restart Brig makes itself. Only the
+project and the paths a profile names survive a boot.
+
+A profile names a path to keep with a `volumes:` entry of `kind: hostmount`.
+Those paths live in `~/.brig/persist/<sandbox>` on the host. Brig shares
+that directory into the guest at `/brig/persist`, and binds each path from
+there to its place under the `tmpfs` that covers it. `brig rm` deletes the
+directory with the sandbox.
+
+A profile with no hostmount gets no such share: the project is then the one
+host directory the guest can write. `claude-code` keeps eight paths (see
+[What reaches host disk](#what-reaches-host-disk)). The `codex`, `gemini`,
+`grok`, `opencode`, `pi`, `cursor` and `ubuntu` profiles keep nothing, so a
+login made in one of those guests, such as codex's `~/.codex/auth.json`,
+lasts until the sandbox stops.
+
+On a rootful Linux install, root creates the persist directory, and urunc
+does not map a guest user onto a volume that root owns. A profile with
+hostmounts whose image runs as a user other than root cannot write its kept
+paths there. The shipped profiles run as root, so none hits this today.
 
 Beyond those, the guest does not have your keychain, your SSH agent, your
 secret manager, or any other directory on the host, except that with a
@@ -172,8 +193,8 @@ Every run afterwards reads only [that store](#the-secret-store).
 
 **A run reads no host credential source.** Nothing on the
 `brig run`, `sh` or `exec` path reaches a keychain item Brig did not write.
-Nothing on that path reaches a credential file outside the guest home, or a
-host command that produces one.
+Nothing on that path reaches a credential file on the host, or a host
+command that produces one.
 
 Two host reads can happen on a run:
 
@@ -287,14 +308,15 @@ boundary. See [What is still exposed](#what-is-still-exposed).
 
 The credential file does not reach host disk while the agent runs with
 `CLAUDE_CONFIG_DIR`. That variable points the agent at a `tmpfs` mount at
-`/brig/claude`, which is not on the home share. Brig checks that the mount
+`/brig/claude`. Brig checks that the mount
 is `tmpfs` with no swap before it writes anything. `brig stop` removes that
 mount with the sandbox, so an in-sandbox login on this profile does not
 outlive a stop. The limits are under
 [What is still exposed](#what-is-still-exposed).
 
-Eight paths are hostmounted from `~/.claude` in the guest home into
-`/brig/claude`. They are on host disk, and they persist across boots:
+Eight paths are hostmounted into `/brig/claude`, from `.claude` in the
+sandbox's persist directory, `~/.brig/persist/<sandbox>`. They are on host
+disk, and they persist across boots:
 
 | Paths | Contents |
 | --- | --- |
@@ -403,11 +425,12 @@ any `allow` cidr. A pod on a node broker is not a Brig run, so its own
 network policy has to refuse the upstream. See [Passthrough
 routes](broker.md#passthrough-routes).
 
-The `claude-code` credential stays off host disk only while the agent has
+The `claude-code` credential is in memory only while the agent has
 `CLAUDE_CONFIG_DIR`. Brig hands it to every process it starts in the sandbox.
 A `claude` started without it, under `sudo -i`, `su -` or `env -i` for
-example, writes `.credentials.json` to `~/.claude` in the guest home, which
-is on the home share and so on host disk.
+example, writes `.credentials.json` to `~/.claude` in the guest home. That is
+on the sandbox's own disk, which the runtime keeps and deletes with the
+instance, so the file is gone at the next boot.
 
 The `herdr` profile writes the forwarded environment into the guest. Each
 SSH session into a herdr sandbox copies everything it received to
@@ -417,7 +440,7 @@ root, so it does not reach host disk. It holds the values of the latest
 connection until the next one or a stop. Only a shell that sshd started
 reads it, so `brig sh` keeps the token it was given. A pane that does not
 start `bash` has no `CLAUDE_CONFIG_DIR`, and a `claude` started there writes
-its credential to the home share as above. See [herdr.md](herdr.md).
+its credential to the guest home as above. See [herdr.md](herdr.md).
 
 On `hvi`, the guest root is itself a share of a directory on the host. If
 something on the host renames or replaces the directory under
@@ -471,22 +494,26 @@ guest `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
 `BRIG_FORWARD_ENV` that sets `HOME` to anything but the guest home is
 refused too, since `HOME` moves `~/.aws` away from the guest home that Brig
 checks. It is also refused when
-`~/.aws` would be in the guest: a guest home that already holds
-`.aws/credentials` or `.aws/config` (for example `--home ~`), or a profile
-volume, `files:` binding, onboarding file or host config seed at `.aws`, a
-host config seed into the guest home itself, or a seed copied from your own
-`~/.aws` or a directory that holds it. Brig checks the guest home when a
-sandbox boots on it, or when a run recreates one. A run or `brig sh` that
-attaches to a running sandbox is let past an identity in its home only when
-the sandbox booted on that same home with this check in force: the identity
-appeared after the check passed, as a `.aws/credentials` that
-`aws configure` wrote in the guest does. Any other attach is refused as a
-boot is, before Brig writes to the home. Brig compares `.aws` as a macOS file
-system can: with the case folded, and with a letter that is not ASCII taken
-for the ASCII letters it could fold into. The CLI's own cache in
-`~/.aws/cli`, which the
-`aws` CLI in the guest writes itself, is allowed. Brig does not check the
-image: an `AWS_*` variable baked into it wins over the route.
+`~/.aws` would be in the guest: a profile volume, `files:` binding,
+onboarding file or host config seed at `.aws`, a host config seed into the
+guest home itself, or a seed copied from your own `~/.aws` or a directory
+that holds it. Brig compares `.aws` as a macOS file system can: with the
+case folded, and with a letter that is not ASCII taken for the ASCII letters
+it could fold into.
+
+The guest home is the image's own directory, so the image can ship an
+identity too. After each boot, before it delivers a credential or starts the
+agent, Brig asks the guest whether its home holds `.aws/credentials` or
+`.aws/config`. If it does, the run is refused and Brig stops the sandbox. A
+guest that does not answer is refused the same way. A run or `brig sh` that
+attaches to a running sandbox makes the check only when the boot did not
+record it, as when the policy was attached after the boot. An identity that
+appeared after a boot that passed the check, as a `.aws/credentials` that
+`aws configure` wrote in the guest does, is not refused, and it goes with
+the home when the sandbox stops. The CLI's own cache in `~/.aws/cli`, which
+the `aws` CLI in the guest writes itself, is allowed. Brig does not check
+the image's environment: an `AWS_*` variable baked into it wins over the
+route.
 
 **Self mode.** The keys are the role credentials that the `aws` CLI caches
 from your SSO login in `~/.aws/cli/cache`, the same ones your host uses, so
@@ -654,43 +681,35 @@ allows. A run with a gcp route is refused when the profile or
 itself, and from the profile it could name another token. A profile that
 sets `HOME` to anything but the guest home is refused too, since `HOME`
 moves `.config/gcloud` as `CLOUDSDK_CONFIG` does. It is also refused when a
-gcloud identity would be in the guest: a guest home that already holds a
-`credentials.db` or `access_tokens.db` with a row in it,
-`application_default_credentials.json` or `legacy_credentials` under
-`.config/gcloud` (for example `--home ~`), or a `.config/gcloud` that is a
-link, or a profile volume, `files:` binding, onboarding file or host config
-seed at `.config/gcloud` or `.config`, a host config seed into the guest
-home itself, or a seed copied from your own `~/.config/gcloud` or a
-directory that holds it. gcloud creates both stores
-with no rows whenever it opens them, and an empty store is allowed; a store
-Brig cannot read as empty is refused. A gcloud configuration in
-`.config/gcloud/configurations`, or the legacy `.config/gcloud/properties`,
-that sets an `[auth]` property is refused, since `credential_file_override`
-or `impersonate_service_account` there points gcloud at an identity
-elsewhere; one Brig cannot read is refused too. Brig reads only `[auth]` and
-`[DEFAULT]`: a credential in another section, such as `core/api_key` or the
-HMAC keys `storage/gs_xml_access_key_id` and
-`storage/gs_xml_secret_access_key`, or in its `CLOUDSDK_` variable, is not
-refused. A tmpfs at
+gcloud identity would be in the guest: a profile volume, `files:` binding,
+onboarding file or host config seed at `.config/gcloud` or `.config`, a host
+config seed into the guest home itself, or a seed copied from your own
+`~/.config/gcloud` or a directory that holds it. A tmpfs at
 `.config/gcloud` or `.config` is allowed: it carries nothing from the host.
 Brig compares `.config/gcloud` and `.config` as a macOS file system can:
 with the case folded, and with a letter that is not ASCII taken for the
 ASCII letters it could fold into.
-The rest of `.config/gcloud`, which gcloud in the guest writes itself, is
-allowed. Brig checks the guest home when a sandbox boots on it, or when a
-run recreates one. A run or `brig sh` that attaches to a running sandbox is
-let past an identity in its home only when the sandbox booted on that same
-home with this check in force: the identity appeared after the check
-passed, as a login that `gcloud auth login` made in the guest does. Any
-other attach, such as one to a sandbox that booted before a gcp route was
-attached, is refused as a boot is, before Brig writes to the home.
+
+The image can ship a gcloud identity in its home, as it can ship an AWS one.
+After each boot, before it delivers a credential or starts the agent, Brig
+asks the guest whether its home holds `credentials.db`, `access_tokens.db`,
+`application_default_credentials.json`, `legacy_credentials`,
+`configurations` or `properties` under `.config/gcloud`. If any is there,
+the run is refused and Brig stops the sandbox. The check is of existence: it
+does not read the file, so a store that gcloud created with no rows while
+the image was built is refused too. A guest that does not answer is refused
+the same way. A run or `brig sh` that attaches to a running sandbox makes
+the check only when the boot did not record it, such as one to a sandbox
+that booted before a gcp route was attached. A login that
+`gcloud auth login` made in the guest after a boot that passed the check is
+not refused, and it goes with the home when the sandbox stops.
 
 These checks cover what the host hands the guest. A guest that gets another
 identity in some other way, such as `gcloud auth login` in the guest, still
 reaches the listed services only through the broker, which takes the
 session token alone. With `egress: default: deny` and no `allow` for Google's
-hosts, it reaches no Google host directly. Brig does not check the image: a
-credential baked into it is not refused.
+hosts, it reaches no Google host directly. Beyond the files above, Brig does
+not check the image: a credential baked into it elsewhere is not refused.
 
 **Revocation.** `brig stop` revokes the sandbox's session tokens, so its
 requests get no more Google tokens until its next exec registers it again.
@@ -820,11 +839,11 @@ its own do not end the boot, and the revocation stays. Like a kill, a
 managed stop or remove, which the Control Room sends to a managed host,
 does not end the boot, so a revocation for that boot stays.
 
-The guest home outlives the boot. What the contained guest wrote there
-runs again in the next boot, which gets its credentials once the
-revocation is lifted. Look through the home before you run the sandbox
-again, or remove the sandbox with `brig rm`, which deletes a guest home
-that Brig created. See
+The guest home does not outlive the boot, so what the contained guest wrote
+there does not run again. The paths the profile keeps do outlive it, and so
+does the project: the next boot reads them, and gets its credentials once
+the revocation is lifted. Remove the sandbox with `brig rm` to delete the
+kept paths. See
 [A revocation for one boot](broker.md#a-revocation-for-one-boot).
 
 ### Granted credentials
@@ -1075,70 +1094,73 @@ which names the one control, an egress policy on `hvi` with
 `default: deny`. A run does not forward the store's settings into a guest
 unless you name one to forward. They hold no credential.
 
-## Writing into the workspace
+## Writing into the persist directory
 
-Brig refuses a symlink in the guest home that it is about to write through.
-The run fails before anything is written, and the error names the link and
-its target. Remove the link, or point the guest home somewhere else.
+Brig refuses a symlink in a sandbox's persist directory that it is about to
+write through. The run fails before anything is written, and the error names
+the link and its target. Remove the link.
 
-The guest home is mounted read-write, so the sandbox chooses its contents.
-Brig also writes into it from the host on every invocation, for example the
-onboarding seed, the guest git files and the skills that `--skills` copies
-in. So the guest home is the one place where the sandbox can influence what
-happens on the host.
+The persist directory, `~/.brig/persist/<sandbox>`, holds the paths the
+profile keeps across boots (see [What persists](#what-persists)). For a
+profile with a hostmount it is mounted read-write in the guest, so the
+sandbox chooses its contents. Brig also writes into it from the host: the
+marker that says which directory a running sandbox mounts, and each file of
+its own that belongs to a kept path. For `claude-code` that is the
+onboarding seed and the trust entry in `.claude/.claude.json`, and the
+skills and plugins that `--skills` copies in. So the persist directory, with
+the project, is where the sandbox can influence what happens on the host.
+
+The rest of what Brig puts in the guest home is not written on the host. The
+guest git files, an onboarding seed the profile does not keep, and a
+`--skills` copy into a path the profile does not keep go in with an exec, as
+the image's user, after each boot and on each command that finds the sandbox
+up. No host path is involved, so there is no link for Brig to follow.
 
 Brig runs as you and outside the sandbox. A guest can plant a symlink where
 Brig writes next, aimed at a host path the guest itself cannot reach, such
 as your `~/.ssh` or your shell profile. The microVM boundary does not stop
 that write, because the write is on the host side of the boundary.
 
-So every host-side read and write Brig makes inside the guest home goes
-through an `os.Root` opened on it. There is no window between the check and
-the open in which the guest can swap the file.
+So every host-side read and write Brig makes inside the persist directory
+goes through an `os.Root` opened on it. There is no window between the check
+and the open in which the guest can swap the file.
 
 | Symlink | On a write | On a read |
 | --- | --- | --- |
-| Escapes the guest home | Refused | Refused |
-| Stays *inside* the guest home | Refused. Brig writes only regular files where a state file belongs | Followed. A `.gitconfig` symlinked to your own dotfiles, inside the guest home, keeps working |
-| At the guest home, or on the way to it | Refused before anything is created (see [The path to the guest home](#the-path-to-the-guest-home)) | Refused |
+| Escapes the persist directory | Refused | Refused |
+| Stays *inside* the persist directory | Refused. Brig writes only regular files where a state file belongs | Followed |
+| At the persist directory, or on the way to it | Refused before anything is created (see [The path to the persist directory](#the-path-to-the-persist-directory)) | Refused |
 
 A fifo, socket, device or directory where a regular file belongs is refused
-too.
+too. A kept path that is itself a symlink is refused before the boot, so its
+target is never bound into the guest.
 
-A refusal looks like this:
+A refusal names the file and the target of the link:
 
 ```console
 $ brig run claude
-brig: refusing to write /Users/alex/.brig/homes/brig-claude-code/.claude/.claude.json:
+brig: refusing to write /Users/alex/.brig/persist/brig-claude-code/.claude/.claude.json:
 it is a symlink to "/Users/alex/.ssh/authorized_keys", and brig writes only
-regular files inside the workspace. The workspace is mounted read-write as the
-sandbox's home, so that link was put there from inside the sandbox, to have
-brig -- which runs as you, on the host -- reach a file the sandbox cannot.
-Nothing was written; inspect
-/Users/alex/.brig/homes/brig-claude-code/.claude/.claude.json and remove it before
-running brig again: a symlink leads out of a directory brig is checking
+regular files [...]
 ```
 
 Brig does not create the links it writes through, so a link in the way is
 yours or the sandbox's. Do not retry the run with the link in place.
 
-`--home` pointed at a symlink is refused for the same reason, with the same
-kind of message, and is fixed by naming the real directory.
+### The path to the persist directory
 
-### The path to the guest home
-
-Brig also checks the path to the guest home, before it creates anything.
-The guest writes as you, so it can swap an entry only inside a directory you
-can write. Brig splits the path at the first such directory.
+Brig also checks the path to the persist directory, before it creates
+anything. The guest writes as you, so it can swap an entry only inside a
+directory you can write. Brig splits the path at the first such directory.
 
 | Part of the path | What Brig does with a link |
 | --- | --- |
 | Above the split | Follows it. The guest cannot reach these entries, and links such as `/tmp` and `/var` on macOS come from the system or an administrator |
 | From the split down | Refuses it |
 
-The guest home is always in the lower part, so a link there is refused
-wherever it is. A directory counts as one you can write if your user, any of
-your groups or an ACL can write it, or if you own it.
+The persist directory is always in the lower part, so a link there is
+refused wherever it is. A directory counts as one you can write if your
+user, any of your groups or an ACL can write it, or if you own it.
 
 A link above the split whose target passes through a directory you can write
 is refused, like any other link the guest can reach. A root-owned `/data`
@@ -1150,24 +1172,26 @@ that points into your home is one example. Name the real directory instead.
 The guest's writes are root's too, so ownership tells Brig nothing. Brig
 then trusts only the entries of `/`, which it never mounts. The system's own
 links there, such as `/tmp` on macOS or `/home` on an ostree system, still
-resolve. Below them, a link on the way to the guest home or the project is
-refused.
+resolve. Below them, a link on the way to the persist directory or the
+project is refused.
 
 </details>
 
-### Deleting a guest home
+### Deleting the persist directory
 
-`brig rm` deletes a guest home Brig created. It never deletes a guest home
-you named with `--home` or `BRIG_WORKSPACE`, wherever that home is.
+`brig rm` deletes the persist directory with the sandbox. It never deletes a
+guest home that an older Brig kept on the host: one under `~/.brig/homes`,
+or one you named with `--home` or `BRIG_WORKSPACE`. It says where that home
+is. See [The guest home](migration.md#the-guest-home).
 
 The tree that `brig rm` deletes is the guest's, so the delete has limits:
 
-- It takes only a direct child of `~/.brig/homes`.
+- It takes only a direct child of `~/.brig/persist`.
 - Nothing it does can resolve outside that directory.
 - It removes a symlink as a link and never descends into it, so the target
   of a symlink the guest left stays untouched.
 
-A first run whose boot fails deletes the home it created the same way.
+A first run whose boot fails deletes the directory it created the same way.
 
 ## Mounting a project
 
@@ -1204,15 +1228,16 @@ link.
 
 The project of a [Brigfile target](brigfile.md#the-state-directory) may not
 hold Brig's state directory, and may not be inside it. Brig keeps its record
-of sessions and their guest homes there, and the guest could change them.
+of sessions and their kept paths there, and the guest could change them.
 Brig does not check this for a project that you name on the run line of a
 profile.
 
-A guest home or a project may hold Brig's gateway directory (`~/.brig`, or
+A project may hold Brig's gateway directory (`~/.brig`, or
 `BRIG_GATEWAY_DIR`), on vz, hvi, qemu or Linux. hull shares a
 directory into the microVM over virtio-fs or 9p. A socket file on such a
 share has no socket behind it in the guest's kernel, so the guest cannot
-connect to a host socket through it. `--home ~` therefore runs on hull.
+connect to a host socket through it. A project of `~` therefore runs on
+hull.
 
 The `PROJECT` row in the run envelope reports the directory the path resolved
 to, not the path as typed. On macOS a project under `/tmp` prints as
@@ -1229,9 +1254,9 @@ an overlapping project. An agent there replaces a subdirectory with a link
 to another place on the host. You later narrow a run to that subdirectory,
 and the new sandbox gets the directory the agent chose.
 
-So Brig checks the project path the same way as the path to the guest home
-(see [The path to the guest home](#the-path-to-the-guest-home)). The boot
-checks again and refuses a path that no longer names the directory it holds.
+So Brig checks the project path the same way as
+[the path to the persist directory](#the-path-to-the-persist-directory).
+The boot checks again and refuses a path that no longer names the directory it holds.
 
 A hostmount volume source is checked the same way, when the run begins and
 again on a restart. A source swapped for a link is refused and is not
@@ -1245,8 +1270,8 @@ exported.
 
 A sandbox from another session that still runs with an overlapping project
 can swap a component in that window. One example is `~/monorepo` while this
-run names `~/monorepo/frontend`. The guest home has the same gap, and so does
-a hostmount volume source. To close the gap, the runtime must accept a
+run names `~/monorepo/frontend`. The persist directory has the same gap, and
+so does a hostmount volume source. To close the gap, the runtime must accept a
 directory handle and not a path.
 
 ### What the host runs from the project
@@ -1897,15 +1922,16 @@ revoke is also not run while the host's command journal cannot be read: it is
 delivered again on each poll, and the sandbox keeps its credentials until the
 journal reads.
 
-The first promise holds for such a sandbox too. It mounts one host directory, a
-guest home that the host agent makes for it under Brig's state directory. A
+The first promise holds for such a sandbox too. It mounts at most one host
+directory, a persist directory that the host agent makes for it under Brig's
+state directory, and only when its profile keeps a path. A
 create never takes over a session that Brig remembers for a person on the host:
-it is refused, and it mounts neither their `--workspace` directory nor the guest
-home of their run. One run is not covered: that of a person who resumed the
-guest home the agent made, once `boots.json` holds no boot for the name. Nothing
-then shows that the files in that home are a person's. A later create or remove
-of the name from the Control Room deletes the home with the files of their run,
-and a new sandbox starts on an empty one. The boot is missing in each of these
+it is refused, and it mounts no directory of their run. One run is not covered:
+that of a person who resumed the directory the agent made, once `boots.json`
+holds no boot for the name. Nothing then shows that the files in it are a
+person's. A later create or remove of the name from the Control Room deletes
+the directory with the kept files of their run, and a new sandbox starts on an
+empty one. The boot is missing in each of these
 cases:
 
 - Their sandbox was removed with the runtime's own tool, and then someone ran
@@ -1914,7 +1940,7 @@ cases:
   leaves the session.
 - `brig rm` of the name ran, whether it removed their sandbox or found it gone,
   or `brig rm --all` removed it. Each drops the session and the boot, and leaves
-  the home. Copy the files out of that home before you run it.
+  the directory. Copy the files out of it before you run it.
 - A later `brig run` of the name dropped the boot that it replaces, and then its
   sandbox did not start.
 - Brig could not write the boot of their run to `boots.json`, and only warned.
@@ -2508,7 +2534,7 @@ runtime's behaviour, not Brig's. The measurements are in
 So on Linux and on `hvi`, two agents on `shared` that you gave *different*
 credentials can each reach whatever the other is listening on. That is a real
 hole in the [narrow blast radius](#what-is-still-exposed), which is narrow
-per guest home and per token, not per sandbox.
+per project and per token, not per sandbox.
 
 The `hvi` answer changed between two measurements, and nothing in Brig
 noticed at the time. Do not treat any answer about `shared` in the table as a
@@ -2739,7 +2765,8 @@ variables, and your approval is the control. See
 ### The guest home
 
 Brig does not protect the guest home from the agent. Everything in there is
-writable, because that is where the agent works.
+writable, because that is where the agent works. Brig does not keep it
+either: only the paths a profile names, and the project, outlive the sandbox.
 
 ### Spending
 

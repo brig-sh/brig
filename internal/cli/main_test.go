@@ -97,7 +97,7 @@ func TestParse(t *testing.T) {
 
 func TestParseSandboxFlags(t *testing.T) {
 	o, template, tail, err := parse("run", []string{
-		"claude", "--image", "ghcr.io/me/img:latest", "--home", "/tmp/ws",
+		"claude", "--image", "ghcr.io/me/img:latest",
 		"--mem", "8192", "--cpus", "2", "-d", "-p", "hi",
 	})
 	if err != nil {
@@ -106,8 +106,8 @@ func TestParseSandboxFlags(t *testing.T) {
 	if template != "claude" {
 		t.Errorf("template = %q", template)
 	}
-	if o.load.Image != "ghcr.io/me/img:latest" || o.load.Workspace != "/tmp/ws" {
-		t.Errorf("image/workspace = %q, %q", o.load.Image, o.load.Workspace)
+	if o.load.Image != "ghcr.io/me/img:latest" {
+		t.Errorf("image = %q", o.load.Image)
 	}
 	if o.load.Mem != 8192 || o.load.CPUs != 2 {
 		t.Errorf("mem/cpus = %d, %d", o.load.Mem, o.load.CPUs)
@@ -120,11 +120,11 @@ func TestParseSandboxFlags(t *testing.T) {
 		t.Errorf("tail = %q", tail)
 	}
 	// The inline form works for every value flag.
-	o, _, _, err = parse("run", []string{"claude", "--image=x", "--home=/w", "--memory=1024", "--cpus=1"})
+	o, _, _, err = parse("run", []string{"claude", "--image=x", "--memory=1024", "--cpus=1"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o.load.Image != "x" || o.load.Workspace != "/w" || o.load.Mem != 1024 || o.load.CPUs != 1 {
+	if o.load.Image != "x" || o.load.Mem != 1024 || o.load.CPUs != 1 {
 		t.Errorf("inline form = %+v", o.load)
 	}
 }
@@ -353,37 +353,33 @@ func TestParseSkillsIsOptIn(t *testing.T) {
 	}
 }
 
-// `brig ls` reports what a sandbox is mounting, so the recorded workspace beats
-// the one derived from the sandbox name -- and beats an ambient BRIG_WORKSPACE
-// that the derivation would otherwise pick up. A session created with -w has a
-// directory neither of those can name, and the column used to show the derived
-// one with no sign that it was wrong.
+// `brig ls` reports the directory of the files brig keeps for a sandbox, and
+// never the guest home an older release recorded for its session: nothing
+// mounts that home now, and the column would say the sandbox has it.
 func TestWorkspaceOfPrefersTheRecordedWorkspace(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("BRIG_STATE_DIR", dir)
-	t.Setenv("BRIG_WORKSPACE", "/somewhere/else")
 
-	// Keyed by the ref, and the sandbox is in the value: the listing has a
-	// sandbox name in hand and no ref, so this is the direction it reads.
+	// An entry an older release wrote: the home it mounted, and no persist
+	// flag.
 	index := filepath.Join(dir, "sessions.json")
 	body := `{"claude-code@rc23test":` +
 		`{"home": "/private/tmp/ws-rc23", "sandbox": "brig-claude-code-rc23test"}}`
 	if err := os.WriteFile(index, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// The runtime is never reached: the recorded path answers the question
-	// before anything has to resolve a profile.
-	if got := workspaceOf("brig-claude-code-rc23test", nil); got != "/private/tmp/ws-rc23" {
-		t.Errorf("ls reported %q, want the workspace the session was created with", got)
+	if got := workspaceOf("brig-claude-code-rc23test", nil); got != "" {
+		t.Errorf("ls reported %q for a session of an older release, want nothing", got)
 	}
 
-	// With nothing recorded, the derivation still answers, which is what a
-	// sandbox created before the index existed relies on.
-	if err := os.Remove(index); err != nil {
+	// Once this release has kept something for the sandbox, that is the path.
+	kept := filepath.Join(dir, "persist", "brig-claude-code-rc23test")
+	if err := os.MkdirAll(kept, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if got := workspaceOf("brig-claude-code", nil); got != "/somewhere/else" {
-		t.Errorf("ls reported %q for an unrecorded sandbox, want the derived path", got)
+	got := workspaceOf("brig-claude-code-rc23test", nil)
+	if resolved, err := filepath.EvalSymlinks(got); err != nil || resolved != realDir(kept) {
+		t.Errorf("ls reported %q, want %s", got, kept)
 	}
 }
 
@@ -541,7 +537,6 @@ func TestAgentArgsAddsTheMCPConfigForClaudeCodeOnly(t *testing.T) {
 func TestAgentArgsPassOneMCPConfig(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("BRIG_STATE_DIR", filepath.Join(dir, "state"))
-	t.Setenv("BRIG_WORKSPACE", filepath.Join(dir, "ws"))
 	t.Setenv("BRIG_POLICY_DIR", filepath.Join(dir, "policies"))
 	doc := "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata: {name: nofire}\nspec:\n  mcp:\n" +
 		"    - name: nofire\n      preset: nofire\n      credential: {secretRef: {name: nofire-token}}\n" +

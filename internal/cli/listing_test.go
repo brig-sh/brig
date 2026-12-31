@@ -18,7 +18,6 @@ func TestListingPrintsTheRef(t *testing.T) {
 	t.Setenv("BRIG_PROFILE_DIR", t.TempDir())
 	dir := t.TempDir()
 	t.Setenv("BRIG_STATE_DIR", dir)
-	t.Setenv("BRIG_WORKSPACE", t.TempDir())
 
 	// Two sessions brig recorded, one of them the agent's default session, and
 	// one sandbox that was never indexed.

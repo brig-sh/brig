@@ -41,11 +41,12 @@ The profile decides where the login is stored:
 | Profiles | Where the login is stored | After `brig stop` |
 | --- | --- | --- |
 | `claude-code`, `herdr` | a memory-backed mount | lost. The next `brig run` asks again |
-| `claude-desktop`, `codex`, `cursor`, `gemini`, `grok`, `opencode`, `pi` | the guest home, on host disk | kept, until `brig rm` deletes a guest home Brig created |
+| `claude-desktop`, `codex`, `cursor`, `gemini`, `grok`, `opencode`, `pi` | the guest home, on the sandbox's own disk | lost. The home starts again from the image at the next boot |
 
 For `claude-code`, the login never reaches host disk.
 
-`codex` signs in with `codex login --device-auth` inside the guest.
+`codex` signs in with `codex login --device-auth` inside the guest. The login
+lasts until the sandbox stops.
 
 `claude-code` declares two optional secrets, `claude-credentials` and
 `gh-token`. A run without them prints a warning and continues:

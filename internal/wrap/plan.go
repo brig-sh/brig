@@ -51,7 +51,8 @@ func (c *Config) Plan() PlanDocument {
 			Backend:     c.planBackend(),
 		},
 		Isolation: c.isolationLine(),
-		Home:      PlanMount{Host: c.Workspace, Guest: c.Profile.GuestHome, Mode: "read-write"},
+		Home:      PlanMount{Guest: c.Profile.GuestHome, Mode: homeInSandbox},
+		Persist:   c.planPersist(),
 		Skills:    c.planSkills(),
 		Image:     InfoImage{Ref: c.Image, Pull: c.Pull},
 		Verify:    c.infoVerify(),
@@ -128,6 +129,24 @@ func (c *Config) Plan() PlanDocument {
 	return d
 }
 
+// homeInSandbox is the mode of the plan's home: a directory on the sandbox's
+// own disk, with no host directory behind it.
+const homeInSandbox = "sandbox"
+
+// homeLine is the HOME row of the envelope and the plan.
+func homeLine(guest string) string {
+	return guest + " (in the sandbox, goes when it stops)"
+}
+
+// planPersist is the share of the persist directory, or nil for a profile
+// that keeps nothing, which gets none.
+func (c *Config) planPersist() *PlanMount {
+	if !c.sharesPersist() {
+		return nil
+	}
+	return &PlanMount{Host: c.Workspace, Guest: persistGuest, Mode: "read-write"}
+}
+
 // planSkills is every host directory --skills or BRIG_SKILLS copies into the
 // guest home, sorted, never nil. It is host data the guest receives, so it
 // belongs in the plan and its digest beside the mounts.
@@ -202,8 +221,14 @@ type PlanDocument struct {
 	Refused   *PlanRefusal `json:"refused,omitempty"`
 	Runtime   PlanRuntime  `json:"runtime"`
 	Isolation string       `json:"isolation"`
-	Home      PlanMount    `json:"home"`
-	Project   *PlanMount   `json:"project,omitempty"`
+	// Home is the guest home. Its host is empty and its mode is "sandbox":
+	// the home is a directory on the sandbox's own disk.
+	Home PlanMount `json:"home"`
+	// Persist is the host directory of the paths the profile keeps across
+	// boots, and where the guest mounts it. Absent for a profile that keeps
+	// nothing, which gets no such share.
+	Persist *PlanMount `json:"persist,omitempty"`
+	Project *PlanMount `json:"project,omitempty"`
 	// ProjectRefused is why the project this session remembers is not
 	// mounted, as in the Info payload. Refused carries the same reason,
 	// because the run stops on it.
@@ -766,8 +791,12 @@ func (c *Config) planRows(d PlanDocument) []envelopeRow {
 		envelopeRow{"SANDBOX", d.Sandbox},
 		envelopeRow{"RUNTIME", runtimeLine},
 		envelopeRow{"ISOLATION", d.Isolation},
-		envelopeRow{"HOME", fmt.Sprintf("%s (%s, mounted at %s)", d.Home.Host, d.Home.Mode, d.Home.Guest)},
+		envelopeRow{"HOME", homeLine(d.Home.Guest)},
 	)
+	if d.Persist != nil {
+		rows = append(rows, envelopeRow{"KEPT", fmt.Sprintf("%s (%s, mounted at %s)",
+			d.Persist.Host, d.Persist.Mode, d.Persist.Guest)})
+	}
 	switch {
 	case d.Project != nil && d.Project.Host == "":
 		rows = append(rows, envelopeRow{"PROJECT", guestProjectLine(d.Project.Guest)})

@@ -227,9 +227,9 @@ func TestApprovalAsksAgainWhenMCPAdded(t *testing.T) {
 
 // noSetSubject is the subject of a target's run with no supplied set: a
 // route, an MCP server with an upstream and a secret of its own, and egress,
-// each from the Brigfile or from a policy attached on the host. The guest
-// home is under a temporary directory and the settings are the host's, so
-// both are set to fixed values and the rest is what Load resolved.
+// each from the Brigfile or from a policy attached on the host. The settings
+// are the host's, so they are set to a fixed value and the rest is what Load
+// resolved.
 func noSetSubject(t *testing.T, source PolicySource) ApprovalSubject {
 	t.Helper()
 	id := ProjectIdentity("/src/a", "dev", "", "")
@@ -246,10 +246,12 @@ func noSetSubject(t *testing.T, source PolicySource) ApprovalSubject {
 		t.Fatal(err)
 	}
 	s := subjectOf(t, c)
-	if len(s.Mounts) != 1 {
-		t.Fatalf("the subject mounts %+v, want the guest home alone", s.Mounts)
+	// The home is in the sandbox and this profile keeps nothing, so the
+	// run mounts no host directory at all.
+	if len(s.Mounts) != 0 {
+		t.Fatalf("the subject mounts %+v, want no host directory", s.Mounts)
 	}
-	s.Mounts[0].Host, s.Settings = "/home/u/ws", []ApprovalSetting{}
+	s.Settings = []ApprovalSetting{}
 	return s
 }
 
@@ -259,7 +261,7 @@ func noSetSubject(t *testing.T, source PolicySource) ApprovalSubject {
 // digest is the one pinned here from before that change.
 func TestApprovalDigestUnchangedWithNoSuppliedSet(t *testing.T) {
 	digestHost(t)
-	const want = "sha256:8215a57433a4b5586ede074ed470d6baa0b190c5151032538262e792889e2281"
+	const want = "sha256:66656506fa3f4e3bc2aea6e0e40cefe91b1868808527cffe8fb096b2ed73c3bc"
 	if got := ApprovalDigest(noSetSubject(t, nil)); got != want {
 		t.Errorf("the digest of a run with no policy source is %s, want %s", got, want)
 	}

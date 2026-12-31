@@ -26,11 +26,13 @@ func TestATargetRegistersWithTheBrokerUnderItsSandbox(t *testing.T) {
 	}
 }
 
-// The temporary-home notice of a target names the rm of the target, not
-// `brig rm claude-code`, which would remove your own session.
+// The notice of a target whose profile keeps paths names the rm of the
+// target as what deletes them, not `brig rm claude-code`, which would remove
+// your own session.
 func TestTheTemporaryHomeNoticeOfATargetNamesItsRm(t *testing.T) {
 	digestHost(t)
 	c := approvalConfig(t)
+	c.Profile.Volumes = keptVolumes()
 	c.target.RmCommand = "brig rm --target dev"
 	c.Project = "/src/a"
 	var said strings.Builder

@@ -27,10 +27,8 @@ const (
 //	                          ↳ run `claude` on the host once to log in
 //	  ○ gh-token            → brig secret create gh-token
 //
-//	the guest home of claude-code is temporary
-//	  ↳ `brig rm claude-code` deletes it and every file in it
-//	  → to keep your work, share a project:  brig run claude-code <dir>
-//	  → to keep the guest home:              brig run claude-code --home <dir>
+//	the guest home of codex is in the sandbox, and goes when it stops
+//	  → to keep your work, share a project:  brig run codex <dir>
 type Block struct {
 	heading string
 	rows    []row

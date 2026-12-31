@@ -73,7 +73,7 @@ A response looks like:
 
 ```json
 {"v":1,"ok":true,"code":0,"sessions":[{"agent":"claude-code","name":"refactor",
-  "sandbox":"brig-claude-code-refactor","workspace":"/Users/me/.brig/homes/brig-claude-code-refactor",
+  "sandbox":"brig-claude-code-refactor","workspace":"/Users/me/.brig/persist/brig-claude-code-refactor",
   "running":true}]}
 ```
 
@@ -153,7 +153,7 @@ If brigd cannot ask the runtime, the session carries `runningError`, and
 permission error comes back, or containerd is down.
 
 ```json
-{"agent":"claude-code","sandbox":"brig-claude-code","workspace":"/Users/me/.brig/homes/brig-claude-code",
+{"agent":"claude-code","sandbox":"brig-claude-code","workspace":"/Users/me/.brig/persist/brig-claude-code",
   "running":false,"runningError":"/opt/homebrew/bin/hull ps: exit status 1"}
 ```
 
@@ -163,7 +163,7 @@ A paused sandbox carries `paused` beside `running`, and `ensure` refuses it.
 brigd sets `paused` only when the runtime says so, and leaves it out otherwise.
 
 ```json
-{"agent":"claude-code","sandbox":"brig-claude-code","workspace":"/Users/me/.brig/homes/brig-claude-code",
+{"agent":"claude-code","sandbox":"brig-claude-code","workspace":"/Users/me/.brig/persist/brig-claude-code",
   "running":true,"paused":true}
 ```
 
@@ -202,7 +202,8 @@ not read until its write returns sees a broken pipe.
 
 ## How brigd behaves
 
-`ensure` takes the same path as the CLI. It prepares the guest home, resolves
+`ensure` takes the same path as the CLI. It prepares the directory of the
+paths the profile keeps, resolves
 credentials, verifies the image and checks the share, then boots the sandbox
 only if a boot is necessary. brigd serializes work on one sandbox, so two
 clients that ask for it at the same moment get one boot.

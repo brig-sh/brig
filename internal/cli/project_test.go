@@ -174,20 +174,45 @@ func TestAProjectRunsWithoutANotice(t *testing.T) {
 	}
 }
 
-// --home is what sets the guest home. v0.5.0 removed -w and --workspace, the
-// spellings it replaced: after the ref they are the agent's -- cursor's
-// --workspace, claude's and gemini's -w -- and set no home.
+// --home named a host directory for the guest home, and is removed: no run
+// mounts one. It is refused wherever it stands on the line, as a usage error
+// that names a project as the way to keep work, and is never handed to the
+// agent as a flag of its own. v0.5.0 removed -w and --workspace, the spellings
+// --home replaced: after the ref they are the agent's -- cursor's --workspace,
+// claude's and gemini's -w -- and set nothing.
 func TestHomeReplacesWorkspace(t *testing.T) {
+	for _, args := range [][]string{
+		{"claude", "--home", "/h"},
+		{"claude", "--home=/h"},
+		{"--home", "/h", "claude"},
+		{"--home=/h", "claude"},
+		{"claude", "/project", "--home", "/h"},
+	} {
+		var (
+			o   options
+			err error
+		)
+		captureStderr(t, func() { o, _, _, err = parse("run", args) })
+		if code := exitCode(err); code != exitUsage {
+			t.Errorf("parse(%q) exited %d, want the usage error %d: %v", args, code, exitUsage, err)
+			continue
+		}
+		for _, want := range []string{"`--home` was removed", "brig run <ref> <dir>", "docs/migration.md"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("parse(%q) = %v, want it to say %q", args, err, want)
+			}
+		}
+		if o.load.Workspace != "" {
+			t.Errorf("parse(%q) kept the directory %q of a refused line", args, o.load.Workspace)
+		}
+	}
 	for _, c := range []struct {
 		args []string
-		home string
 		tail string
 	}{
-		{[]string{"claude", "--home", "/h"}, "/h", ""},
-		{[]string{"claude", "--home=/h"}, "/h", ""},
-		{[]string{"claude", "-w", "/h"}, "", "-w /h"},
-		{[]string{"claude", "--workspace", "/h"}, "", "--workspace /h"},
-		{[]string{"claude", "--workspace=/h"}, "", "--workspace=/h"},
+		{[]string{"claude", "-w", "/h"}, "-w /h"},
+		{[]string{"claude", "--workspace", "/h"}, "--workspace /h"},
+		{[]string{"claude", "--workspace=/h"}, "--workspace=/h"},
 	} {
 		var (
 			o    options
@@ -199,9 +224,9 @@ func TestHomeReplacesWorkspace(t *testing.T) {
 			t.Errorf("parse(%q): %v", c.args, err)
 			continue
 		}
-		if o.load.Workspace != c.home || strings.Join(tail, " ") != c.tail {
-			t.Errorf("parse(%q) = home %q, tail %q; want %q and %q",
-				c.args, o.load.Workspace, tail, c.home, c.tail)
+		if o.load.Workspace != "" || strings.Join(tail, " ") != c.tail {
+			t.Errorf("parse(%q) = directory %q, tail %q; want none and %q",
+				c.args, o.load.Workspace, tail, c.tail)
 		}
 		if notice != "" {
 			t.Errorf("parse(%q) printed a notice:\n%s", c.args, notice)

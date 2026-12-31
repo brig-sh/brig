@@ -134,8 +134,8 @@ func TestATargetIsNotTheSessionOfItsProfileName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Workspace != home || c.Workspace == yours || c.homeGiven {
-		t.Errorf("home %s (given %v), want %s", c.Workspace, c.homeGiven, home)
+	if c.Workspace != home || c.Workspace == yours || c.persistGiven {
+		t.Errorf("home %s (given %v), want %s", c.Workspace, c.persistGiven, home)
 	}
 
 	_, err = Load(repoClaude(t), Options{Identity: &want, Workspace: t.TempDir()}, nil)
@@ -282,8 +282,8 @@ func TestATargetLooksForNoLegacyHome(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := loadTarget(t, repoClaude(t), Options{Target: repoTarget()})
-	if c.legacyHome != "" || strings.Contains(c.Workspace, filepath.Join("brig", "claude-code")) {
-		t.Errorf("legacy home %q, workspace %q", c.legacyHome, c.Workspace)
+	if strings.Contains(c.Workspace, filepath.Join("brig", "claude-code")) {
+		t.Errorf("workspace %q", c.Workspace)
 	}
 }
 

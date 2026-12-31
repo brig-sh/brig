@@ -23,9 +23,11 @@ const (
 	// written there off host disk by construction, with nothing to verify
 	// afterwards.
 	VolumeTmpfs = "tmpfs"
-	// VolumeHostMount is one path bound back out to the host through the
-	// workspace, naming an exception to the tmpfs above it -- the state worth
-	// keeping across boots.
+	// VolumeHostMount is one path kept on the host, in the sandbox's persist
+	// directory, naming an exception to the tmpfs above it -- the state worth
+	// keeping across boots. The guest home is on the sandbox's own disk and
+	// goes at every boot, so these paths are all of the home that survives
+	// one.
 	VolumeHostMount = "hostmount"
 	// VolumeNamed is a shared, named volume. Reserved: parsed, and refused.
 	VolumeNamed = "volume"
@@ -74,33 +76,40 @@ type Volume struct {
 	Path string `json:"path,omitempty"`
 	// Source is where the mount comes from, and it is the field that only the
 	// reserved kind needs. A hostmount's source is implicit -- the same path
-	// in the workspace, which is where that state already lives -- so
+	// in the sandbox's persist directory -- so
 	// spelling it is either a no-op or a redirection brig does not implement.
 	// For kind: volume it names the volume.
 	Source string `json:"source,omitempty"`
 	// Size is the tmpfs size, for example "256m". Empty takes
 	// defaultTmpfsSize. Only kind: tmpfs has one -- a hostmount's size is the
-	// workspace's, which is the host filesystem's.
+	// host filesystem's.
 	Size string `json:"size,omitempty"`
 	// File marks a hostmount whose target is a file rather than a directory:
 	// history.jsonl needs a touch where sessions needs a mkdir, and a bind
 	// onto a target of the wrong kind fails. Decided by what is already in
-	// the workspace when something is there, so this is only consulted for a
+	// the persist directory when something is there, so this is only consulted for a
 	// path that does not exist yet -- guessing from an extension would be a
 	// heuristic with a silent failure on the other side of it.
 	File bool `json:"file,omitempty"`
 	// At is an absolute guest path a tmpfs is mounted at instead of at
 	// GuestHome/Path, for example "/brig/claude". Only kind: tmpfs takes it.
 	//
-	// It exists because GuestHome is a share from the host. A mount whose
-	// mount point is a directory on that share can be dropped by the guest
-	// kernel when the host renames or replaces the directory under it, and
-	// the path then leads back to host disk. A tmpfs at a guest-local path
-	// has no host directory under it to lose. The agent is pointed at At by
-	// the profile's own env:, and Path stays the workspace-relative name the
-	// hostmounts under it and the files: bindings are written against.
+	// It was added when GuestHome was a share from the host: a mount whose
+	// mount point is a directory on a share can be dropped by the guest
+	// kernel when the host renames or replaces the directory under it. The
+	// home is on the sandbox's own disk now, so that no longer happens to a
+	// tmpfs in it. At still keeps an agent's config directory at a path the
+	// agent is pointed at by the profile's own env:, whatever the image's
+	// home holds there. Path stays the name the hostmounts under it and the
+	// files: bindings are written against.
 	At string `json:"at,omitempty"`
 }
+
+// PersistGuest is where brig mounts a sandbox's persist directory in the
+// guest: the host directory that holds the profile's hostmount paths. Each
+// hostmount is bound from under it onto its own place. It is outside every
+// guestHome a profile can name next to an at:, and an at: may not overlap it.
+const PersistGuest = "/brig/persist"
 
 // systemTrees are the guest directories an at: may not sit in or cover. A
 // tmpfs over any of them hides what the guest needs to run, and /work is where
@@ -127,7 +136,14 @@ func tmpfsAt(what, at, home string) error {
 	}
 	if home != "" && (at == home || Under(at, home) || Under(home, at)) {
 		return fmt.Errorf("%s has at: %q, which is guestHome or overlaps it; at: exists to "+
-			"keep the mount off the home share, so name a path outside %s", what, at, home)
+			"keep the mount out of the home, so name a path outside %s", what, at, home)
+	}
+	// A tmpfs there would cover the share every hostmount is bound from, or
+	// sit on host disk inside it.
+	if at == PersistGuest || Under(at, PersistGuest) || Under(PersistGuest, at) {
+		return fmt.Errorf("%s has at: %q, which overlaps %s, where brig mounts the paths "+
+			"the profile keeps; use another path of brig's own such as /brig/<name>",
+			what, at, PersistGuest)
 	}
 	first := "/" + strings.Split(at, "/")[1]
 	if slices.Contains(systemTrees, first) || strings.HasPrefix(first, "/lib") {

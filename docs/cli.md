@@ -19,7 +19,7 @@ against.
 | `brig run claude` | reruns the agent, remounting the project this session used last |
 | `brig run claude@refactor ~/code/demo` | starts a second, independent session of the same agent |
 | `brig sh claude` | opens a login shell inside the sandbox |
-| `brig ls` | lists every sandbox, with its ref, state and guest home |
+| `brig ls` | lists every sandbox, with its ref, state and the directory of its kept paths |
 | `brig info claude` | prints the execution envelope, without booting anything |
 | `brig stop claude` | stops the sandbox and keeps its state on disk |
 | `brig rm claude` | stops the sandbox and removes it |
@@ -68,8 +68,8 @@ last:
 brig run claude
 ```
 
-Start a second session of the same agent. It has its own sandbox and its own
-guest home:
+Start a second session of the same agent. It has its own sandbox, and so
+its own guest home:
 
 ```bash
 brig run claude@refactor ~/code/demo
@@ -155,11 +155,11 @@ covers boots nothing, exits `8`, and prints the digest of the approval. See
 | `--session <name>` | A session of the target, with its own sandbox and guest home |
 | `-f <path>` | Read this Brigfile. Its directory is the project |
 | `--approve <digest>` | Approve this run without a question. The digest must be the digest of this run |
-| `--recreate` | Boot the session's sandbox again on the same guest home, when its configuration changed |
+| `--recreate` | Boot the session's sandbox again, when its configuration changed. The guest home starts again from the image |
 
 The target line also takes `--image`, `--mem`, `--cpus`, `--network`,
-`--offline`, `--tty`, `--no-tty`, `--publish`, `--skills`, `-d` and `--json`. It refuses `--home`
-and `--no-project`.
+`--offline`, `--tty`, `--no-tty`, `--publish`, `--skills`, `-d` and `--json`. It refuses
+`--no-project`.
 
 ### `brig sh`
 
@@ -359,10 +359,12 @@ brig rm claude
 
 `brig rm` stops the sandbox and removes it.
 
-- `rm` deletes a guest home that Brig created, and prints its path. Brig
-  creates one when the run names no `--home` or `BRIG_WORKSPACE`.
-- `rm` leaves a guest home that you named, and your project, and prints the
-  path of each.
+- The guest home is in the sandbox, so it goes with it.
+- `rm` deletes the paths the profile keeps across boots, in
+  `~/.brig/persist/<sandbox>`, and prints that path.
+- `rm` leaves your project, and a guest home that an older Brig kept on the
+  host, and prints the path of each. See
+  [The guest home](migration.md#the-guest-home).
 
 [Sessions](sessions.md) lists what survives each command.
 
@@ -378,10 +380,10 @@ These cases fail:
 
 | Case | Exit | Result |
 | --- | --- | --- |
-| the ref has no sandbox | `3` | `rm` says so and forgets the session. The next run of that ref starts a new session. A guest home that Brig created stays until that run deletes it, and `rm` prints its path. When the profile is not loaded, `rm` says `unknown profile` and keeps the record |
+| the ref has no sandbox | `3` | `rm` says so and forgets the session. The next run of that ref starts a new session. The kept paths of the session stay until that run deletes them, and `rm` prints their directory. When the profile is not loaded, `rm` says `unknown profile` and keeps the record |
 | Brig cannot update its record of sessions | `1` | `rm` keeps the session as it was |
-| the runtime cannot remove the sandbox, and still has it or cannot say whether it does | `1` | `rm` revokes its session tokens, and keeps its guest home, its session and its published ports. Run `rm` again to retry |
-| `rm` removes the sandbox and cannot delete its guest home | `1` | `rm` names the home. The next run of the session deletes what is left of the home before it boots. When the profile is not loaded, that run needs the profile's directory in `BRIG_PROFILE_DIR`, or delete the home yourself |
+| the runtime cannot remove the sandbox, and still has it or cannot say whether it does | `1` | `rm` revokes its session tokens, and keeps its kept paths, its session and its published ports. Run `rm` again to retry |
+| `rm` removes the sandbox and cannot delete its kept paths | `1` | `rm` names the directory. The next run of the session deletes what is left of it before it boots. When the profile is not loaded, that run needs the profile's directory in `BRIG_PROFILE_DIR`, or delete the directory yourself |
 
 ```bash
 brig rm --all
@@ -409,7 +411,7 @@ brig rm claude --dry-run
 | Command | `--dry-run` prints |
 | --- | --- |
 | `rm --all` | the same list that the prompt shows |
-| `rm <ref>` | the one sandbox, and the guest home that `rm` deletes or leaves |
+| `rm <ref>` | the one sandbox, the kept paths that `rm` deletes, and what it leaves |
 | `rm <ref>`, when the ref has no sandbox | the session that `rm` forgets. `--dry-run` forgets nothing and still exits `3` |
 
 `brig rm <ref>` asks no question, so it refuses `-y`.
@@ -455,7 +457,9 @@ brig ls
 
 `brig ls` lists every sandbox that Brig knows. The columns are `REF`,
 `SANDBOX` (the runtime's name for the sandbox), `STATE` and `WORKSPACE` (the
-guest home).
+directory on the host of the paths the profile keeps, `~/.brig/persist/<sandbox>`,
+when there is one). The column and the `workspace` field of `--json` keep the
+name they had when that directory was the guest home.
 
 ```bash
 brig ls -q
@@ -521,7 +525,7 @@ nowhere else. A sandbox that an older release booted has no `boot` object.
 | `bootAssets` | for a profile that boots a kernel bundle: `verified`, and the bundle `digest` whose signature verified |
 | `policies` | each policy bound at boot, in merge order, with its `name` and the sha256 `digest` of the document as Brig parsed it. A policy edited since applies at the next boot, so its digest here can differ from the file now |
 | `relaxation` | what a relaxation of a host lease let the sandbox start with: its `id`, its `notAfter`, the `name` and `digest` of each Brigfile route in `routes`, and the nofire `tools` it was started with, also when the server could not be served then. `routes` and `tools` are omitted when nothing of the relaxation applied. The whole is omitted when there was no relaxation. See [Relaxing the egress](cli-enterprise.md#relaxing-the-egress-brig-policy-relax) |
-| `homeChecks` | the cloud identity checks that the guest home passed before the boot: `aws` for a route that vends, `gcp` for a gcp route. A later run attaches past an identity in that home only for a check listed here. Omitted when none applied |
+| `homeChecks` | the cloud identity checks that the guest home passed at the boot: `aws` for a route that vends, `gcp` for a gcp route. A later run that attaches checks the home again for a check that is not listed here. Omitted when none applied |
 
 The record is a file in Brig's state directory. It reports what Brig did, and
 anything that runs as you can rewrite it.
@@ -599,7 +603,8 @@ brig info --target dev [--session <name>] [-f <path>]
 
 With `--target`, `info` reports a session of a target of the repository's
 [Brigfile](brigfile.md#reach-a-running-session): its sandbox, whether it is
-running, its runtime, its profile, its project, its guest home and the
+running, its runtime, its profile, its project, its guest home, the directory
+of its kept paths and the
 Brigfile it was started from. It does not read the Brigfile, so it does not
 show what a run of the target gets: `brig plan --target` does. `--json`
 prints `kind: TargetSession`. A session that Brig has no record of, and no
@@ -634,7 +639,7 @@ each one, with its upstream, the name of its secret and its tools.
 the repository's [Brigfile](brigfile.md#plan-a-target). The project is the
 directory that holds the Brigfile. `--session` plans a named
 [session](brigfile.md#sessions-of-a-target) of the target. The command takes
-no ref and no project, and it refuses `--home` and `--no-project`.
+no ref and no project, and it refuses `--no-project`.
 
 The plan of a target adds these rows to the plan of a profile:
 
@@ -749,7 +754,8 @@ changed.
 | `refused` | object, omitted when nothing refuses the run | `reason`: the message `brig run` prints when it refuses this run |
 | `runtime` | object | `kind`, `bin` and `available`, as in `brig info --json`, and `backend`: the hypervisor the profile or `BRIG_HYPERVISOR` names, omitted for the runtime's own default |
 | `isolation` | string | what the sandbox stands on, as a sentence |
-| `home` | mount | the guest home |
+| `home` | mount | the guest home. Its `host` is empty and its `mode` is `sandbox`: the home is a directory on the sandbox's own disk |
+| `persist` | mount, omitted for a profile that keeps nothing | the host directory of the paths the profile keeps across boots, and where the guest mounts it |
 | `project` | mount, omitted when the run has none | the project |
 | `projectRefused` | string, omitted when nothing was refused | why the project this session remembers is not mounted. `refused` carries the same reason |
 | `skills` | list of mounts | the host directories `--skills` copies into the guest home |
@@ -1457,7 +1463,7 @@ the agent.
 | Position | Flags |
 | --- | --- |
 | Global | `--verbose`, `-q`/`--quiet`, `--json` |
-| Run-line | `--image`, `--home`, `--mem`, `--cpus`, `--no-project`, `-d`/`--detach`, `--skills`, `--network`, `--offline`, `--tty`, `--no-tty`, `--user`, `--workdir`, `--pass-env`, `--isolation`, `--publish` and `--json` |
+| Run-line | `--image`, `--mem`, `--cpus`, `--no-project`, `-d`/`--detach`, `--skills`, `--network`, `--offline`, `--tty`, `--no-tty`, `--user`, `--workdir`, `--pass-env`, `--isolation`, `--publish` and `--json` |
 
 Brig refuses any other flag in the global position by name:
 
@@ -1508,7 +1514,7 @@ On a run line with no ref, `--target`, `--session`, `-f`, `--approve` and
 | Flag | Value | Default | Notes |
 | --- | --- | --- | --- |
 | `--image IMAGE` | image ref | the agent's own | guest image to boot |
-| `--home PATH` | host directory | `~/.brig/homes/<sandbox>` | mounted as the guest home. Replaces `--workspace`, see [migration.md](migration.md). The environment variable is still `BRIG_WORKSPACE`. There is no `BRIG_HOME` |
+| `--home PATH` | (removed) | | removed in v0.8.0, and refused with exit `2` wherever it is on the line. The guest home is in the sandbox. See [The guest home](migration.md#the-guest-home) |
 | `--mem MB` | number | the agent's own (`4096` for most shipped agents) | guest memory |
 | `--cpus N` | number | the agent's own (`4` for most shipped agents) | guest vCPUs |
 | `--no-project` | (none) | off | mount no project this run, even one this session ran with before. On any verb but `run` and `plan`, refused by name as a usage error |
@@ -1754,7 +1760,7 @@ tables mark them "global only".
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `BRIG_WORKSPACE` | `~/.brig/homes/<sandbox>` | host directory mounted as the guest home. A named session appends `-<slug>` to one you set. Brig deletes the default one on `brig rm`, and never deletes one you set. A sandbox that a release before 0.3.0 started on `~/brig/<agent>` keeps that home, and Brig does not delete it |
+| `BRIG_WORKSPACE` | (removed) | removed in v0.8.0. A run that sets it is refused. The guest home is in the sandbox. See [The guest home](migration.md#the-guest-home) |
 | `BRIG_NAME` | `brig-<agent>` | the sandbox's own name. Must begin with `brig-`, or `brig ls` and `brig rm --all` cannot find it. A name that begins with `brig--` is refused: those names belong to [Brigfile](brigfile.md) targets. A named session appends `-<slug>` |
 | `BRIG_PROFILE_DIR` (global only) | `$XDG_CONFIG_HOME/brig`, which is `~/.config/brig` when that is unset | where your own agent files live. Brig refuses to start while `BRIG_TEMPLATE_DIR`, removed in v0.5.0, is set and this is not |
 | `BRIG_POLICY_DIR` (global only) | `$XDG_CONFIG_HOME/brig/policies` | where policy files live |

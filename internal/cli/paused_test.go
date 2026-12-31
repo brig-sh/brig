@@ -190,9 +190,8 @@ func profileRuntime(t *testing.T, rt runtime.Runtime) (home string) {
 	withRuntime(t, rt)
 	t.Setenv("BRIG_VERIFY", "off")
 	t.Setenv("BRIG_GATEWAY_DIR", t.TempDir())
-	home = filepath.Join(t.TempDir(), "home")
-	t.Setenv("BRIG_WORKSPACE", home)
-	return home
+	t.Setenv("BRIG_STATE_DIR", t.TempDir())
+	return filepath.Join(os.Getenv("BRIG_STATE_DIR"), "persist", "brig-claude-code")
 }
 
 // A paused sandbox is refused ahead of BuildEnv, which reads secrets and writes

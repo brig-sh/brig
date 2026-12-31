@@ -220,8 +220,9 @@ type TargetSessionProject struct {
 	Guest string `json:"guest"`
 }
 
-// TargetSessionHome is the session's guest home on the host, and where it is
-// mounted in the guest when brig recorded that.
+// TargetSessionHome is the session's guest home. Guest is where it is in the
+// sandbox, when brig recorded that. Host is the directory of the paths the
+// profile keeps across boots: the home itself is not on the host.
 type TargetSessionHome struct {
 	Host  string `json:"host"`
 	Guest string `json:"guest,omitempty"`
@@ -284,11 +285,10 @@ func printTargetSession(w io.Writer, d TargetSessionDocument, ref projectRef) {
 		row("PROFILE", d.Profile)
 	}
 	row("PROJECT", d.Project.Host+" (mounted at "+d.Project.Guest+")")
-	home := d.Home.Host
 	if d.Home.Guest != "" {
-		home += " (mounted at " + d.Home.Guest + ")"
+		row("HOME", d.Home.Guest+" (in the sandbox)")
 	}
-	row("HOME", home)
+	row("KEPT", d.Home.Host)
 	if d.Brigfile != "" {
 		row("BRIGFILE", d.Brigfile)
 	}

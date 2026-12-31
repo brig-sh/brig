@@ -22,7 +22,6 @@ func agentRmHost(t *testing.T, rt runtime.Runtime, names ...string) string {
 	dir := t.TempDir()
 	t.Setenv("BRIG_PROFILE_DIR", dir)
 	t.Setenv("BRIG_STATE_DIR", t.TempDir())
-	t.Setenv("BRIG_WORKSPACE", t.TempDir())
 	t.Setenv("BRIG_VERIFY", "off")
 	t.Setenv("BRIG_RUNTIME", "")
 	t.Setenv("BRIG_NAME", "")

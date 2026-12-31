@@ -93,7 +93,7 @@ Every piece of state a run needs is still on your disk:
 | --- | --- |
 | Profiles | `~/.config/brig` |
 | Secrets | Your login keychain or keyring |
-| Guest homes | `~/.brig/homes` |
+| The paths a profile keeps across boots | `~/.brig/persist` |
 | Sessions | The inventory of `brigd` |
 
 The login token is stored in your keychain under its own service, and a

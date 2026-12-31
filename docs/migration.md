@@ -4,8 +4,9 @@ Brig v0.5.0 removed the retired spellings, with two exceptions. `brig exec`
 stays until `brig sh` can pipe the output of a command, and its notice says
 that instead of a release. v0.7.0 removed the flat form of a
 [policy document](#policy-documents). v0.8.0 removed the
-[nerdctl runtime](#the-nerdctl-runtime), and no release before it printed a
-notice. `brig run` is never removed.
+[nerdctl runtime](#the-nerdctl-runtime) and
+[the guest home on the host](#the-guest-home), and no release before it
+printed a notice of either. `brig run` is never removed.
 [Stability](stability.md#retired-spellings) has the rule.
 
 Brig refuses a removed command or subcommand as a usage error, with exit code
@@ -23,7 +24,7 @@ To find removed spellings in a script, run
 [`script/check-retired-spellings.sh`](../script/check-retired-spellings.sh)
 over it.
 
-Five changes are not spellings:
+Six changes are not spellings:
 
 - A word on the `brig run` line
   [changed meaning](#one-word-whose-meaning-changed), and Brig prints no
@@ -35,6 +36,9 @@ Five changes are not spellings:
 - The [boot bundle moved](#boot-assets) to another repository.
 - Brig drives hull alone. [The nerdctl runtime](#the-nerdctl-runtime) says
   what to do before and after that upgrade.
+- The guest home is in the sandbox, and no host directory is mounted as it.
+  [The guest home](#the-guest-home) says where the old homes are and what
+  persists now.
 
 ## Verbs
 
@@ -98,7 +102,8 @@ Two differences remain:
 | 0.5.0 | `-t IMAGE` | `--image IMAGE` |
 | 0.5.0 | `-m MB` | `--mem MB` |
 | 0.5.0 | `-n NAME`, `--name NAME` | `<agent>@<label>` |
-| 0.5.0 | `-w PATH`, `--workspace PATH` | `--home PATH` |
+| 0.5.0 | `-w PATH`, `--workspace PATH` | `brig run <ref> <dir>`, a project. See [The guest home](#the-guest-home) |
+| 0.8.0 | `--home PATH` | `brig run <ref> <dir>`, a project. See [The guest home](#the-guest-home) |
 
 These letters went back to the agents: `-n`, `-m` and `-w` are flags of
 Claude Code, Codex, Gemini or opencode. After the ref, each is the agent's
@@ -112,6 +117,10 @@ same flag:
 ```
 brig: `-t` was removed; use `--image`
 ```
+
+`--home` is the exception: Brig refuses it wherever it is on the line, and
+never hands it to the agent. A script that named a guest home would
+otherwise start the agent with a flag it does not know.
 
 `--memory` is a current spelling of `--mem`. The help text does not show it,
 and completion does not offer it.
@@ -225,8 +234,8 @@ stops.
 
 The words are positional parameters. A login profile that runs a top-level
 `shift` or `set --` rewrites them, and so rewrites the command. This applies
-to `/etc/profile` in the image. It also applies to a `.bash_profile` in your
-guest home when the profile mounts that home at the guest user's `$HOME`.
+to `/etc/profile` in the image. It also applies to a `.bash_profile` in the
+guest home, which is the image's own.
 Move the `shift` or `set --` into a function, where bash scopes it to the
 call. See [Guest image](guest-image.md).
 
@@ -492,6 +501,7 @@ routes:
 | --- | --- | --- |
 | 0.2.0 | `BRIG_CREDENTIALS_CMD` | declare the credential under `secrets:`, then run `brig secret import <agent> <name> --from-command '<command>'` |
 | 0.5.0 | `BRIG_TEMPLATE_DIR` | `BRIG_PROFILE_DIR` |
+| 0.8.0 | `BRIG_WORKSPACE` | unset it, and name a project on the run line. See [The guest home](#the-guest-home) |
 | 0.8.0 | `BRIG_RUNTIME=nerdctl` | unset `BRIG_RUNTIME`, or set it to `hull`. See [The nerdctl runtime](#the-nerdctl-runtime) |
 | 0.8.0 | `BRIG_RUNTIME=docker` | unset `BRIG_RUNTIME`, or set it to `hull` |
 | 0.8.0 | `BRIG_CONTAINERD_RUNTIME` | unset it. `io.containerd.urunc.v2` is still accepted. hull boots every sandbox through `io.containerd.urunc.v2` |
@@ -602,10 +612,9 @@ brig rm <ref> --forget
 ```
 
 `--forget` works under hull, on a host with no runtime at all, and for a
-session whose profile you deleted. It keeps the guest home. For a guest home
-that Brig created for that session alone, the next run of the ref deletes it.
-If the nerdctl sandbox still runs on that home, the run deletes it underneath
-the sandbox, so remove the sandbox first.
+session whose profile you deleted. It keeps the guest home of that session,
+which Brig no longer mounts or deletes. See
+[The guest home](#the-guest-home).
 
 ### What `--forget` leaves on the host
 
@@ -681,6 +690,101 @@ boot. See
 - A run with a network boots only on the `hvi` monitor.
 - A run on `firecracker` is refused.
 - No other containerd shim can be chosen.
+
+## The guest home
+
+v0.8.0 keeps the guest home in the sandbox. Before it, every sandbox got a
+host directory mounted read-write as its home: `~/.brig/homes/<sandbox>`, or
+one you named with `--home` or `BRIG_WORKSPACE`. That share was the one
+place where a sandbox could influence what Brig writes on the host, it put
+whatever a process wrote in the home on host disk, and a guest user other
+than root could not write it on a rootful Linux install. No release before
+v0.8.0 printed a notice of this removal. See
+[Stability](stability.md#retired-spellings).
+
+### What changed
+
+- `HOME` is the profile's `guestHome` on the sandbox's own disk. It starts
+  from the image at every boot, so a file in it is gone after `brig stop`
+  and `brig run`, after a resize, and after any restart Brig makes.
+- The project you name on the run line is shared at `/work/<name>`, as
+  before. Keep your work there.
+- A profile keeps a path of the home across boots with a `volumes:` entry
+  of `kind: hostmount`. Those paths live in `~/.brig/persist/<sandbox>`, and
+  `brig rm` deletes them with the sandbox. `claude-code` keeps eight paths
+  under `~/.claude`. The `codex`, `gemini`, `grok`, `opencode`, `pi`,
+  `cursor` and `ubuntu` profiles keep nothing, so a login made in one of
+  those guests lasts until the sandbox stops. See
+  [Volumes](profiles.md#volumes).
+- The `ubuntu` profile's `guestHome` is `/root`. It was `/root/work`, where
+  the host directory was mounted.
+- Tool caches, shell history and dotfile changes in the home go at each
+  boot, as a package installed outside the home always did.
+
+### `--home` and `BRIG_WORKSPACE`
+
+There is no way to keep a host directory as the guest home. `--home` is a
+usage error, with exit code 2, wherever it is on the line:
+
+```
+brig: `--home` was removed: the guest home is in the sandbox, and brig shares no host directory as it. To keep work on the host, name a project: `brig run <ref> <dir>`. See docs/migration.md
+```
+
+A run with `BRIG_WORKSPACE` set is refused too. Unset it, and take it out of
+your shell profile:
+
+```
+brig: BRIG_WORKSPACE has been removed: brig no longer shares a host directory as the guest home. The home is in the sandbox and lasts until it stops. To keep work, name a project (brig run <ref> <dir>), which is shared at /work/<name>; a profile keeps the paths its volumes: name as kind: hostmount. See docs/migration.md
+```
+
+### The homes of older releases
+
+Brig leaves every old guest home where it is. It does not mount it, read it
+or delete it.
+
+| The session was started | Its home is |
+| --- | --- |
+| with no `--home`, by v0.3.0 or later | `~/.brig/homes/<sandbox>` |
+| with `--home` or `BRIG_WORKSPACE` | the directory you named |
+| by a release before v0.3.0 | `~/brig/<profile>`, or `~/brig/<profile>-<label>` |
+
+The first run of such a session names the old home once. `brig rm` leaves it
+and says where it is:
+
+```
+brig: removed claude-code and its kept files in /Users/alex/.brig/persist/brig-claude-code
+  ↳ the guest home /Users/alex/.brig/homes/brig-claude-code, which an older brig mounted, stays on the host; delete it yourself once you have what you need from it
+```
+
+Before v0.8.0, `brig rm` deleted a home under `~/.brig/homes`. Now you
+delete it, once you have copied out what you need.
+
+A sandbox that an older Brig left running still has its home mounted. The
+next command for it restarts it, and says so. For a profile that keeps
+nothing, Brig restarts it when the guest home it finds is a mount.
+
+### Carry Claude Code's state over
+
+The eight paths that `claude-code` keeps were in `.claude` of the old home.
+To keep your conversations, settings and plugins, run the session once with
+v0.8.0, which creates the persist directory, stop it, and copy them in:
+
+```bash
+brig run -d claude
+brig stop claude
+old=~/.brig/homes/brig-claude-code/.claude
+new=~/.brig/persist/brig-claude-code/.claude
+for p in .claude.json settings.json CLAUDE.md history.jsonl \
+         sessions projects plugins skills; do
+  [ -e "$old/$p" ] && cp -R "$old/$p" "$new/"
+done
+```
+
+Copy while the sandbox is stopped, and after that first run: Brig deletes a
+persist directory that no session owns before it boots on it. Copy only
+files you trust: a sandbox wrote the old home. Brig refuses a
+symlink at any of these paths. See
+[Writing into the persist directory](security.md#writing-into-the-persist-directory).
 
 ## The words `agent` and `profile`
 

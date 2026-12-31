@@ -39,10 +39,11 @@ func (r *keptRuntime) Exists(string) (bool, error) {
 	return r.exists, r.existsErr
 }
 
-// keptConfig is livenessConfig on rt.
+// keptConfig is livenessKeptConfig on rt: a profile that keeps a path, so a
+// case can have the running guest mount another directory.
 func keptConfig(t *testing.T, rt *keptRuntime) *Config {
 	t.Helper()
-	c := livenessConfig(t, &rt.livenessRuntime)
+	c := livenessKeptConfig(t, &rt.livenessRuntime)
 	c.Runtime = rt
 	return c
 }
@@ -246,8 +247,8 @@ func TestARestartBrigMakesOnItsOwnKeepsTheBootRevocation(t *testing.T) {
 		},
 		"stale share": func(t *testing.T) (*Config, *livenessRuntime) {
 			rt := &livenessRuntime{running: true}
-			c := livenessConfig(t, rt)
-			// The running guest no longer mounts this workspace.
+			c := livenessKeptConfig(t, rt)
+			// The running guest no longer mounts this persist directory.
 			rt.workspace = t.TempDir()
 			return c, rt
 		},
@@ -297,8 +298,13 @@ func TestARevokedGuestWithAServerIsNotRestartedUntilItIsStopped(t *testing.T) {
 	if err := runtime.RecordBootedNet("brig-claude-code", NetIsolated.RuntimeNet()); err != nil {
 		t.Fatal(err)
 	}
-	// Up, and no longer mounting this home, so brig would restart it.
+	// A profile that keeps a path, so the guest has a share to go stale.
+	p.Volumes = keptVolumes()
+	// Up, and no longer mounting this directory, so brig would restart it.
 	rt := &mcpRuntime{livenessRuntime: &livenessRuntime{running: true, workspace: t.TempDir()}}
+	// The boot after the stop mounts the kept path, which a guestFake answers.
+	rt.guest = newGuestFake()
+	rt.guest.sharePersist(".state/kept")
 	broker := revokedForBoot("brig-claude-code")
 	old := oldBoot(t, "brig-claude-code")
 	load := func() *Config {

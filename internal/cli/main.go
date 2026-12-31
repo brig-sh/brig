@@ -132,7 +132,6 @@ keeps parsing, and a machine-readable dump stays a place a secret cannot leak.
 
 flags (before the agent's own arguments; -- ends brig's parsing):
       --image IMAGE      guest image to boot
-      --home PATH        host directory to mount as the guest home
       --no-project       with run or plan: this session's project is not
                          mounted, whatever it ran with last
       --mem MB           guest memory
@@ -173,8 +172,9 @@ quotes what the runtime said whether or not you asked. brig info prints the
 envelope on demand, without booting anything.
 
 The sandbox keeps running between commands, so a second run is immediate.
-The guest home is a host directory. It survives brig stop, and brig rm
-deletes it unless you named it with --home or BRIG_WORKSPACE.
+The guest home is in the sandbox, and goes when the sandbox stops. A project
+you name is shared from the host and stays there. A profile can name paths
+of the home to keep across boots; brig rm deletes them with the sandbox.
 
 Any Linux CLI in an OCI image runs under brig, if the image also carries the
 utilities brig uses to set the sandbox up and deliver the credential: a shell
@@ -187,7 +187,6 @@ Building an image for one is documented at
   https://github.com/brig-sh/community-images/blob/main/docs/bring-your-own-image.md
 
 settings (BRIG_<AGENT>_<KEY> wins over BRIG_<KEY>; docs/cli.md has them all):
-  BRIG_WORKSPACE       host directory mounted as the guest home
   BRIG_IMAGE           guest image
   BRIG_PULL            missing (default) | always | never
   BRIG_SKILLS          1 to copy your ~/.claude skills and plugins into the guest
@@ -882,7 +881,7 @@ func dispatch(args []string) error {
 	// whenever the two differ. A name that sanitises onto another session's
 	// sandbox is refused later, at EnsureRunning; this only names the directory.
 	if cfg.RawName != "" && cfg.RawName != cfg.Slug {
-		warnf("session %q uses %s (sandbox %s)", cfg.RawName, cfg.Workspace, cfg.VMName)
+		warnf("session %q uses sandbox %s", cfg.RawName, cfg.VMName)
 	}
 	// The sandbox name for the Run object, now that Load has resolved it. A
 	// refusal before this point (an unknown agent) prints the object with the
@@ -1322,10 +1321,11 @@ var brigFlags = []struct {
 	shOnly bool
 }{
 	{long: "image", value: true, position: posRun},
-	// --home is the guest home. The home and the project are two directories
-	// on one line, and "workspace", the word it replaced, could not say which
-	// of them it meant.
-	{long: "home", value: true, position: posRun},
+	// --home named a host directory for the guest home, and is removed. It
+	// is still read here, so that the line is refused wherever the flag is,
+	// and never handed to the agent as a flag of its own. See homeRemoved.
+	// Marked undocumented so that completion does not offer it.
+	{long: "home", value: true, position: posRun, undocumented: true},
 	// --mem is the spelling; --memory is what it was called first and still
 	// answers, because a line that works today keeps working. Both write one
 	// value in parse, so the last one on the line wins.
@@ -1448,8 +1448,8 @@ var removedFlags = map[string]struct{ was, now string }{
 	"-m":          {"-m", "--mem"},
 	"-n":          {"-n", "<agent>@<label>"},
 	"--name":      {"--name", "<agent>@<label>"},
-	"-w":          {"-w", "--home"},
-	"--workspace": {"--workspace", "--home"},
+	"-w":          {"-w", homeReplacement},
+	"--workspace": {"--workspace", homeReplacement},
 	"-q":          {"brig <verb> <ref> -q", "brig -q <verb> <ref>"},
 	"--quiet":     {"brig <verb> <ref> --quiet", "brig --quiet <verb> <ref>"},
 }
@@ -2252,6 +2252,9 @@ func parse(verb string, args []string) (o options, profileName string, tail []st
 		}
 		return options{}, "", nil, rewriteFlagError(err)
 	}
+	if seen(fs, "home") {
+		return options{}, "", nil, homeRemoved()
+	}
 	o.targetGiven, o.fileGiven = seen(fs, "target"), seen(fs, "file", "f")
 	o.sessionGiven = seen(fs, "session")
 	o.userGiven, o.cwdGiven = seen(fs, "user"), seen(fs, "workdir")
@@ -3040,30 +3043,11 @@ func splitSandboxName(vmName string) (profileName, slug string, ok bool) {
 	return "", "", false
 }
 
-// workspaceOf recovers the workspace for a sandbox: what it was started with
-// if brig recorded that, and otherwise the path the profile it was named after
-// would derive. A sandbox brig did not name has none to report.
-//
-// The recorded path wins over the derivation, and over an ambient
-// BRIG_WORKSPACE that the derivation would otherwise pick up. This column says
-// what a sandbox is mounting, not what a run started from this shell would
-// mount: a session created with -w has a directory neither of those two can
-// name, and reporting the derived one was reporting the wrong directory with
-// no sign that it was wrong.
-func workspaceOf(vmName string, rt runtime.Runtime) string {
-	if ws := wrap.WorkspaceOfSandbox(vmName); ws != "" {
-		return ws
-	}
-	name, slug, ok := splitSandboxName(vmName)
-	if !ok {
-		return ""
-	}
-	t, _ := profile.Lookup(name)
-	cfg, err := wrap.Load(t, wrap.Options{Name: slug}, rt)
-	if err != nil {
-		return ""
-	}
-	return cfg.Workspace
+// workspaceOf is the directory of the files brig keeps for a sandbox across
+// boots, or "" when there is none on disk. The column and the JSON field keep
+// the name they had when it was the host directory mounted as the guest home.
+func workspaceOf(vmName string, _ runtime.Runtime) string {
+	return wrap.EphemeralHomeOf(vmName)
 }
 
 // removeOpts is what rm reads for itself before the run line: --all, --dry-run
@@ -3321,7 +3305,7 @@ func removeSandbox(cfg *wrap.Config, ref string, dryRun bool) error {
 		// workspace sentence is a notice, on stderr like the one the real
 		// removal prints, so -q and a redirect treat both paths the same.
 		if home := wrap.EphemeralHomeOf(cfg.VMName); home != "" {
-			fmt.Printf("would remove %s (sandbox %s) and its guest home %s\n",
+			fmt.Printf("would remove %s (sandbox %s) and its kept files in %s\n",
 				ref, cfg.VMName, home)
 			for _, n := range kept(cfg, false) {
 				warnf("%s", n)
@@ -3347,27 +3331,34 @@ func removeSandbox(cfg *wrap.Config, ref string, dryRun bool) error {
 		return fmt.Errorf("removed %s, but %w. The next run of %s deletes what is left",
 			ref, cfg.HomeErr, ref)
 	case cfg.RemovedHome != "":
-		warnf("%s", notes(notice.New("removed "+ref+" and its guest home "+cfg.RemovedHome), kept(cfg, false)))
+		warnf("%s", notes(notice.New("removed "+ref+" and its kept files in "+cfg.RemovedHome), kept(cfg, false)))
 	default:
 		warnf("%s", notes(notice.New("removed "+ref), kept(cfg, true)))
 	}
 	return nil
 }
 
-// kept is what rm leaves on the host, as notes: the guest home, when home
-// asks and there is one, and the project. An ephemeral home that was never
-// created is not mentioned, since there is nothing on the host to find.
-// brig never deletes a project, whichever kind of guest home the session has,
-// and whether or not this run could mount it.
+// kept is what rm leaves on the host, as notes: the sandbox's kept files,
+// when home asks and they are there, the guest home an older release kept for
+// the session, and the project. brig never deletes that home or a project.
 //
 // Notes rather than a block, because the preview prints its heading on
 // stdout and these on stderr, and an rm that fails has an error instead.
 func kept(cfg *wrap.Config, home bool) []string {
 	var out []string
 	if home {
-		if _, err := os.Stat(cfg.Workspace); err == nil || !cfg.EphemeralHome {
-			out = append(out, "the guest home "+cfg.Workspace+" stays on the host")
+		if _, err := os.Stat(cfg.Workspace); err == nil {
+			out = append(out, "its kept files in "+cfg.Workspace+" stay on the host")
 		}
+	}
+	// Remove read it before it forgot the session. A preview has removed
+	// nothing, and reads it now.
+	old := cfg.OldHome
+	if old == "" {
+		old = wrap.OldHomeOf(cfg.VMName)
+	}
+	if old != "" {
+		out = append(out, oldHomeStays(old))
 	}
 	if p := cfg.KeptProject(); p != "" {
 		out = append(out, "the project "+p+" stays on the host")
@@ -3378,17 +3369,25 @@ func kept(cfg *wrap.Config, home bool) []string {
 // forgetNotes is what rm leaves on the host when it forgets the session of a
 // sandbox the runtime reported missing, as notes.
 //
-// A guest home brig created stays. rm deletes one only with its sandbox, and
+// The sandbox's kept files stay. rm deletes them only with the sandbox, and
 // here the runtime's answer may come from metadata hull cannot read. The next
-// run of the ref deletes it, once it finds no session owning it, and until
-// then the reader can still copy work out of it. The boot notice said rm
-// deletes that home, so rm says where it is and what will.
+// run of the ref deletes them, once it finds no session owning them, and until
+// then the reader can still copy work out. The boot notice said rm deletes
+// them, so rm says where they are and what will.
 func forgetNotes(cfg *wrap.Config, ref string) []string {
 	if home := wrap.EphemeralHomeOf(cfg.VMName); home != "" {
-		return append([]string{"the guest home " + home + " stays on the host; the next run of " +
+		return append([]string{"its kept files in " + home + " stay on the host; the next run of " +
 			ref + " deletes it"}, kept(cfg, false)...)
 	}
 	return kept(cfg, true)
+}
+
+// oldHomeStays is the note of rm on a guest home an older release kept on the
+// host. brig mounts none now and deletes none: only the user knows whether a
+// file in it is worth keeping.
+func oldHomeStays(home string) string {
+	return "the guest home " + home + ", which an older brig mounted, stays on the host; " +
+		"delete it yourself once you have what you need from it"
 }
 
 // notes adds each of lines to b as a note.
@@ -3488,11 +3487,12 @@ func unloadedSession(ref string) (wrap.RecordedSession, bool) {
 }
 
 // unloadedStays is what rm of a recorded session leaves on the host, as rm of
-// a loaded profile says it: a guest home you named, and the project.
+// a loaded profile says it: the guest home an older release kept for it, and
+// the project.
 func unloadedStays(rec wrap.RecordedSession) []string {
 	var stays []string
-	if !rec.Ephemeral && rec.Home != "" {
-		stays = append(stays, "the guest home "+rec.Home+" stays on the host")
+	if old := wrap.OldHomeOf(rec.Sandbox); old != "" {
+		stays = append(stays, oldHomeStays(old))
 	}
 	if rec.Project != "" {
 		stays = append(stays, "the project "+rec.Project+" stays on the host")
@@ -3527,7 +3527,7 @@ func forgetUnloaded(ref string, dryRun bool) (handled bool, err error) {
 		// Not only "the next run deletes it", as for a loaded profile: with no
 		// profile, that run answers "unknown profile".
 		profile, _, _ := strings.Cut(ref, "@")
-		stays = append([]string{"the guest home " + home + " stays on the host; delete it yourself, or run " + ref +
+		stays = append([]string{"its kept files in " + home + " stay on the host; delete them yourself, or run " + ref +
 			" with the directory of profile " + profile + " in BRIG_PROFILE_DIR, which deletes it"}, stays...)
 	}
 	cfg := &wrap.Config{VMName: rec.Sandbox, Runtime: rt}
@@ -3579,7 +3579,7 @@ func removeUnloaded(ref string, dryRun bool) (handled bool, err error) {
 	stays := unloadedStays(rec)
 	if dryRun {
 		if home := wrap.EphemeralHomeOf(name); home != "" {
-			fmt.Printf("would remove %s (sandbox %s) and its guest home %s\n", ref, name, home)
+			fmt.Printf("would remove %s (sandbox %s) and its kept files in %s\n", ref, name, home)
 		} else {
 			fmt.Printf("would remove %s (sandbox %s)\n", ref, name)
 		}
@@ -3605,7 +3605,7 @@ func removeUnloaded(ref string, dryRun bool) (handled bool, err error) {
 			"with the directory of profile %s in BRIG_PROFILE_DIR, which deletes what is left",
 			ref, homeErr, ref, profile)
 	case home != "":
-		warnf("%s", notes(notice.New("removed "+ref+" and its guest home "+home), stays))
+		warnf("%s", notes(notice.New("removed "+ref+" and its kept files in "+home), stays))
 	default:
 		warnf("%s", notes(notice.New("removed "+ref), stays))
 	}
@@ -3629,9 +3629,9 @@ func recordedSandboxPresent(rt runtime.Runtime, name string) bool {
 	return false
 }
 
-// removeAll stops and removes every sandbox brig started, and the guest homes
-// brig created for them. Guest homes named with --home and projects are left
-// alone: they are the user's directories.
+// removeAll stops and removes every sandbox brig started, and the files brig
+// kept for each. Projects are left alone, and so are the guest homes an older
+// release kept on the host: they are the user's directories.
 //
 // It says what it is about to remove and asks first. Without a terminal there
 // is nobody to answer, and assuming yes would make the scripted case the one
@@ -3719,7 +3719,7 @@ func removeAll(spelling string, args []string, o removeOpts) error {
 	} else if len(ids) > 0 {
 		warnf("revoked the session tokens the credential broker still held for %s", strings.Join(ids, ", "))
 	}
-	warnf("%s", notice.Newf("removed %d sandbox(es) and %d guest home(s) brig created", removed, homesGone).
+	warnf("%s", notice.Newf("removed %d sandbox(es) and the kept files of %d", removed, homesGone).
 		Note("%s", namedHomesStay))
 	// The shared network gateway too, once nothing is on it. Apart from the
 	// list below, for the reason on runtime.SharedNetworkPruner. It runs with
@@ -3796,8 +3796,8 @@ func removalList(list []runtime.Instance) string {
 	return b.String()
 }
 
-// homes are the notes on which guest homes removing list deletes and which it
-// keeps, for the question and the preview of `rm --all`.
+// homes are the notes on what removing list deletes with the sandboxes and
+// what it keeps, for the question and the preview of `rm --all`.
 func homes(list []runtime.Instance) []string {
 	n := 0
 	for _, inst := range list {
@@ -3806,14 +3806,14 @@ func homes(list []runtime.Instance) []string {
 		}
 	}
 	return []string{
-		fmt.Sprintf("%d guest home(s) brig created go with them", n),
+		fmt.Sprintf("the kept files of %d go with them", n),
 		namedHomesStay,
 	}
 }
 
 // namedHomesStay is what rm --all leaves alone, said by its preview, its
 // question and its summary.
-const namedHomesStay = "guest homes named with --home and projects stay on the host"
+const namedHomesStay = "projects, and guest homes an older brig mounted, stay on the host"
 
 // confirmRemoveAll names every sandbox `rm --all` is about to remove and asks.
 // Nothing to remove is nothing to ask about, and -y is the answer given in
@@ -4825,6 +4825,18 @@ var removedVerbs = map[string]string{
 	"create":   "brig run -d <ref>",
 	"env":      "brig info <ref>",
 	"reset":    "brig rm --all",
+}
+
+// homeReplacement is what a line that named a guest home is told to use.
+const homeReplacement = "brig run <ref> <dir>"
+
+// homeRemoved is the refusal of --home: a usage error, exit 2, like every
+// removed spelling. It says more than removedf does, since no flag replaces
+// this one: nothing mounts a host directory as the guest home.
+func homeRemoved() error {
+	return usagef("`--home` was removed: the guest home is in the sandbox, and brig shares no host "+
+		"directory as it. To keep work on the host, name a project: `%s`. See docs/migration.md",
+		homeReplacement)
 }
 
 // removedf is the refusal of a removed spelling: a usage error, exit 2, that

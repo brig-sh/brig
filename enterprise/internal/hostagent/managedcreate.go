@@ -51,8 +51,9 @@ type createRequest struct {
 	Ctx     context.Context
 	Profile string
 	Name    string
-	// Home is the guest home the sandbox mounts, one of the agent's own: see
-	// sandboxHomes. The load takes no other.
+	// Home is the sandbox's persist directory, one of the agent's own: see
+	// sandboxHomes. The load takes no other. The name is from when it was
+	// the host directory a sandbox mounted as its guest home.
 	Home     string
 	CPUs     int64
 	MemMB    int64
@@ -114,9 +115,10 @@ func (o sandboxOps) load(req createRequest) (*loadedSandbox, error) {
 	}
 	cfg, err := wrap.Load(t, wrap.Options{
 		Name: req.Name,
-		// Named, so that no home comes from the session index, from a home an
-		// older release left or from BRIG_WORKSPACE. Load puts the session's
-		// name after it, as it does after the profile's in the sandbox name.
+		// Named, so that the sandbox's persist directory is the agent's own
+		// and not the one brig keeps for a person's session of the name. Load
+		// puts the session's name after it, as it does after the profile's in
+		// the sandbox name.
 		Workspace: filepath.Join(filepath.Dir(req.Home), wrap.NamePrefix+t.Name),
 		NoProject: true,
 		Mem:       int(req.MemMB),
@@ -245,11 +247,18 @@ func (s sandboxRecords) remove(sandbox string) error {
 	return nil
 }
 
-// sandboxHomes are the guest homes of the sandboxes a managed host created,
-// one directory each, beside the records. wrap.Load is given one by name, so a
-// managed sandbox never mounts a home that brig remembers for a session of a
-// person. brig takes a home it was given for the user's and never deletes it,
-// so the agent does: with the sandbox, and before a create uses the name again.
+// sandboxHomes are the persist directories of the sandboxes a managed host
+// created, one directory each, beside the records: where a sandbox's profile
+// keeps the paths it names across boots. The guest home itself is in the
+// sandbox, on no host directory. A sandbox mounts its persist directory, at
+// /brig/persist, only when its profile has a hostmount volume. wrap.Load is
+// given one by name, so a managed sandbox never gets the directory that brig
+// keeps for a session of a person. brig takes a directory it was given for
+// the caller's and never deletes it, so the agent does: with the sandbox, and
+// before a create uses the name again.
+//
+// The code and the words the agent sends call each one a guest home, which is
+// what it was when a sandbox mounted a host directory as its home.
 type sandboxHomes struct {
 	dir string
 }

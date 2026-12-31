@@ -52,7 +52,6 @@ func brokeredLoad(t *testing.T, doc string, source PolicySource, edit func(*prof
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("BRIG_STATE_DIR", filepath.Join(dir, "state"))
-	t.Setenv("BRIG_WORKSPACE", filepath.Join(dir, "ws"))
 	t.Setenv("BRIG_POLICY_DIR", filepath.Join(dir, "policies"))
 	t.Setenv("GH_TOKEN", "ambient-gh-token-value")
 	if err := os.MkdirAll(filepath.Join(dir, "policies"), 0o700); err != nil {

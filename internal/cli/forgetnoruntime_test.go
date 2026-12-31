@@ -23,7 +23,7 @@ func noRuntimeHost(t *testing.T, kind, brigRuntime string) (string, *[]string) {
 	t.Setenv("BRIG_GATEWAY_DIR", t.TempDir())
 	t.Setenv("BRIG_RUNTIME", brigRuntime)
 	state := os.Getenv("BRIG_STATE_DIR")
-	home := filepath.Join(state, "homes", "brig-faker-x1")
+	home := filepath.Join(state, "persist", "brig-faker-x1")
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		t.Fatal(err)
 	}

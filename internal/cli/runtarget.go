@@ -152,8 +152,8 @@ func runTarget(opts options, tail []string, wantJSON bool) error {
 			sayChanges(stored, subject)
 		}
 		return fmt.Errorf("the sandbox of %s was booted with another configuration, and brig does not "+
-			"start this one on it. `%s --recreate` boots it again on the same guest home, and `%s` "+
-			"removes it and its home", tr.ref, tr.ref.command("run"), tr.ref.command("rm"))
+			"start this one on it. `%s --recreate` boots it again with the files its profile keeps, and `%s` "+
+			"removes it and those files", tr.ref, tr.ref.command("run"), tr.ref.command("rm"))
 	}
 	if err := approve(cfg, tr, subject, d, final, opts, wantJSON); err != nil {
 		return err

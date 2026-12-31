@@ -222,13 +222,22 @@ func loadThroughHull(t *testing.T, p profile.Profile, o Options, script string) 
 	return c
 }
 
-// The guest home is named with its host directory, its guest path and its
-// mode, and the project the same way when the run has one.
+// The guest home is named with its guest path and no host directory, since
+// it is in the sandbox. The persist directory is named only for a profile
+// that keeps a path, and the project with its host directory, its guest path
+// and its mode when the run has one.
 func TestPlanStatesTheHomeAndTheProject(t *testing.T) {
 	c := bindingConfig(t, "")
 	d := c.Plan()
-	if d.Home.Host != c.Workspace || d.Home.Guest != c.Profile.GuestHome || d.Home.Mode != "read-write" {
+	if d.Home.Host != "" || d.Home.Guest != c.Profile.GuestHome || d.Home.Mode != "sandbox" {
 		t.Errorf("home = %+v", d.Home)
+	}
+	if d.Persist != nil {
+		t.Errorf("a profile that keeps nothing planned a share of its persist directory: %+v", d.Persist)
+	}
+	kept := bindingConfig(t, volumeProfile)
+	if p := kept.Plan().Persist; p == nil || p.Host != kept.Workspace || p.Guest != "/brig/persist" || p.Mode != "read-write" {
+		t.Errorf("persist = %+v", p)
 	}
 	if d.Project != nil {
 		t.Errorf("a run with no project planned one: %+v", d.Project)
@@ -289,7 +298,7 @@ func TestPlanDigestIsStableAndMovesWithPermissions(t *testing.T) {
 	}
 
 	for name, change := range map[string]func(c *Config){
-		"home":    func(c *Config) { c.Workspace = "/other" },
+		"home":    func(c *Config) { c.Profile.GuestHome = "/other" },
 		"network": func(c *Config) { c.Network = NetOffline },
 		"policy":  func(c *Config) { c.Policies = []string{"a"} },
 		"egress":  func(c *Config) { c.Egress.Allow = c.Egress.Allow[:1] },

@@ -12,8 +12,8 @@ import (
 // A key is looked up per-agent first, then globally. Per-agent wins so one
 // shell can carry different settings for two agents:
 //
-//	BRIG_CLAUDE_CODE_WORKSPACE  this agent only
-//	BRIG_WORKSPACE              every agent
+//	BRIG_CLAUDE_CODE_IMAGE  this agent only
+//	BRIG_IMAGE              every agent
 type Env struct {
 	get    func(string) (string, bool)
 	prefix string // BRIG_CLAUDE_CODE

@@ -117,9 +117,6 @@ func loadTarget(verb string, opts options, l *brigfile.Loaded) (*targetRun, erro
 	switch {
 	case opts.target == "":
 		return nil, usagef("--target needs a target name")
-	case opts.load.Workspace != "":
-		return nil, usagef("--home and --target ask for different things: a target's guest home is " +
-			"brig's own, named after the project and the target")
 	case opts.load.NoProject:
 		return nil, usagef("--no-project and --target ask for different things: a target's project is " +
 			"set by its Brigfile. To mount none, set projectDir: none on the target")
@@ -264,7 +261,7 @@ func planTarget(opts options, wantJSON bool) error {
 	if changed, _ := cfg.ConfigChanged(); changed {
 		tr.target.Notes = append(tr.target.Notes, "This session's sandbox was booted with a different "+
 			"configuration, so it does not run what this plan shows.\n`"+tr.ref.command("rm")+
-			"` removes it and its guest home.")
+			"` removes it and the files brig kept for it.")
 	}
 	d := cfg.Plan()
 	if wantJSON {

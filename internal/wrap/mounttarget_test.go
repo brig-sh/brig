@@ -8,7 +8,7 @@ import (
 	"github.com/brig-sh/brig/internal/creds"
 )
 
-// relocatedProfile is volumeProfile with the tmpfs moved off the home share.
+// relocatedProfile is volumeProfile with the tmpfs moved out of the home.
 const relocatedProfile = `
 secrets:
   - name: cred
@@ -36,9 +36,7 @@ func relocatedConfig(t *testing.T, g *guestFake) *Config {
 	if err := c.prepareVolumeTargets(); err != nil {
 		t.Fatalf("prepareVolumeTargets: %v", err)
 	}
-	for _, rel := range []string{".claude", ".claude/sessions", ".claude/history.jsonl"} {
-		g.files["/home/x/"+rel] = &guestFile{owner: "x", mode: "700"}
-	}
+	g.sharePersist(".claude/sessions", ".claude/history.jsonl")
 	return c
 }
 
@@ -64,9 +62,9 @@ func TestMountTarget(t *testing.T) {
 	}
 }
 
-// A relocated tmpfs covers nothing in the home, so there is nothing to pin:
-// the tmpfs goes on at at:, and each hostmount is bound from its path in the
-// home share to the same relative path under it.
+// A relocated tmpfs covers nothing in the home: the tmpfs goes on at at:, and
+// each hostmount is bound from its path in the share of the persist directory
+// to the same relative path under it. Nothing is pinned.
 func TestARelocatedTmpfsMountsAtItsOwnPathWithNoPin(t *testing.T) {
 	g := newGuestFake()
 	c := relocatedConfig(t, g)
@@ -74,7 +72,7 @@ func TestARelocatedTmpfsMountsAtItsOwnPathWithNoPin(t *testing.T) {
 		t.Fatalf("deliverSecretFiles: %v\n%s", err, strings.Join(g.log, "\n"))
 	}
 	for _, line := range g.log {
-		if strings.Contains(line, persistRoot) {
+		if strings.Contains(line, "/run/brig/persist") {
 			t.Errorf("a relocated tmpfs was pinned: %q", line)
 		}
 		if strings.HasPrefix(line, "mount -t tmpfs") && !strings.HasSuffix(line, " /brig/claude") {
@@ -83,22 +81,22 @@ func TestARelocatedTmpfsMountsAtItsOwnPathWithNoPin(t *testing.T) {
 	}
 	mkdir := indexOf(t, g.log, "mkdir -p /brig/claude")
 	cover := indexOf(t, g.log, "mount -t tmpfs")
-	sessions := indexOf(t, g.log, "mount --bind /home/x/.claude/sessions /brig/claude/sessions")
-	history := indexOf(t, g.log, "mount --bind /home/x/.claude/history.jsonl /brig/claude/history.jsonl")
+	sessions := indexOf(t, g.log, "mount --bind /brig/persist/.claude/sessions /brig/claude/sessions")
+	history := indexOf(t, g.log, "mount --bind /brig/persist/.claude/history.jsonl /brig/claude/history.jsonl")
 	write := indexOf(t, g.log, "sh -c "+secretFileScript)
 	if mkdir >= cover || cover >= sessions || cover >= history || history >= write {
 		t.Errorf("order was mkdir=%d cover=%d sessions=%d history=%d write=%d\n%s",
 			mkdir, cover, sessions, history, write, strings.Join(g.log, "\n"))
 	}
 	if g.mounts["/home/x/.claude"] {
-		t.Error("something was mounted in the home share")
+		t.Error("something was mounted in the home")
 	}
 	cred := g.files["/brig/claude/.credentials.json"]
 	if cred == nil || cred.body != testCredential {
 		t.Fatalf("credential at /brig/claude = %+v", cred)
 	}
 	if _, ok := g.files["/home/x/.claude/.credentials.json"]; ok {
-		t.Error("a credential was written into the home share")
+		t.Error("a credential was written into the home")
 	}
 	if owner := g.files["/brig/claude"].owner; owner != "x" {
 		t.Errorf("/brig/claude is left owned by %q after delivery", owner)
@@ -179,8 +177,8 @@ func TestCreateTimeVolumesForTheShippedClaudeCodeProfile(t *testing.T) {
 }
 
 // A sandbox still running from before the move has its tmpfs in the home.
-// Binding the hostmounts from there would bind memory, not the share, so the
-// run stops and says to recreate the sandbox instead.
+// A running sandbox cannot move it, so the run stops and says to recreate the
+// sandbox instead.
 func TestARunningSandboxWithTheOldCoverIsRefused(t *testing.T) {
 	g := newGuestFake()
 	c := relocatedConfig(t, g)

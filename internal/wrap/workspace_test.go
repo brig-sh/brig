@@ -97,7 +97,7 @@ func stateFile(t *testing.T, ws string) string {
 	if err := os.MkdirAll(filepath.Join(ws, ".claude"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	return filepath.Join(ws, filepath.FromSlash(claudeState))
+	return filepath.Join(ws, filepath.FromSlash(claudeStateFile))
 }
 
 // mustRoot opens the workspace the way PrepareWorkspace does, for tests that
@@ -180,10 +180,12 @@ func TestTrustGuestCwdSetsOneKeyAndKeepsTheRest(t *testing.T) {
 		t.Errorf("an unrelated key was dropped: %s", blob)
 	}
 	projects := doc["projects"].(map[string]any)
-	// The key is the repository root as the guest sees it, not the cwd. Taken
-	// from the profile rather than spelled out, so moving the guest home does
-	// not silently turn this into an assertion about the old one.
-	want := c.Profile.GuestHome + "/myrepo"
+	// The key is the guest home: a run with no project starts there, and no
+	// host directory maps into it, so the directory brig was run in names
+	// nothing in the guest. Taken from the profile rather than spelled out,
+	// so moving the guest home does not silently turn this into an assertion
+	// about the old one.
+	want := c.Profile.GuestHome
 	entry, ok := projects[want].(map[string]any)
 	if !ok || entry["hasTrustDialogAccepted"] != true {
 		t.Errorf("trust key not set for %s: %s", want, blob)

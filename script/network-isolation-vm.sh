@@ -212,7 +212,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 2' HUP INT TERM
 export BRIG_PROFILE_DIR="$work/profiles" BRIG_POLICY_DIR="$work/policies"
-export BRIG_STATE_DIR="$work/state" BRIG_GATEWAY_DIR="$work/gw" BRIG_WORKSPACE="$work/home"
+export BRIG_STATE_DIR="$work/state" BRIG_GATEWAY_DIR="$work/gw"
 mkdir -p "$BRIG_PROFILE_DIR" "$BRIG_POLICY_DIR" "$BRIG_STATE_DIR" || problem 'cannot create fixture'
 profile="ni-$$-$RANDOM"
 cat >"$BRIG_PROFILE_DIR/$profile.yaml" <<EOF
@@ -244,8 +244,8 @@ pair() {
 	a="$profile@$mode-a"; b="$profile@$mode-b"
 	refs=("$a" "$b")
 	# Only the explicit positive control supplies a --network argument.
-	run_brig -q run -d --no-project --home "$work/home" --publish "$publish_port:8080" ${flags[@]+"${flags[@]}"} "$a" || problem 'A did not boot'
-	run_brig -q run -d --no-project --home "$work/home" ${flags[@]+"${flags[@]}"} "$b" || problem 'B did not boot'
+	run_brig -q run -d --no-project --publish "$publish_port:8080" ${flags[@]+"${flags[@]}"} "$a" || problem 'A did not boot'
+	run_brig -q run -d --no-project ${flags[@]+"${flags[@]}"} "$b" || problem 'B did not boot'
 	boot_a="$(guest "$a" 'cat /proc/sys/kernel/random/boot_id' '')" || problem 'A did not answer'
 	boot_b="$(guest "$b" 'cat /proc/sys/kernel/random/boot_id' '')" || problem 'B did not answer'
 	guest "$a" 'command -v curl >/dev/null && command -v python3 >/dev/null && command -v ip >/dev/null' "$boot_a" >/dev/null || problem 'A needs curl, python3 and ip'

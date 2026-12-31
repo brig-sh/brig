@@ -314,24 +314,27 @@ func TestManagedCreatedSandboxIsThisDeployments(t *testing.T) {
 // bootRuntime is a runtime that boots nothing and says each step worked.
 type bootRuntime struct{ brigruntime.Runtime }
 
-func (*bootRuntime) Kind() string                          { return "hull" }
-func (*bootRuntime) Bin() string                           { return "hull" }
-func (*bootRuntime) Running(string) (bool, error)          { return false, nil }
-func (*bootRuntime) Remove(string) error                   { return nil }
-func (*bootRuntime) PinsDigest() bool                      { return false }
-func (*bootRuntime) Probe(brigruntime.ExecSpec) bool       { return true }
-func (*bootRuntime) List() ([]brigruntime.Instance, error) { return nil, nil }
-func (*bootRuntime) Run(brigruntime.RunSpec) error         { return nil }
+func (*bootRuntime) Kind() string                    { return "hull" }
+func (*bootRuntime) Bin() string                     { return "hull" }
+func (*bootRuntime) Running(string) (bool, error)    { return false, nil }
+func (*bootRuntime) Remove(string) error             { return nil }
+func (*bootRuntime) PinsDigest() bool                { return false }
+func (*bootRuntime) Probe(brigruntime.ExecSpec) bool { return true }
+
+// A boot is followed by execs in the guest: its home is made there, and what
+// brig writes into it goes in with one. Each of them works, and says nothing.
+func (*bootRuntime) Output(brigruntime.ExecSpec) (string, error) { return "", nil }
+func (*bootRuntime) Feed(brigruntime.ExecSpec) error             { return nil }
+func (*bootRuntime) List() ([]brigruntime.Instance, error)       { return nil, nil }
+func (*bootRuntime) Run(brigruntime.RunSpec) error               { return nil }
 
 // fakerProfile makes the profile faker the one the real load finds, on a state
-// directory of its own, which it returns. BRIG_WORKSPACE is set, as the
-// service of an agent could have it.
+// directory of its own, which it returns.
 func fakerProfile(t *testing.T) (state string) {
 	t.Helper()
 	dir, state := t.TempDir(), t.TempDir()
 	t.Setenv("BRIG_PROFILE_DIR", dir)
 	t.Setenv("BRIG_STATE_DIR", state)
-	t.Setenv("BRIG_WORKSPACE", t.TempDir())
 	t.Setenv("BRIG_VERIFY", "off")
 	body := "name: faker\nimage: img\nguestHome: /home/faker\nbinary: agent\nmem: 1024\ncpus: 1\n"
 	if err := os.WriteFile(filepath.Join(dir, "faker.yaml"), []byte(body), 0o600); err != nil {
@@ -397,10 +400,15 @@ func plantSession(t *testing.T, state, ref, sandbox, home string, ephemeral bool
 	return work, index
 }
 
-// The real load mounts the home the agent names and no other, whatever brig
-// remembers for the name or BRIG_WORKSPACE says. A create refuses such a name
-// before the load; this is what holds when a session appears after that. A
-// load with no home named is refused, as it would fall back on those.
+// The real load uses the directory the agent names as the sandbox's persist
+// directory and no other, whatever brig remembers for the name: the guest
+// home an older brig mounted for a person's session, or the directory brig
+// keeps for one now. A create refuses such a name before the load; this is
+// what holds when a session appears after that. A load with no directory
+// named is refused, as it would fall back on brig's own.
+//
+// The faker profile keeps nothing, so the boot shares no host directory at
+// all: not the agent's, and above all not the person's.
 func TestManagedLoadMountsOnlyTheAgentsHome(t *testing.T) {
 	const sandbox = "brig-faker-build-1"
 	for _, ephemeral := range []bool{false, true} {
@@ -425,8 +433,16 @@ func TestManagedLoadMountsOnlyTheAgentsHome(t *testing.T) {
 			if err := l.start(); err != nil {
 				t.Logf("start: %v", err)
 			}
-			if len(rt.shares) != 1 || rt.shares[0].Host != homes.path(sandbox) {
-				t.Errorf("the boot mounts %+v, want %s alone", rt.shares, homes.path(sandbox))
+			if len(rt.shares) != 0 {
+				t.Errorf("the boot mounts %+v, want no host directory", rt.shares)
+			}
+			// The marker brig writes into the persist directory of a run
+			// says which directory the run took for it.
+			if _, err := os.Stat(filepath.Join(homes.path(sandbox), ".brig-workspace")); err != nil {
+				t.Errorf("the run did not take %s for its persist directory: %v", homes.path(sandbox), err)
+			}
+			if _, err := os.Stat(filepath.Join(state, "persist", sandbox)); err == nil {
+				t.Errorf("the run made brig's own directory for the name, %s", filepath.Join(state, "persist", sandbox))
 			}
 			if b, err := os.ReadFile(work); err != nil || string(b) != "a person's" {
 				t.Errorf("the planted home was touched: %q (%v)", b, err)
@@ -4778,7 +4794,6 @@ func TestManagedReconcileFindsAStoppedSandboxTheListLeavesOut(t *testing.T) {
 func TestManagedLoadRefusesAProfileAlias(t *testing.T) {
 	t.Setenv("BRIG_PROFILE_DIR", t.TempDir())
 	t.Setenv("BRIG_STATE_DIR", t.TempDir())
-	t.Setenv("BRIG_WORKSPACE", t.TempDir())
 	t.Setenv("BRIG_VERIFY", "off")
 	if err := profile.Load(profile.Dir()); err != nil {
 		t.Fatal(err)

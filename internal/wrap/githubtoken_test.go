@@ -85,7 +85,6 @@ func TestAGitHubRouteBoundToASessionWithholdsGHToken(t *testing.T) {
 	}
 	t.Setenv("BRIG_POLICY_DIR", dir)
 	t.Setenv("BRIG_STATE_DIR", t.TempDir())
-	t.Setenv("BRIG_WORKSPACE", t.TempDir())
 	t.Setenv("GH_TOKEN", "ambient-gh-token-value")
 	p, ok := profile.Lookup("claude-code")
 	if !ok {

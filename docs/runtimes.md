@@ -157,7 +157,8 @@ Brig asks the gateway before boot, and refuses an older hull with exit `7`.
 Brig decides the following, and the runtime never sees the reasons:
 
 - which image, and whether its signature verified (`internal/verify`)
-- which host directory is the guest home
+- which host directories the guest mounts: the project, and the paths the
+  profile keeps
 - which credentials are resolved, which are denied for billing safety, and
   which are handed in by name and not by value
 - the sandbox name, memory, CPU count, network mode, pull policy, root
@@ -342,8 +343,8 @@ with the session. A session recorded on `nerdctl` or `docker`, runtimes that
 Brig no longer drives, is refused under hull by a run, `brig sh`,
 `brig plan`, `brig stop`, `brig rm <ref>` and `brig rm --target`, with exit
 `1`. hull does not see that sandbox, and booting it again would put a second
-VM on the same guest home. `brig rm --forget <ref>` forgets the session,
-touches no sandbox and keeps its guest home. A sandbox that still runs has
+VM of the same name. `brig rm --forget <ref>` forgets the session,
+touches no sandbox and keeps its guest home, which Brig no longer mounts. A sandbox that still runs has
 to be removed with nerdctl itself: see
 [The nerdctl runtime](migration.md#the-nerdctl-runtime). `brig ls` lists those
 sessions as `on nerdctl` or `on docker`. `brig rm --all` keeps them, but it
@@ -628,7 +629,7 @@ Brig refuses three more runs on hull on Linux, before anything boots:
 - A run with a network on a monitor other than `hvi`. urunc joins only `hvi`
   to a network gateway. Unset `BRIG_HYPERVISOR`, or run with
   `--network offline`.
-- A run on `firecracker`. Every run shares at least its workspace, and
+- A run on `firecracker` that shares a project or keeps paths across boots.
   firecracker has no shared filesystem.
 - A run with `BRIG_CONTAINERD_RUNTIME` set to anything but
   `io.containerd.urunc.v2`. hull boots every sandbox through that shim, so no

@@ -140,7 +140,7 @@ func TestRunForwardsHelpAfterTheRefToTheAgent(t *testing.T) {
 // names X. Its usage has to say so, or a reader who wants the preview for a
 // different image or network has no way to learn the line takes them.
 func TestInfoUsageNamesTheFlagsThatChangeTheEnvelope(t *testing.T) {
-	for _, flag := range []string{"--image", "--home", "--network", "--offline", "--publish", "--json"} {
+	for _, flag := range []string{"--image", "--network", "--offline", "--publish", "--json"} {
 		if !strings.Contains(infoUsage, flag) {
 			t.Errorf("brig info --help does not name %s, which changes what info prints:\n%s", flag, infoUsage)
 		}

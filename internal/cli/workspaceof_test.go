@@ -1,28 +1,30 @@
 package cli
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
-// An unnamed sandbox is named after its template alone, and reporting the
-// workspace of a session that happens to be called after the template is a
-// quiet lie: `brig ls` sent people to ~/brig/claude-code-claude-cod, which is
-// not where the running sandbox lives.
-//
-// The derivation these cases are about is the fallback now, so they run against
-// an empty state directory: an index recorded by whoever is running the tests
-// would answer first and the derivation would never be reached.
+// The column is the directory of the files brig keeps for a sandbox, which is
+// named after the sandbox alone. A sandbox whose name is a profile's and one
+// whose name carries a session both get their own, and a sandbox with none on
+// disk reports nothing: a path that is not there would send the reader to
+// look for files brig never kept.
 func TestWorkspaceOfUnnamedSandbox(t *testing.T) {
-	t.Setenv("BRIG_STATE_DIR", t.TempDir())
-	for _, c := range []struct{ vm, want string }{
-		{"brig-claude-code", "/homes/brig-claude-code"},
-		{"brig-claude-code-skilltest", "/homes/brig-claude-code-skilltest"},
-		{"brig-ubuntu", "/homes/brig-ubuntu"},
-	} {
-		got := workspaceOf(c.vm, nil)
-		if got == "" {
-			t.Fatalf("%s: no workspace resolved", c.vm)
+	state := t.TempDir()
+	t.Setenv("BRIG_STATE_DIR", state)
+	for _, vm := range []string{"brig-claude-code", "brig-claude-code-skilltest", "brig-ubuntu"} {
+		if got := workspaceOf(vm, nil); got != "" {
+			t.Errorf("%s -> %q before anything is kept, want nothing", vm, got)
 		}
-		if len(got) < len(c.want) || got[len(got)-len(c.want):] != c.want {
-			t.Errorf("%s -> %s, want it to end in %s", c.vm, got, c.want)
+		want := filepath.Join(state, "persist", vm)
+		if err := os.MkdirAll(want, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		got := workspaceOf(vm, nil)
+		if resolved, err := filepath.EvalSymlinks(got); err != nil || resolved != realDir(want) {
+			t.Errorf("%s -> %s, want %s", vm, got, want)
 		}
 	}
 }

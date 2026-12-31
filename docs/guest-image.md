@@ -27,15 +27,18 @@ path.
 | binary | why Brig runs it |
 | --- | --- |
 | `/bin/true` | The readiness probe. Brig runs it until it succeeds |
-| `cat` | Reads a marker file in the guest home, `/proc/self/mountinfo` and `/proc/swaps`. Also writes a credential, inside the script that `sh` runs, with the value on stdin |
+| `cat` | Reads the marker file of the kept paths under `/brig/persist`, `/proc/self/mountinfo` and `/proc/swaps`. Also writes a credential, inside the script that `sh` runs, with the value on stdin |
 | `sh` | Two short scripts. One creates a credential file with `set -C`, checks it and writes the value, all through one open descriptor. The other creates a mount target |
 | `stat` | `stat -L -c` on `/proc/self/fd/3` proves that the open credential file is a regular file (`%F`) of the right ownership and mode (`%U\|%a`) before the value goes into it, and that it holds the whole value (`%s`) afterwards. `stat -f -c %T` reports the filesystem that a path or the open file sits on |
 | `mount` | `mount -t tmpfs` covers a directory that the profile declares. `mount --bind` keeps each hostmount in place under it |
 | `mkdir` | Creates mount targets, as `mkdir -p` and inside a shell script as `mkdir -p -- "$(dirname "$1")"` |
 | `dirname` | Inside that same script. It is an external command and not a shell builtin |
 | `chown` | Hands the covered directories to root across a credential write and back to the guest user afterwards. Also sets the owner of the credential file |
-| `chmod` | Sets the mode that a `files:` binding declares |
-| `rm` | `rm -f --` on the credential file before Brig creates it, in a directory already checked to be `tmpfs`, so a planted symlink is removed and not followed |
+| `chmod` | Sets the mode that a `files:` binding declares, and the modes of the two git files Brig writes into the guest home |
+| `rm` | `rm -f --` on the credential file before Brig creates it, in a directory already checked to be `tmpfs`, so a planted symlink is removed and not followed. Also clears the temporary name of a git file |
+| `mv` | Renames each git file into place in the guest home, so git never reads half of one |
+| `grep` | Reads whether the guest's `.gitconfig` already includes Brig's, in the output of `git config` |
+| `tar` | **With `--skills` only**, and only for a directory the profile does not keep across boots: unpacks your host configuration into the guest home |
 | `sleep` | **Linux only.** The sandbox runs `sleep infinity` so that it outlives each exec |
 | `bash` | `brig sh` runs `bash -l`. `brig sh <agent> <command...>` runs `bash -lc '"$@"' bash <command...>`. `brig sh <agent> -c '<script>'` runs `bash -lc '<script>'`. This applies to every profile, whatever its `binary:` field says |
 | the profile's `binary:` | `brig run` execs it. `claude` for claude-code, `codex` for codex, and so on |
@@ -90,13 +93,9 @@ format feature. BSD `stat` spells them differently and fails the run.
 - So `brig sh` with a command breaks, and a bare `brig sh` still opens a
   shell.
 
-The guest home is a host directory that Brig mounts at the profile's
-`guestHome`, so a `.bash_profile` there counts too:
-
-| `guestHome` | effect |
-| --- | --- |
-| The guest user's `$HOME`, as `/root` is for `claude-code` | bash sources a `.bash_profile` in the guest home. One that shifts breaks `brig sh` on an image that is otherwise fine |
-| Below `$HOME`, as `/root/work` is for `ubuntu` | bash does not source a `.bash_profile` there |
+Brig sets `HOME` to the profile's `guestHome`, which is the image's own
+directory, so a `.bash_profile` the image ships there counts too. One that
+shifts breaks `brig sh` with a command.
 
 ## Paths and kernel interfaces
 
@@ -124,10 +123,10 @@ set the user separately.
 | `claude-code`, `codex`, `gemini`, `grok`, `herdr`, `opencode`, `pi` | `/root` | root |
 | `claude-desktop` | `/home/claude` | `claude` |
 | `cursor` | `/home/cursor` | `cursor` |
-| `ubuntu` | `/root/work` | The derived name is `work`, which is not an account in that image. Nothing reads it there, because the image already runs as `root` |
+| `ubuntu` | `/root` | `root` |
 
 A rootless Linux install maps container uid 0 to the invoking user, so a root
-guest can open `/dev/kvm` and own the workspace that it writes.
+guest can open `/dev/kvm` and own the project and the kept paths that it writes.
 
 The image must meet three requirements:
 
@@ -183,9 +182,9 @@ mounts each at `guestHome` plus the entry's path, or at the entry's `at:` when
 it names one, with options `size=<size>,mode=0700,nodev,nosuid` and a default
 size of `64m`. `claude-code` mounts its tmpfs at `/brig/claude`.
 
-These mounts keep a credential off host disk. The guest home is a host
-directory, and a tmpfs over part of it has no path to the host. A tmpfs with
-`at:` is not on the home share at all. See [`at:`](profiles.md#volumes).
+These mounts keep a credential in memory. The guest home is on the
+sandbox's own disk, and a tmpfs over part of it, or at an `at:` outside it,
+never reaches that disk. See [`at:`](profiles.md#volumes).
 
 The image needs nothing extra for either runtime. Brig verifies the result
 from inside the guest:
@@ -211,30 +210,39 @@ credential it is given and copy it anywhere the sandbox can write.
 
 Both are relative to `guestHome`, and neither can escape it.
 
-**The mount covers the guest home entirely.** A host directory is mounted
-over `guestHome`, so anything the image ships there is invisible when the
-sandbox is up. Dotfiles baked into `/root` at image build time never appear.
-Put them somewhere else, or have the agent create them on first run.
+**The guest home is the image's own.** Nothing is mounted over `guestHome`,
+so dotfiles the image ships there are what the agent finds, at every boot.
+What the agent writes there goes when the sandbox stops. Brig creates
+`guestHome` as the image's user when the image has no such directory, and
+the run fails when that user cannot create it.
+
+**An image must not ship a cloud identity in its home.** On a run with a
+route that vends AWS keys, or a gcp route, Brig refuses an image whose home
+holds `.aws/credentials` or `.aws/config`, or gcloud's identity files under
+`.config/gcloud`. See [The aws route](security.md#the-aws-route).
 
 **`volumes:` targets do not have to exist in the image.**
 
-- Brig creates the path in the guest home and the target in the guest. It
-  refuses a planted symlink and does not write through it.
+- Brig creates each hostmount path on the host, in the sandbox's persist
+  directory, and the target in the guest. It refuses a planted symlink and
+  does not write through it.
 - Brig does not change the kind of something already there. A directory in
-  the guest home where the profile says `file: true` stops the run with an
-  error that names both.
+  the persist directory where the profile says `file: true` stops the run
+  with an error that names both.
 
 **A tmpfs entry hides what the guest home had under that path.**
 
 - What the agent writes into the tmpfs is gone at shutdown.
-- A hostmount under the tmpfs carves a path back out and keeps it.
+- A hostmount under the tmpfs carves a path back out and keeps it, on the
+  host. Brig binds it in from `/brig/persist`, where it mounts the sandbox's
+  persist directory.
 - Brig checks that every hostmount is mounted and fails the run if one is
   not. Otherwise a path that the agent believes persists can vanish without
   an error.
 
 **`files:` targets must land in a declared tmpfs.** Brig refuses a profile
 whose `files:` path is not covered by one. An uncovered target writes a
-credential into the guest home, which is host disk.
+credential into the guest home, which is the sandbox's disk.
 
 **A `files:` binding is an ordinary file, never a bind mount.** Agents
 rewrite a credential by writing a temp file and renaming it, which fails on
@@ -295,8 +303,9 @@ order of what you hit:
 - **The readiness probe never passes.** There is no `/bin/true`, so Brig waits
   out `BRIG_READY_TIMEOUT` and reports `sandbox did not become ready`. That
   message says nothing about the image.
-- **Brig cannot read the guest home.** There is no `cat`, so Brig treats
-  the guest as not mounting this guest home.
+- **Brig cannot read what the guest mounts.** There is no `cat`, so for a
+  profile that keeps paths across boots Brig treats the guest as not
+  mounting them, and restarts it.
 - **No credential is delivered.** There is no `sh`, `stat`, `mount`, `mkdir`,
   `dirname`, `chown`, `chmod` or `rm`.
 - **`chown` has no name to resolve.** There is no `/etc/passwd`, so the guest
@@ -320,7 +329,7 @@ costs a few megabytes of userland.
 script/check-guest-image.sh <image> [profile]
 ```
 
-The script boots the image through Brig, in a scratch guest home, with
+The script boots the image through Brig with
 `BRIG_IMAGE=<image> brig run -d <profile>@image-check`. It removes the sandbox
 with `brig rm` when it is done.
 
