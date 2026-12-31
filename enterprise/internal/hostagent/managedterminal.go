@@ -228,6 +228,12 @@ func (m *managedCommander) launchTerminal(cmd hoststmt.ManagedCommand, rec sandb
 	if cmd.Expired(m.now()) {
 		return fmt.Errorf("the command is past its not_after")
 	}
+	// The parser of the statement holds these bounds too, but s is read from disk.
+	if s.Generation < 1 || s.Generation > hoststmt.ManagedMaxGeneration ||
+		s.Cols < 1 || s.Cols > hoststmt.ManagedMaxTerminalSize ||
+		s.Rows < 1 || s.Rows > hoststmt.ManagedMaxTerminalSize {
+		return fmt.Errorf("the start names generation %d and a size of %d by %d", s.Generation, s.Cols, s.Rows)
+	}
 	dir := m.terminals.path(rec.BootID)
 	run, err := m.terminal(rec, m.homes.path(rec.Sandbox), dir)
 	if err != nil {
