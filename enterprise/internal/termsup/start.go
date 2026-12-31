@@ -33,6 +33,10 @@ const listenerFD = 3
 // ErrRunning is a Start with a new start id in a directory whose program runs.
 var ErrRunning = errors.New("termsup: the directory already runs a program under another start id")
 
+// ErrGeneration is a Start with a new start id whose generation is not above the
+// one the directory records for the same boot.
+var ErrGeneration = errors.New("termsup: the generation is not above the last one of this boot")
+
 var bootPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // Job is the one program a supervisor runs, and what it runs it for.
@@ -42,7 +46,8 @@ type Job struct {
 	// BootID is the boot of the sandbox, 32 lower case hex digits.
 	BootID string
 	// Generation tells one program of the session from the next. The output
-	// offsets of each count from 0, so the caller raises it at each new one.
+	// offsets of each count from 0, so each new one of a boot has a higher
+	// generation, and Start refuses one that has not.
 	Generation int
 	// StartID is a UUID in lower case. One start id starts one program, however
 	// often Start is called with it.
@@ -144,7 +149,9 @@ func readJob(r io.Reader) (Job, error) {
 // already records starts nothing and returns what became of that program, also
 // when it has ended or is lost. One with another start id is refused with
 // ErrRunning while the recorded program runs, and takes the directory over
-// once that has ended or is lost.
+// once that has ended or is lost. It then needs a higher generation than the
+// recorded one, or a new boot, and gets ErrGeneration without. So a late repeat
+// of an earlier start runs nothing, and an output offset never means two streams.
 func Start(dir string, job Job, argv []string) (State, error) {
 	if len(argv) == 0 {
 		return State{}, errors.New("termsup: no supervisor command line")
@@ -195,6 +202,8 @@ func launch(dir string, job Job, argv []string) (_ State, _ *os.File, err error)
 		return st, nil, nil
 	case st.active():
 		return State{}, nil, ErrRunning
+	case st.BootID == job.BootID && job.Generation <= st.Generation:
+		return State{}, nil, ErrGeneration
 	}
 
 	ln, err := listen(root, dir)

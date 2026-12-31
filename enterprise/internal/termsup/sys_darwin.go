@@ -15,6 +15,9 @@ const (
 	vdisable = 0xff
 )
 
+// noCore turns the core file off.
+func noCore() { noCoreFile() }
+
 // peerUID is the user of the process on the other end of conn, as the kernel
 // recorded it.
 func peerUID(conn *net.UnixConn) (int, error) {

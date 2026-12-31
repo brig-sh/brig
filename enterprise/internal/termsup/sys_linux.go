@@ -15,6 +15,14 @@ const (
 	vdisable = 0
 )
 
+// noCore turns the core file off, and the dump as such: a core_pattern that
+// pipes to a program ignores the limit of the file. A program that this process
+// starts can be dumped again.
+func noCore() {
+	noCoreFile()
+	_ = unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0)
+}
+
 // peerUID is the user of the process on the other end of conn, as the kernel
 // recorded it.
 func peerUID(conn *net.UnixConn) (int, error) {

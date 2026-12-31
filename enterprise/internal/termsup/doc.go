@@ -18,7 +18,7 @@
 // program stands or ended. What the terminal carries, input and output, is only
 // in the memory of the supervisor and of its clients: the last 1 MiB of the
 // output, and the input the program has not read yet. No part of it is written
-// to a file, a log line or an error, and the supervisor turns its own core file
+// to a file, a log line or an error, and the supervisor turns its own core dump
 // off. It does not lock its memory, so a host that swaps can swap it. The
 // output is not masked: a client gets a value that the program prints.
 //
