@@ -66,6 +66,12 @@ type State struct {
 	Status   Status   `json:"state"`
 	ExitKind ExitKind `json:"exit_kind,omitempty"`
 	ExitCode int      `json:"exit_code"`
+	// Began is whether the state on disk says that the program was started. Only
+	// Inspect sets it. It is what tells the program that a dead supervisor lost
+	// from one that it never came to start: both are Lost. It says so only where
+	// it is true. A supervisor that died after it started the program and before
+	// it recorded Running leaves it false too.
+	Began bool `json:"-"`
 }
 
 func (s State) active() bool { return s.Status == Starting || s.Status == Running }
@@ -225,8 +231,11 @@ func inspect(root *os.Root, dir string) (State, error) {
 	var s State
 	for range 2 {
 		var err error
-		if s, err = readState(dir); err != nil || !s.active() {
+		if s, err = readState(dir); err != nil {
 			return s, err
+		}
+		if s.Began = s.Status != Starting && (s.Status != Exited || s.ExitKind != NotStarted); !s.active() {
+			return s, nil
 		}
 		if alive, err := s.supervisorAlive(root); err != nil {
 			return State{}, err
