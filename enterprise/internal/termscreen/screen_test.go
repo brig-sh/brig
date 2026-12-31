@@ -665,17 +665,40 @@ func TestSizeIsBounded(t *testing.T) {
 // maxMemory is what the package comment states for the largest screen.
 const maxMemory = 200 << 20
 
-func TestMemoryIsBounded(t *testing.T) {
-	used := func() uint64 {
-		runtime.GC()
-		runtime.GC()
-		var m runtime.MemStats
-		runtime.ReadMemStats(&m)
-		return m.HeapAlloc
-	}
-	before := used()
+// heapInUse is what is reachable on the heap.
+func heapInUse() uint64 {
+	runtime.GC()
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return m.HeapAlloc
+}
+
+// A line that stays must not keep those that a resize took away.
+func TestMemoryIsBoundedOverResizes(t *testing.T) {
+	before := heapInUse()
 	s := New(1000, 1000)
-	if n := used() - before; n > 1<<20 {
+	row := []byte(strings.Repeat("x\u0301", 1000))
+	for range 4 {
+		for range 1000 {
+			s.Write(row)
+		}
+		s.Write([]byte("\x1b[6;1H"))
+		s.Resize(1000, 2)
+		s.Resize(1000, 1000)
+	}
+	s.Resize(1000, 2)
+	s.Write([]byte("\x1b[3J"))
+	if n := heapInUse() - before; n > 8<<20 {
+		t.Errorf("a screen of 2 rows takes %d MiB after some resizes", n>>20)
+	}
+	check(t, s)
+}
+
+func TestMemoryIsBounded(t *testing.T) {
+	before := heapInUse()
+	s := New(1000, 1000)
+	if n := heapInUse() - before; n > 1<<20 {
 		t.Errorf("an empty screen takes %d bytes", n)
 	}
 	// Every cell of both screens and above them, each with a mark, written a
@@ -693,7 +716,7 @@ func TestMemoryIsBounded(t *testing.T) {
 		s.Write(str)
 		s.Write([]byte("\x1b[c\x1b[>1u"))
 	}
-	if n := used() - before; n > maxMemory {
+	if n := heapInUse() - before; n > maxMemory {
 		t.Errorf("a full screen takes %d bytes, want at most %d", n, maxMemory)
 	} else {
 		t.Logf("a full screen takes %d MiB", n>>20)

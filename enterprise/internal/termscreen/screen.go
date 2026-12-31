@@ -190,11 +190,12 @@ func clampSize(cols, rows uint16) (int, int) {
 	return min(max(int(cols), 1), maxCols), min(max(int(rows), 1), maxRows)
 }
 
+// blankLines allocates each line on its own. In one array, a line that stays
+// would keep the cells of all those that a resize took away.
 func blankLines(n int) []*line {
-	all := make([]line, n)
 	lines := make([]*line, n)
 	for i := range lines {
-		lines[i] = &all[i]
+		lines[i] = &line{}
 	}
 	return lines
 }
