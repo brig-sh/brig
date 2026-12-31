@@ -146,6 +146,10 @@ func TestSealer(t *testing.T) {
 	if second, err := termwire.NewSealer(key); err == nil || second != nil {
 		t.Error("a key gave a second sealer, which would use the same nonces")
 	}
+	browser, _ := readManifest(t).vectorKey(t, termwire.Browser)
+	if s, err := termwire.NewSealer(browser); err == nil || s != nil {
+		t.Error("the browser's key gave a sealer, which would use the browser's nonces")
+	}
 	o := openerAt(t, key, 0)
 	for name, tc := range map[string]struct {
 		generation uint32
@@ -162,6 +166,7 @@ func TestSealer(t *testing.T) {
 		"output too long":         {1, 0, termwire.Output{Data: make(termwire.Text, 65469)}, termwire.ErrMalformed},
 		"lost with a code":        {1, 0, termwire.Exit{Kind: termwire.ExitLost, Code: 1}, termwire.ErrMalformed},
 		"nothing":                 {1, 0, nil, termwire.ErrMalformed},
+		"position and payload":    {1, 5, termwire.Started{}, termwire.ErrBadFrame},
 	} {
 		if b, err := s.Seal(tc.generation, tc.position, tc.p); !errors.Is(err, tc.want) || b != nil {
 			t.Errorf("%s: err = %v, want %v", name, err, tc.want)
@@ -274,6 +279,19 @@ func TestRules(t *testing.T) {
 				t.Errorf("%s: frame %d: err = %v, want %v", name, i, err, want)
 			}
 		}
+	}
+}
+
+// After a refusal the attachment is over, so a good frame gets it again.
+func TestRulesKeepTheRefusal(t *testing.T) {
+	r := termwire.NewRules(hoststmt.TerminalGrant{TerminalAttachment: hoststmt.TerminalAttachment{Role: "write", Epoch: 3}})
+	resume := termwire.Frame{Header: termwire.Header{Type: termwire.TypeResume, Epoch: 2}, Payload: termwire.Resume{}}
+	if err := r.Check(resume); !errors.Is(err, termwire.ErrBadFrame) {
+		t.Fatalf("a resume of another epoch: err = %v", err)
+	}
+	resume.Header.Epoch = 3
+	if err := r.Check(resume); !errors.Is(err, termwire.ErrBadFrame) {
+		t.Errorf("the next frame: err = %v, want the first refusal", err)
 	}
 }
 

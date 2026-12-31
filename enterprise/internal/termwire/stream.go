@@ -42,13 +42,17 @@ type Sealer struct {
 	counter counter
 }
 
-// NewSealer returns the sealer of the key's direction. A key gives one sealer
-// and no second one, which would start at counter 0 again and use every nonce
-// twice.
+// NewSealer returns the sealer of the host's key, and refuses the browser's:
+// the browser seals with that one, and a second sealer would start at counter 0
+// again and use every nonce twice. For the same reason a key gives one sealer
+// only.
 func NewSealer(k Key) (*Sealer, error) {
 	aead, err := k.aead()
 	if err != nil {
 		return nil, err
+	}
+	if k.from != Host {
+		return nil, errors.New("the terminal key is the browser's to seal with")
 	}
 	if k.secret().sealing.Swap(true) {
 		return nil, errors.New("the terminal key already has a sealer")
@@ -65,9 +69,8 @@ func (s *Sealer) Seal(generation uint32, position uint64, p Payload) ([]byte, er
 	if s.counter.spent {
 		return nil, ErrBrokenStream
 	}
-	plaintext, err := EncodePayload(p)
-	if err != nil {
-		return nil, err
+	if p == nil {
+		return nil, ErrMalformed
 	}
 	h := Header{
 		Type:       p.Type(),
@@ -76,11 +79,15 @@ func (s *Sealer) Seal(generation uint32, position uint64, p Payload) ([]byte, er
 		Epoch:      s.key.epoch,
 		Counter:    s.counter.next,
 		Position:   position,
-		Length:     uint32(len(plaintext) + TagSize),
 	}
 	if !s.key.allows(h) || !validGeneration(generation) {
 		return nil, ErrBadFrame
 	}
+	plaintext, err := EncodePayload(p)
+	if err != nil {
+		return nil, err
+	}
+	h.Length = uint32(len(plaintext) + TagSize)
 	header, err := h.Encode()
 	if err != nil {
 		return nil, err

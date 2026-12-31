@@ -77,23 +77,24 @@ func TestStartsNothingAndPrintsNothing(t *testing.T) {
 }
 
 // termwiretest is the browser's side. A host that could reach it could take
-// both sides of an exchange. Both release targets are listed, so a file built
-// for one of them alone cannot link it while CI runs on the other.
+// both sides of an exchange. Every release target is listed, so a file built
+// for one of them alone cannot link it while CI runs on another.
 func TestBinaryLinksNoClient(t *testing.T) {
-	for _, goos := range []string{"darwin", "linux"} {
+	for _, target := range []string{"darwin/arm64", "darwin/amd64", "linux/arm64", "linux/amd64"} {
+		goos, goarch, _ := strings.Cut(target, "/")
 		cmd := exec.Command("go", "list", "-deps", "github.com/brig-sh/brig/enterprise/cmd/...")
-		cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH=arm64")
+		cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch)
 		out, err := cmd.Output()
 		if err != nil {
-			t.Fatalf("go list -deps (GOOS=%s): %v", goos, err)
+			t.Fatalf("go list -deps (%s): %v", target, err)
 		}
 		pkgs := strings.Fields(string(out))
 		if len(pkgs) < 50 {
-			t.Fatalf("go list -deps (GOOS=%s) named only %d packages", goos, len(pkgs))
+			t.Fatalf("go list -deps (%s) named only %d packages", target, len(pkgs))
 		}
 		for _, p := range pkgs {
 			if strings.HasSuffix(p, "/termwiretest") {
-				t.Errorf("a command (GOOS=%s) links %s", goos, p)
+				t.Errorf("a command (%s) links %s", target, p)
 			}
 		}
 	}
