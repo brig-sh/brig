@@ -20,11 +20,6 @@ const (
 // dumped again.
 func noDump() { _ = unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0) }
 
-// hidden reports whether pid, whose start time cannot be read, is a process of
-// this user. A /proc that is mounted with hidepid shows no process that cannot
-// be dumped, which a supervisor is, and a signal still finds it.
-func hidden(pid int) bool { return unix.Kill(pid, 0) == nil }
-
 // peerUID is the user of the process on the other end of conn, as the kernel
 // recorded it.
 func peerUID(conn *net.UnixConn) (int, error) {

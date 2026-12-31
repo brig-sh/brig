@@ -140,15 +140,10 @@ func newSession(t *testing.T) *session {
 		Probe: filepath.Join(base, "probe"), UID: os.Getuid(),
 	}}
 	t.Cleanup(func() {
-		if st, err := Inspect(s.dir); err == nil && st.supervisorAlive() {
+		if st, err := Inspect(s.dir); err == nil && runs(st.PID) {
 			// The program first: one that ignores a hang up would live on.
 			if st.active() {
-				var pid int
-				b, _ := os.ReadFile(s.su.Probe)
-				for line := range strings.Lines(string(b)) {
-					_, _ = fmt.Sscanf(line, "program: %d", &pid)
-				}
-				if pid > 1 {
+				if pid := s.programPID(); pid > 1 {
 					_ = syscall.Kill(-pid, syscall.SIGKILL)
 				}
 			}
@@ -199,7 +194,20 @@ func mustInspect(t *testing.T, dir string) State {
 
 func (s *session) waitGone(st State) {
 	s.t.Helper()
-	eventually(s.t, "the supervisor goes away", func() bool { return !st.supervisorAlive() })
+	eventually(s.t, "the supervisor goes away", func() bool { return !runs(st.PID) })
+}
+
+// runs reports whether pid is a process, by a signal, as the lock of a
+// supervisor is removed by the next start.
+func runs(pid int) bool { return pid > 1 && syscall.Kill(pid, 0) == nil }
+
+// programPID is the pid that the program of a started session was given.
+func (s *session) programPID() (pid int) {
+	b, _ := os.ReadFile(s.su.Probe)
+	for line := range strings.Lines(string(b)) {
+		_, _ = fmt.Sscanf(line, "program: %d", &pid)
+	}
+	return pid
 }
 
 // ended waits for the program to end and returns what is recorded.
@@ -827,6 +835,88 @@ func TestAKilledSupervisorIsLost(t *testing.T) {
 	s.watch(0).until("second")
 }
 
+// A program that outlives its supervisor does not hold the lock, and neither
+// does what that program started: the supervisor reads as gone while they run.
+// The program is a child of the runtime's client in the real thing, and of the
+// supervisor here, which hands both the same descriptors.
+func TestAProgramThatOutlivesItsSupervisorDoesNotHoldTheLock(t *testing.T) {
+	t.Parallel()
+	s := newSession(t)
+	st := s.start(shJob(startID(1), `trap '' HUP; sleep 100 & echo ready; `+loop))
+	s.watch(0).until("ready")
+	if err := syscall.Kill(st.PID, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	s.waitGone(st)
+	program := s.programPID()
+	defer func() { _ = syscall.Kill(-program, syscall.SIGKILL) }()
+	got := mustInspect(t, s.dir)
+	if !runs(program) {
+		t.Fatal("the program ended with its supervisor, so this shows nothing")
+	}
+	if got.Status != Lost {
+		t.Errorf("Inspect = %+v, want lost", got)
+	}
+}
+
+// Stop ends the program, also when it comes while the supervisor starts, and
+// leaves an ended one as it is.
+func TestStop(t *testing.T) {
+	t.Parallel()
+	for name, wait := range map[string]bool{"a program that runs": true, "a supervisor that starts": false} {
+		s := newSession(t)
+		if err := Stop(s.dir); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%s: with nothing started: %v", name, err)
+		}
+		ran := filepath.Join(filepath.Dir(s.dir), "ran")
+		st := s.start(shJob(startID(1), "echo ready; exec sleep 100; echo x > "+ran))
+		if wait {
+			s.watch(0).until("ready")
+		}
+		if err := Stop(s.dir); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		got := s.ended()
+		if wait && got.ExitKind != BySignal {
+			t.Errorf("%s: %+v, want ended by a signal", name, got)
+		}
+		s.waitGone(st)
+		if pid := s.programPID(); pid > 1 && runs(pid) {
+			t.Errorf("%s: the program runs on", name)
+		}
+		if err := Stop(s.dir); err != nil {
+			t.Errorf("%s: once it has ended: %v", name, err)
+		}
+		if again := mustInspect(t, s.dir); again != got {
+			t.Errorf("%s: a stop of an ended program made it %+v", name, again)
+		}
+	}
+}
+
+// A late pid is never signalled: a free lock says that the supervisor is gone,
+// whatever runs under its pid.
+func TestStopLeavesAReusedPidAlone(t *testing.T) {
+	other := exec.Command("sleep", "100")
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ended := make(chan struct{})
+	go func() { _ = other.Wait(); close(ended) }()
+	defer func() { _ = other.Process.Kill(); <-ended }()
+	st := ownState(t, Running)
+	st.PID = other.Process.Pid
+	dir, lock := lockedDir(t, st)
+	lock.Close()
+	if err := Stop(dir); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ended:
+		t.Error("the process that has the pid now was signalled")
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
 // What a person types, what the program prints and the values of the job are in
 // no file of the directory, no log line, no error, and neither on the command
 // line nor in the environment of the supervisor.
@@ -1054,16 +1144,23 @@ func TestAStraySupervisorRunsNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { ownLock = nil }()
 	for name, change := range map[string]func(*State){
-		"another pid":        func(s *State) { s.PID = os.Getppid() },
-		"another start time": func(s *State) { s.PIDStart = "1" },
-		"another start id":   func(s *State) { s.StartID = startID(2) },
-		"one that ran":       func(s *State) { s.Status = Running },
+		"another pid":      func(s *State) { s.PID = os.Getppid() },
+		"no lock":          func(s *State) { ownLock = nil },
+		"another lock":     func(s *State) { ownLock = lockIn(t, t.TempDir(), s.StartID) },
+		"another start id": func(s *State) { s.StartID = startID(2) },
+		"one that ran":     func(s *State) { s.Status = Running },
 	} {
 		st := ownState(t, Starting)
 		st.StartID = job.StartID
+		dir, lock := lockedDir(t, st)
+		defer lock.Close()
+		ownLock = lock
 		change(&st)
-		dir := stateDir(t, st)
+		if err := writeState(dir, st); err != nil {
+			t.Fatal(err)
+		}
 		err := supervise(context.Background(), dir, strings.NewReader(string(blob)), nil,
 			func(context.Context, Job, *os.File, func(*os.Process)) (Exit, error) {
 				t.Errorf("%s: the program ran", name)
