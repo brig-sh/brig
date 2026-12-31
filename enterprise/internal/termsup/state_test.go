@@ -1,0 +1,166 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package termsup
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
+	"github.com/brig-sh/brig/internal/proc"
+)
+
+// ownState is a state whose supervisor is this process.
+func ownState(t *testing.T, status Status) State {
+	t.Helper()
+	start, err := proc.StartTime(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return State{Session: testID, BootID: strings.Repeat("ab", 16), Generation: 2, StartID: testID,
+		PID: os.Getpid(), PIDStart: start, Status: status}
+}
+
+func stateDir(t *testing.T, s State) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "s")
+	if err := writeState(dir, s); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// A supervisor counts as alive only with the pid and the start time recorded.
+// One that is gone is lost, whatever ran, and an end that was recorded stays.
+func TestInspectTellsARecordedSupervisorFromAReusedPid(t *testing.T) {
+	gone := exec.Command("true")
+	if err := gone.Run(); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		change func(*State)
+		want   Status
+	}{
+		"alive, starting":    {func(s *State) { s.Status = Starting }, Starting},
+		"alive, running":     {func(s *State) {}, Running},
+		"a reused pid":       {func(s *State) { s.PIDStart = "1" }, Lost},
+		"reused, starting":   {func(s *State) { s.PIDStart, s.Status = "1", Starting }, Lost},
+		"no such pid":        {func(s *State) { s.PID = gone.Process.Pid }, Lost},
+		"no pid":             {func(s *State) { s.PID = 0 }, Lost},
+		"no start time":      {func(s *State) { s.PIDStart = "" }, Lost},
+		"ended, reused pid":  {func(s *State) { s.PIDStart, s.Status, s.ExitKind = "1", Exited, ByExit }, Exited},
+		"given up on, alive": {func(s *State) { s.Status = Lost }, Lost},
+	} {
+		s := ownState(t, Running)
+		tc.change(&s)
+		got, err := Inspect(stateDir(t, s))
+		s.Status = tc.want
+		if err != nil || got != s {
+			t.Errorf("%s: Inspect = %+v, %v, want %+v", name, got, err, s)
+		}
+	}
+}
+
+func TestStateIsPrivate(t *testing.T) {
+	dir := stateDir(t, ownState(t, Running))
+	for path, want := range map[string]fs.FileMode{dir: fs.ModeDir | 0o700, filepath.Join(dir, stateName): 0o600} {
+		if fi, err := os.Lstat(path); err != nil || fi.Mode() != want {
+			t.Errorf("%s: %v, %v, want %v", path, fi.Mode(), err, want)
+		}
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Errorf("a write left %d files", len(entries))
+	}
+}
+
+// A directory that others can write in, one behind a symlink, and a state file
+// that is a symlink or not a state are refused, and nothing is written through
+// a link.
+func TestInspectRefuses(t *testing.T) {
+	base := t.TempDir()
+	good := stateDir(t, ownState(t, Running))
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(good, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Inspect(link); err == nil {
+		t.Error("a directory behind a symlink was read")
+	}
+	for _, mode := range []fs.FileMode{0o750, 0o701, 0o500} {
+		wide := stateDir(t, ownState(t, Running))
+		if err := os.Chmod(wide, mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Inspect(wide); err == nil {
+			t.Errorf("a directory of mode %v was read", mode)
+		}
+		_ = os.Chmod(wide, 0o700)
+	}
+	planted := filepath.Join(base, "planted")
+	outside := filepath.Join(good, stateName)
+	before, _ := os.ReadFile(outside)
+	if err := os.Mkdir(planted, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Inspect(planted); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("an empty directory: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(planted, stateName)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Inspect(planted); !errors.Is(err, hoststmt.ErrPlantedSymlink) {
+		t.Errorf("a planted state file: %v", err)
+	}
+	if err := writeState(planted, ownState(t, Exited)); !errors.Is(err, hoststmt.ErrPlantedSymlink) {
+		t.Errorf("a write over a planted state file: %v", err)
+	}
+	if after, _ := os.ReadFile(outside); string(after) != string(before) {
+		t.Error("the file behind the planted symlink was changed")
+	}
+	for _, blob := range []string{"", "{", `{"state":"done"}`, `{}`} {
+		if err := os.WriteFile(outside, []byte(blob), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if st, err := Inspect(good); err == nil {
+			t.Errorf("the state %q was read as %+v", blob, st)
+		}
+	}
+}
+
+// A read that meets a write gives the state before or after it, not an error.
+func TestInspectDuringWrites(t *testing.T) {
+	s := ownState(t, Running)
+	dir := stateDir(t, s)
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			case <-time.After(time.Millisecond):
+			}
+			s := s
+			s.Generation = i
+			if err := writeState(dir, s); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	for range 3000 {
+		if st, err := Inspect(dir); err != nil || st.Status != Running {
+			t.Errorf("Inspect = %+v, %v", st, err)
+			break
+		}
+	}
+	close(stop)
+	<-done
+}
