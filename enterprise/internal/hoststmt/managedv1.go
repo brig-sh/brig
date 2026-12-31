@@ -116,6 +116,23 @@ type ManagedTerminalEndArgs struct {
 // not judge expiry itself; see its comment for why.
 func (c ManagedCommandV1) Expired(now time.Time) bool { return !now.Before(c.NotAfter) }
 
+// Managed is c in the form of a version 0 command, for a host that takes both
+// versions through one path. A create keeps its own args in Create.V1, which is
+// what tells it from a version 0 create. The args of another kind are left out:
+// its Kind is none that version 0 has.
+func (c ManagedCommandV1) Managed() ManagedCommand {
+	out := ManagedCommand{
+		Command: c.Command, Connector: c.Connector, Invocation: c.Invocation, Kind: c.Kind,
+		Sandbox: c.Sandbox, SandboxRef: c.SandboxRef, Nonce: c.Nonce,
+		IssuedAt: c.IssuedAt, NotAfter: c.NotAfter,
+	}
+	if a := c.Create; a != nil {
+		policy := a.Policy
+		out.Create = &ManagedCreateArgs{Name: a.Name, Profile: a.Profile, CPUs: a.CPUs, MemMB: a.MemMB, Policy: &policy, V1: a}
+	}
+	return out
+}
+
 // The args of each kind. Every key is required, so a kind has one key set.
 var (
 	createV1Keys = map[string]bool{
