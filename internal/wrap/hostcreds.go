@@ -73,7 +73,62 @@ func withoutHostCredentials(t profile.Profile) profile.Profile {
 			out.Volumes = append(out.Volumes, v)
 		}
 	}
+	if t.Name == signInProfile {
+		out.Volumes = signInVolumes(out.Volumes)
+	}
 	return out
+}
+
+// signInProfile is the profile whose program a person may sign in to inside
+// such a sandbox. See signInVolumes.
+const signInProfile = "claude-code"
+
+// anthropicConfigDir is where the CLI keeps a sign-in that goes through a
+// profile of the Anthropic API rather than through its own config directory.
+const anthropicConfigDir = ".config/anthropic"
+
+// signInVolumes are the volumes of claude-code in a sandbox with no credential
+// of the host. A person signs in to the program in the guest there, and that
+// sign-in may not reach host disk. So no path of the program's directory is
+// bound back to the host: not the history, the sessions, the projects, the
+// plugins or the settings, and not .claude.json, which holds the account's
+// e-mail address after a sign-in. They start empty in memory and go at a stop.
+//
+// The second place the CLI can keep a sign-in in is in the home, which is a
+// share of the host, so it is covered with memory too.
+func signInVolumes(volumes []profile.Volume) []profile.Volume {
+	out := slices.DeleteFunc(slices.Clone(volumes), func(v profile.Volume) bool {
+		return v.Kind == profile.VolumeHostMount
+	})
+	return append(out, profile.Volume{Kind: profile.VolumeTmpfs, Path: anthropicConfigDir})
+}
+
+// seedStateScript copies the state file $1 to $2 for the user $3, unless the
+// program has one there already or the guest took the first one away.
+const seedStateScript = `set -e
+[ -e "$1" ] || exit 0
+[ -e "$2" ] && exit 0
+cp -- "$1" "$2"
+chown -- "$3" "$2"
+chmod -- 600 "$2"`
+
+// seedGuestState puts the onboarding file brig seeded in the home where the
+// program reads it, for a profile whose hostmount did that before
+// signInVolumes took it out. Without it the program would stop at the
+// first-run screens. The seed holds no credential, and nothing goes back.
+func (c *Config) seedGuestState() error {
+	ob := c.Profile.Onboarding
+	if ob == nil || ob.File == "" || c.fileHostMount(ob.File) {
+		return nil
+	}
+	from, to := c.guestPath(ob.File), c.mountTarget(ob.File)
+	if from == to {
+		return nil
+	}
+	if err := c.guestRoot("sh", "-c", seedStateScript, "sh", from, to, c.Profile.GuestUser()); err != nil {
+		return fmt.Errorf("could not seed %s in the sandbox: %w", to, err)
+	}
+	return nil
 }
 
 // bootedWithoutHostCredentials reports whether a run of vmName has to keep the

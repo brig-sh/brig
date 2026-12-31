@@ -67,6 +67,9 @@ type sourceGuest struct {
 	// onRun, when set, runs at each boot, before the sandbox is up.
 	onRun func()
 	envs  [][]runtime.Var
+	// inHome are the paths the guest finds in its home at a boot, which a bind
+	// needs as its source.
+	inHome []string
 }
 
 func (g *sourceGuest) Exists(string) (bool, error) { return g.exists, g.existsErr }
@@ -93,6 +96,9 @@ func (g *sourceGuest) Run(spec runtime.RunSpec) error {
 		return err
 	}
 	g.exists, g.running, g.guest = true, true, newGuestFake()
+	for _, path := range g.inHome {
+		g.guest.files[path] = &guestFile{owner: guestRootUser}
+	}
 	return nil
 }
 func (g *sourceGuest) Output(spec runtime.ExecSpec) (string, error) {
