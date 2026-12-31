@@ -737,7 +737,11 @@ func (m *managedCommander) capabilities() []string {
 	if !served {
 		return managedCapabilities
 	}
-	return append(slices.Clone(managedCapabilities), controlroom.CapabilityTerminalV1)
+	caps := append(slices.Clone(managedCapabilities), controlroom.CapabilityTerminalV1)
+	if m.terminals != nil && m.terminals.links.enabled() {
+		caps = append(caps, controlroom.CapabilityTerminalTransportV1)
+	}
+	return caps
 }
 
 // dispatch starts one delivered command in its own goroutine, unless it is

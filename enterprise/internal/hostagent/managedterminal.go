@@ -5,6 +5,7 @@ package hostagent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -160,7 +161,7 @@ func (m *managedCommander) startTerminal(ctx context.Context, cmd hoststmt.Manag
 
 	ended, done := m.terminals.begin(rec.BootID, a.Start)
 	defer done()
-	t.Generation = a.Generation
+	t.Generation, t.Closed = a.Generation, false
 	t.Starts = append(t.Starts, want)
 	if n := len(t.Starts) - maxTerminalStarts; n > 0 {
 		t.Starts = t.Starts[n:]
@@ -173,12 +174,17 @@ func (m *managedCommander) startTerminal(ctx context.Context, cmd hoststmt.Manag
 	unlock()
 	if err := m.launchTerminal(cmd, rec, want, ended); err != nil {
 		m.noteFailedStart(rec, want)
+		failed := want
+		failed.Failed = true
+		m.terminals.links.started(rec, failed)
 		return failedStart(cleanReason(err)).answer(record), true
 	}
 	// An end that came during the launch can have found no supervisor.
 	if ended() {
 		m.terminals.end(rec.BootID)
 	}
+	// Before done: until then the connection is this start's to open.
+	m.terminals.links.started(rec, want)
 	done()
 	m.logf("managed command %s: launched the program of generation %d in %s", cmd.Command, a.Generation, cmd.Sandbox)
 	return m.awaitStart(ctx, cmd, rec, want, record)
@@ -407,6 +413,45 @@ func (m *managedCommander) endTerminalOf(sandbox string) {
 		return
 	}
 	if ok && rec.interactive() && m.terminals != nil {
-		m.terminals.end(rec.BootID)
+		m.terminals.endBoot(rec.BootID)
 	}
+}
+
+// noteTerminalClosed notes in the record of sandbox that its terminal was ended
+// by a credential revoke. The sandbox goes on, so nothing else would keep the
+// next agent from connecting the terminal again. The caller holds the sandbox's
+// lock, and has done the revoke, which does not wait for the disk.
+func (m *managedCommander) noteTerminalClosed(sandbox string) {
+	if !m.terminals.links.enabled() {
+		return
+	}
+	rec, ok, err := m.records.read(sandbox)
+	if err == nil && ok && rec.Terminal != nil {
+		rec.Terminal.Closed = true
+		err = m.records.write(rec)
+	}
+	if err != nil {
+		m.logf("could not note the closed terminal in the record of %s: %s", sandbox, cleanReason(err))
+	}
+}
+
+// errOtherSession is of a record whose boot is not the one of the terminal
+// connection that asks for a change of it.
+var errOtherSession = errors.New("the sandbox record is of another boot")
+
+// changeTerminal changes the session of boot in the record of sandbox by f, and
+// writes nothing when f fails. It waits for the lock of the sandbox.
+func (m *managedCommander) changeTerminal(sandbox, boot string, f func(*terminalRecord) error) error {
+	defer m.locks.lock(sandbox)()
+	rec, ok, err := m.records.read(sandbox)
+	if err != nil {
+		return err
+	}
+	if !ok || rec.BootID != boot || rec.Terminal == nil {
+		return errOtherSession
+	}
+	if err := f(rec.Terminal); err != nil {
+		return err
+	}
+	return m.records.write(rec)
 }
