@@ -8,6 +8,7 @@ require (
 	github.com/google/go-tpm v0.9.8
 	github.com/klauspost/compress v1.20.2
 	golang.org/x/sys v0.50.0
+	golang.org/x/text v0.45.0
 )
 
 require (

@@ -104,7 +104,7 @@ as subprocesses and does not link them. That keeps the attack surface small
 for a tool that handles credentials. Do not add a dependency unless the pull
 request says why a subprocess or the standard library is not sufficient.
 
-The Brig Enterprise module requires four modules directly. `golang.org/x/sys` is
+The Brig Enterprise module requires five modules directly. `golang.org/x/sys` is
 one of the core's four, at the same version, and Brig Enterprise requires it
 directly for the session
 recorder's pseudo-terminal, terminal-mode and `select` calls. It adds no module
@@ -134,6 +134,12 @@ packages and `golang.org/x/sys/unix`, which Brig Enterprise already requires,
 and adds no other module to the build. Its module graph also names
 `go-tpm-tools` and `go-cmp`, which no Brig binary links. Only the Linux build
 links go-tpm, and an architecture test fails if the macOS binary does.
+The fifth is `golang.org/x/text`, for the East Asian Width of a character, which
+says how many cells it takes on a terminal
+(`enterprise/internal/termscreen`). The standard library has no such table, a
+subprocess for each character of a stream is not an option, and a copy of the
+table would have to follow Unicode by hand. Brig uses only its `width` package,
+which links its `transform` package and adds no other module to the build.
 
 ## The two promises
 
