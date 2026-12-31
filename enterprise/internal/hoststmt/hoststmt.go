@@ -24,6 +24,10 @@
 //     verifies it, with Check, against the key the host pinned at enrollment.
 //     It never issues one.
 //
+// A terminal has three statements of its own, in terminal.go: the grant the
+// deployment signs for each attachment, and the connect and the hello the host
+// signs. Package termwire holds what they are for.
+//
 // What a signature proves depends on how the key is held, which the custody
 // grade in each batch statement records. A signature at custody user-readable
 // proves only that whoever holds the key bytes made it: the key is a value any
