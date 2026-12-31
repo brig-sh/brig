@@ -72,6 +72,8 @@ type Config struct {
 	// bootRecords. The view and the command loop's check before an op both
 	// read through it.
 	boots func() map[string]bootInfo
+	// facts reads the facts of the host; the default is hostFactReaders.
+	facts func() factReaders
 	// endRoute ends a relaxed route of a sandbox; the default asks the
 	// credential broker of this host.
 	endRoute func(sandbox, route string) error
@@ -253,6 +255,9 @@ func (c Config) resolved() Config {
 	if c.boots == nil {
 		c.boots = bootRecords
 	}
+	if c.facts == nil {
+		c.facts = hostFactReaders
+	}
 	if c.endRoute == nil {
 		c.endRoute = func(sandbox, route string) error {
 			return hostlease.EndRelaxedRoute(sandbox, route, "brig host report")
@@ -418,7 +423,7 @@ func (c Config) report(ctx context.Context, stateDir, gatewayDir string, files h
 	}
 	// Not waited for on the way out: a probe can outlast the few seconds
 	// brig logout gives the agent.
-	facts := &hostFacts{readers: hostFactReaders(), rt: rt}
+	facts := &hostFacts{readers: c.facts(), rt: rt, first: make(chan struct{})}
 	fctx, stopFacts := context.WithCancel(ctx)
 	defer stopFacts()
 	go facts.watch(fctx, c.ReportInterval)
@@ -436,6 +441,7 @@ func (c Config) report(ctx context.Context, stateDir, gatewayDir string, files h
 	// waits while it is closed: the managed leaser may open it again.
 	if ml != nil {
 		if mc := c.managedCommander(ctx, stateDir, p, rs, g.Leases, ml, logf); mc != nil {
+			mc.terminalServed = func() bool { return facts.servesTerminal(cctx) }
 			go func() { defer close(commandsDone); mc.run(cctx) }()
 		} else {
 			close(commandsDone)

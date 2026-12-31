@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -30,9 +31,9 @@ const reasonWrongCommand = "wrong_command"
 // journal of lines past their keep time.
 const journalPruneEvery = time.Hour
 
-// managedCapabilities is what a managed host announces on every poll. The
+// managedCapabilities is what every managed host announces on every poll. The
 // deployment replaces its record of them with each poll, so the list is sent
-// each time, not once.
+// each time, not once. See managedCommander.capabilities.
 var managedCapabilities = []string{controlroom.CapabilitySandboxPolicy}
 
 // grantRefusals are the poll refusals that mean the lease the deployment
@@ -188,8 +189,14 @@ type managedCommander struct {
 	outputPace outputPace
 	// terminal resolves what a terminal_start runs in the sandbox of a record,
 	// given its guest home and the directory of its supervisor, without starting
-	// it. It is nil on a host that cannot serve a terminal.
+	// it. It is nil on a host whose runtime has no terminal.
 	terminal func(rec sandboxRecord, home, dir string) (terminalExec, error)
+	// terminalServed says whether the runtime as it is now can serve a terminal:
+	// see hostFacts.servesTerminal. See servesTerminal too.
+	terminalServed func() bool
+	// terminalUnserved is whether the log says that it cannot. Only the poll loop
+	// uses it.
+	terminalUnserved bool
 	// terminals are the directories of those programs.
 	terminals *terminals
 
@@ -668,7 +675,7 @@ func (m *managedCommander) run(ctx context.Context) {
 			closed = false
 			m.logf("polling for commands again: the managed lease allows it")
 		}
-		cmds, err := m.client.PollCommandsWith(ctx, managedCapabilities)
+		cmds, err := m.client.PollCommandsWith(ctx, m.capabilities())
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -703,6 +710,29 @@ func (m *managedCommander) run(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// servesTerminal reports whether this host runs the terminal commands. One that
+// does not announce them answers them as not run.
+func (m *managedCommander) servesTerminal() bool {
+	return m.terminal != nil && m.terminalServed != nil && m.terminalServed()
+}
+
+// capabilities is what this host announces.
+func (m *managedCommander) capabilities() []string {
+	served := m.servesTerminal()
+	if unserved := m.terminal != nil && !served; unserved != m.terminalUnserved {
+		m.terminalUnserved = unserved
+		if unserved {
+			m.logf("not serving interactive programs: on macOS they need a hull whose `version --json` reports capabilities.exec.ttySignals, and the hull here does not, or its report cannot be read")
+		} else {
+			m.logf("serving interactive programs: hull reports capabilities.exec.ttySignals")
+		}
+	}
+	if !served {
+		return managedCapabilities
+	}
+	return append(slices.Clone(managedCapabilities), controlroom.CapabilityTerminalV1)
 }
 
 // dispatch starts one delivered command in its own goroutine, unless it is
@@ -1158,7 +1188,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 			m.logf("managed command %s: exec in %s, left for the next agent because this one is stopping", id, cmd.Sandbox)
 			return
 		}
-	case m.terminal != nil && cmd.TerminalStart != nil, m.terminal != nil && cmd.TerminalEnd != nil:
+	case (cmd.TerminalStart != nil || cmd.TerminalEnd != nil) && m.servesTerminal():
 		// Before the cases below judge its not_after too: a repeat of a start is
 		// answered with what it made, however late. The record of the sandbox
 		// says what was accepted, so the journal holds only the answer.

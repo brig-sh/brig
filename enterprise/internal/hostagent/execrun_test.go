@@ -30,20 +30,46 @@ func newFakeHull(t *testing.T) fakeHull {
 	h := fakeHull{bin: filepath.Join(dir, "hull"), calls: filepath.Join(dir, "calls")}
 	// exec, so a signal to hull reaches the command, as the real one passes
 	// it on.
-	script := `#!/bin/sh
-if [ "$1" = --version ]; then echo "hull version 0.1.0-rc40 (go1.26.4, linux/amd64)"; exit 0; fi
+	h.write(t, `
+if [ "$1" = --version ]; then echo "hull version 0.1.0-rc40 (go1.26.4, linux/amd64)"; exit 0; fi`, `exec "$@"`)
+	return h
+}
+
+// write writes the script of h: versions answers for its versions, and run runs
+// the command of an exec.
+func (h fakeHull) write(t *testing.T, versions, run string) {
+	t.Helper()
+	script := `#!/bin/sh` + versions + `
 [ "$1" = ps ] && exit 0
 [ "$1" = exec ] || exit 64
 echo "$*" >> '` + h.calls + `'
 while [ "$1" != -- ]; do shift; done
 shift
-exec "$@"
-`
+` + run + "\n"
 	if err := os.WriteFile(h.bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	return h
 }
+
+// macOS makes h a macOS hull whose `version --json` has report for its
+// capabilities, or fails when report is "". Without ttySignals in it, h does what
+// the real one does with a terminal: it dies of the signal and passes nothing on.
+func (h fakeHull) macOS(t *testing.T, report string) {
+	t.Helper()
+	answer, run := "exit 1", `"$@"; exit $?`
+	if report != "" {
+		answer = `echo '{"version":"v0.3.3","capabilities":` + report + `}'; exit 0`
+	}
+	if report == passesSignals {
+		run = `exec "$@"`
+	}
+	h.write(t, `
+if [ "$1" = version ]; then `+answer+`; fi
+if [ "$1" = --version ]; then echo "hull v0.3.3 (4f5b4cb, 2026-12-09, go1.27.5, darwin/arm64)"; exit 0; fi`, run)
+}
+
+// passesSignals is the report of a hull that passes the signals of a terminal on.
+const passesSignals = `{"exec":{"ttySignals":true}}`
 
 // execs are the command lines of the execs run so far.
 func (h fakeHull) execs(t *testing.T) []string {

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -23,6 +24,7 @@ import (
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 	"github.com/brig-sh/brig/enterprise/internal/termsup"
+	brigruntime "github.com/brig-sh/brig/internal/runtime"
 )
 
 const (
@@ -89,6 +91,12 @@ func newTermEnv(t *testing.T) *termEnv {
 	x.cfg.StateDir = func() (string, error) { return state, nil }
 	x.terms = newTerminals(state, t.Logf)
 	x.cfg.contain.terminal = x.resolve(t)
+	x.on("darwin")
+	x.hull.macOS(t, passesSignals)
+	rt := x.rt
+	x.cfg.runtime = func() (sandboxRuntime, error) {
+		return factsRuntime{sandboxRuntime: rt, kind: "hull", bin: x.hull.bin}, nil
+	}
 	x.v1Booted(t)
 	t.Cleanup(func() {
 		x.terms.endAll(x.stateDir, managedConnector)
@@ -124,6 +132,16 @@ func (x *termEnv) onLaunch(f func(sandboxRecord) error) {
 	x.tmu.Lock()
 	defer x.tmu.Unlock()
 	x.launching = f
+}
+
+// on makes the host one of the system goos. What it says of hull is what the fake
+// one answers.
+func (x *termEnv) on(goos string) {
+	x.cfg.facts = func() factReaders {
+		f := fakeFactReaders(goos, "arm64", "", "")
+		f.runtimeVersion, f.ttySignals = brigruntime.Version, brigruntime.ExecTTYSignals
+		return f
+	}
 }
 
 // ready waits until the program of the last start has written something: a shell
@@ -178,6 +196,7 @@ func (x *termEnv) commander(t *testing.T, log *termAnswers) *managedCommander {
 	m.list, m.homes = x.rt.List, newSandboxHomes(x.stateDir, managedConnector)
 	m.sleep = func(ctx context.Context, _ time.Duration) bool { return sleepCtx(ctx, 5*time.Millisecond) }
 	m.terminals, m.terminal = x.terms, x.cfg.contain.terminal
+	m.terminalServed = func() bool { return true }
 	return m
 }
 
@@ -880,6 +899,152 @@ func TestTheTerminalBeforeItsSupervisor(t *testing.T) {
 	}
 	if got := state(rec.BootedAt.Add(time.Minute)); got != "" {
 		t.Errorf("for another boot of the name it is %q, want none", got)
+	}
+}
+
+// Only a host whose runtime can serve a terminal announces it, and one that
+// cannot starts none.
+func TestOnlyHullAnnouncesTerminals(t *testing.T) {
+	x := newTermEnv(t)
+	log := &termAnswers{}
+	m := x.commander(t, log)
+	if got := m.capabilities(); !slices.Equal(got, []string{"sandbox_policy", "terminal_v1"}) {
+		t.Errorf("a host with hull announces %q", got)
+	}
+	m.terminal = nil
+	if got := m.capabilities(); !slices.Equal(got, []string{"sandbox_policy"}) {
+		t.Errorf("a host without announces %q", got)
+	}
+	if got := answerTo(t, m, log, x.startCommand("s1", startArgs(1, 1))); got.Confirmed || !strings.Contains(got.Detail, "does not run terminal_start") {
+		t.Errorf("a host without answers a start %+v", got)
+	}
+}
+
+// On macOS a terminal takes a hull that says it passes the signals on. The agent
+// announces it and serves it with one, and does neither with one that does not
+// say so or whose report it cannot read. On Linux each hull serves it.
+func TestTheHullOfTheHostDecidesOnTerminals(t *testing.T) {
+	const none, no = `{"run":{"hostname":true}}`, `{"exec":{"ttySignals":false}}`
+	for _, c := range []struct {
+		goos, name, report string
+		served             bool
+	}{
+		{"darwin", "true", passesSignals, true},
+		{"darwin", "false", no, false},
+		{"darwin", "no section", none, false},
+		{"darwin", "unreadable", "", false},
+		{"linux", "true", passesSignals, true},
+		{"linux", "false", no, true},
+		{"linux", "no section", none, true},
+		{"linux", "unreadable", "", true},
+	} {
+		t.Run(c.goos+" "+c.name, func(t *testing.T) {
+			x := newTermEnv(t)
+			x.on(c.goos)
+			x.hull.macOS(t, c.report)
+			if !c.served {
+				x.mr.room.pollWant = `{"wait_s":25,"capabilities":["sandbox_policy"]}`
+			}
+			x.deliver(x.startCommand("s1", startArgs(1, 1)))
+			x.runUntil(t, func() bool { return len(x.results()) == 1 && x.polls() >= 3 })
+			got := managedPayload(t, x.results()[0])
+			if c.served {
+				checkConfirmed(t, "the start", got, 1)
+				return
+			}
+			if got.Confirmed || got.Detail != "this version of brig does not run terminal_start; nothing was done" {
+				t.Errorf("the start is answered %+v", got)
+			}
+			if rec, _, _ := x.record(); rec.Terminal != nil || len(x.hull.execs(t)) != 0 {
+				t.Errorf("the start left %+v and hull was run as %q", rec.Terminal, x.hull.execs(t))
+			}
+		})
+	}
+}
+
+// Why an older hull on macOS is not enough: it dies of the signal, and its end
+// says nothing of the program in the guest.
+func TestAnEndTakesAHullThatPassesTheSignalOn(t *testing.T) {
+	for report, passes := range map[string]bool{`{}`: false, passesSignals: true} {
+		t.Run(report, func(t *testing.T) {
+			x := newTermEnv(t)
+			x.hull.macOS(t, report)
+			log := &termAnswers{}
+			m := x.commander(t, log)
+			checkConfirmed(t, "the start", answerTo(t, m, log, x.startCommand("s1", startArgs(1, 1))), 1)
+			x.ready(t)
+			got := answerTo(t, m, log, x.endCommand("e1", testBootID, termSession, 1))
+			if passes {
+				checkConfirmed(t, "the end", got, 1)
+				return
+			}
+			checkRefused(t, "the end", got, failureEndUnconfirmed)
+			if st := x.inspect(t); st.ExitKind != termsup.BySignal {
+				t.Errorf("the client ended as %+v, want by a signal", st)
+			}
+		})
+	}
+}
+
+// Nothing that the terminal carries, and no value of its environment, is in a
+// file, a log line, an answer or a report.
+func TestNoTerminalContentLeavesTheTerminal(t *testing.T) {
+	x := newTermEnv(t)
+	x.mr.room.sandboxTerminal = true
+	const typed, printed = "typed-in-the-terminal", "printed-by-the-program"
+	x.runs(`trap 'exit 0' HUP TERM; printf 'printed-%s\n' by-the-program; while :; do sleep 0.02; done`)
+	x.deliver(x.startCommand("s1", startArgs(1, 1)))
+	x.start(t)
+	if !waitFor(t, func() bool { return len(x.results()) == 1 }) {
+		t.Fatalf("the start was not answered\n%s", x.out)
+	}
+	c, err := termsup.Dial(x.terms.path(testBootID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.Send(termsup.Input{Data: []byte(typed + "\n")})
+	_ = c.Send(termsup.Subscribe{})
+	var seen strings.Builder
+	for !strings.Contains(seen.String(), printed) || !strings.Contains(seen.String(), typed) {
+		m, err := c.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o, ok := m.(termsup.Output); ok {
+			seen.Write(o.Data)
+		}
+	}
+	x.deliver(x.endCommand("e1", testBootID, termSession, 1))
+	if !waitFor(t, func() bool { return len(x.results()) == 2 && !x.active(testBootID) }) {
+		t.Fatalf("the end was not answered\n%s", x.out)
+	}
+	clean := func(where, s string) {
+		for _, secret := range []string{typed, printed, "plain-env-value"} {
+			if strings.Contains(s, secret) {
+				t.Errorf("%s holds %q", where, secret)
+			}
+		}
+	}
+	clean("the log", x.out.String())
+	for _, r := range x.results() {
+		clean("an answer", r.raw)
+	}
+	x.mr.room.mu.Lock()
+	for _, r := range x.mr.room.reports {
+		clean("a report", string(r))
+	}
+	x.mr.room.mu.Unlock()
+	clean("hull's command line", strings.Join(x.hull.execs(t), "\n"))
+	if err := filepath.WalkDir(x.stateDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return nil
+		}
+		b, err := os.ReadFile(path)
+		clean(path, string(b))
+		return err
+	}); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal(err)
 	}
 }
 

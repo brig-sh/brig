@@ -4,6 +4,7 @@
 package hostagent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -33,6 +34,7 @@ func fakeFactReaders(goos, arch, release, versionLine string) factReaders {
 		memory:         func() uint64 { return 16 << 30 },
 		osVersion:      func() string { return release },
 		runtimeVersion: func(string) (string, error) { return versionLine, nil },
+		ttySignals:     func(string) (bool, error) { return false, nil },
 	}
 }
 
@@ -364,4 +366,69 @@ func TestTheAgentReportsHostFactsOnceAnnounced(t *testing.T) {
 			t.Errorf("announce %v: done %v, %d reports held host facts", announce, ok, with)
 		}
 	}
+}
+
+// On macOS the hull in place decides whether a terminal is served, also after it
+// was replaced under the agent, and the first answer waits for the first probe. A
+// probe that fails says no.
+func TestServesTerminalGoesByTheHullInPlace(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "hull")
+	install := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(bin, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	says := true
+	var fail error
+	f := fakeFactReaders("darwin", "arm64", "", "hull v0.3.3")
+	f.ttySignals = func(string) (bool, error) { return says, fail }
+	h := &hostFacts{readers: f, rt: factsRuntime{kind: "hull", bin: bin}, first: make(chan struct{})}
+	ctx, cancel := context.WithCancel(t.Context())
+	answer := make(chan bool, 1)
+	go func() { answer <- h.servesTerminal(ctx) }()
+	select {
+	case got := <-answer:
+		t.Fatalf("it answered %v before any probe", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+	install("a")
+	go h.watch(ctx, time.Hour)
+	if !<-answer {
+		t.Error("the first hull that serves a terminal does not")
+	}
+	cancel()
+	check := func(what, content string, want bool) {
+		t.Helper()
+		install(content)
+		h.refresh(time.Now())
+		if got := h.servesTerminal(t.Context()); got != want {
+			t.Errorf("%s: it serves a terminal: %v, want %v", what, got, want)
+		}
+	}
+	says = false
+	check("an older one in its place", "ab", false)
+	says = true
+	check("a newer one", "abc", true)
+	fail = errors.New("signal: killed")
+	h.refresh(time.Now().Add(versionRefresh))
+	if !h.servesTerminal(t.Context()) {
+		t.Error("a report of the same hull that failed withdrew it")
+	}
+	check("one that does not answer", "abcd", false)
+	if got := h.read().Runtime.Version; got != "0.3.3" {
+		t.Errorf("the version is %q, want the one it printed", got)
+	}
+	fail = nil
+	h.refresh(time.Now().Add(versionRefresh + 2*versionRetry))
+	if !h.servesTerminal(t.Context()) {
+		t.Error("a report that failed was not asked for again")
+	}
+	says = false
+	h.refresh(time.Now().Add(3 * versionRefresh))
+	if h.servesTerminal(t.Context()) {
+		t.Error("the same hull now says no, and it still serves a terminal")
+	}
+	h.readers.os = "linux"
+	check("the same on Linux", "abcd", true)
 }
