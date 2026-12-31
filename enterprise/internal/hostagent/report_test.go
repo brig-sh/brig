@@ -43,11 +43,13 @@ type fakeRoom struct {
 	// hostFacts announces CapabilityHostFacts in the answer to a sandbox
 	// report; reports are the payloads of the reports taken.
 	hostFacts bool
-	reports   [][]byte
-	status    int    // if set, the status to answer events with
-	body      string // the body to answer events with
-	conflict  bool   // answer the first events post with a head mismatch
-	did409    bool
+	// sandboxTerminal announces CapabilitySandboxTerminal there.
+	sandboxTerminal bool
+	reports         [][]byte
+	status          int    // if set, the status to answer events with
+	body            string // the body to answer events with
+	conflict        bool   // answer the first events post with a head mismatch
+	did409          bool
 
 	// The command routes. Each poll is answered with the next of commands, or
 	// with pollStatus and pollBody when set; polls counts them.
@@ -147,6 +149,10 @@ func (f *fakeRoom) handler() http.Handler {
 			f.sandboxes++
 			f.reports = append(f.reports, payload)
 			f.taken[digest] = true
+			if f.sandboxTerminal {
+				_, _ = w.Write([]byte(`{"capabilities":["sandbox_terminal"]}`))
+				return
+			}
 			if f.hostFacts {
 				_, _ = w.Write([]byte(`{"capabilities":["host_facts"]}`))
 				return
