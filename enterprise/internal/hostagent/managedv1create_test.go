@@ -221,6 +221,46 @@ func TestV1CreateRefusals(t *testing.T) {
 	}
 }
 
+// A stop time that passes while the sandbox still starts ends the start, and the
+// answer says that it was the time. Another start that fails says nothing of it.
+func TestV1CreateWhoseStopTimePassesInItsStart(t *testing.T) {
+	broke := errors.New("the runtime was cut off")
+	for name, tc := range map[string]struct {
+		stopAfter time.Duration
+		start     func(context.Context) error
+		failure   string
+	}{
+		"and the run says so": {stopAfter: time.Second, failure: failureStopAtNotArmed,
+			start: func(ctx context.Context) error { <-ctx.Done(); return context.Cause(ctx) }},
+		"and the runtime fails of it": {stopAfter: time.Second, failure: failureStopAtNotArmed,
+			start: func(ctx context.Context) error { <-ctx.Done(); return broke }},
+		"no, it fails before": {stopAfter: testStopAfter, start: func(context.Context) error { return broke }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := newV1CreateEnv(t)
+			v.altered(func(l *loadedSandbox) {
+				boot := l.start
+				l.start = func() error {
+					v.cmu.Lock()
+					ctx := v.loads[len(v.loads)-1].Ctx
+					v.cmu.Unlock()
+					return errors.Join(boot(), tc.start(ctx))
+				}
+			})
+			cmd, _ := v.v1Create(cid("c1"), webSpec, v.clock.now().Add(tc.stopAfter))
+			v.deliver(cmd)
+			v.runUntil(t, func() bool { return len(v.results()) == 1 })
+			if got := managedPayload(t, v.results()[0]); got.Result.Failure != tc.failure {
+				t.Errorf("result %s, want the failure %q", v.results()[0].raw, tc.failure)
+			}
+			v.checkFailedOnce(t, 1)
+			if _, ok, err := v.record(); ok || err != nil {
+				t.Errorf("the record stays (%v)", err)
+			}
+		})
+	}
+}
+
 // An agent whose stopper does not take the stop time boots nothing, whether it
 // has none or it says no, and leaves neither the record nor the home.
 func TestV1CreateThatCannotBeArmedBootsNothing(t *testing.T) {
