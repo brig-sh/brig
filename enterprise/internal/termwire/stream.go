@@ -69,8 +69,9 @@ func (s *Sealer) Seal(generation uint32, position uint64, p Payload) ([]byte, er
 	if s.counter.spent {
 		return nil, ErrBrokenStream
 	}
-	if p == nil {
-		return nil, ErrMalformed
+	plaintext, err := payloadBytes(p)
+	if err != nil {
+		return nil, err
 	}
 	h := Header{
 		Type:       p.Type(),
@@ -80,11 +81,11 @@ func (s *Sealer) Seal(generation uint32, position uint64, p Payload) ([]byte, er
 		Counter:    s.counter.next,
 		Position:   position,
 	}
-	if !s.key.allows(h) || !validGeneration(generation) {
+	// The reader checks the length with the header, before the payload.
+	if !s.key.allows(h) || !validGeneration(generation) || len(plaintext) > MaxPlaintextSize {
 		return nil, ErrBadFrame
 	}
-	plaintext, err := EncodePayload(p)
-	if err != nil {
+	if _, err := DecodePayload(h.Type, plaintext); err != nil {
 		return nil, err
 	}
 	h.Length = uint32(len(plaintext) + TagSize)

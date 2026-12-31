@@ -142,6 +142,21 @@ func (DiffFailed) Type() Type  { return TypeDiffFailed }
 // EncodePayload returns the plaintext of p. It refuses, as malformed, a value
 // that DecodePayload would refuse.
 func EncodePayload(p Payload) ([]byte, error) {
+	b, err := payloadBytes(p)
+	if err != nil {
+		return nil, err
+	}
+	// The reader's own decode judges the values, so there is one set of rules.
+	if _, err := DecodePayload(p.Type(), b); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+// payloadBytes writes the values of p without judging them. It refuses a p that
+// is not one of the payloads as malformed: nil, and a pointer to one, which can
+// be nil too.
+func payloadBytes(p Payload) ([]byte, error) {
 	var b []byte
 	switch p := p.(type) {
 	case Resume:
@@ -173,10 +188,6 @@ func EncodePayload(p Payload) ([]byte, error) {
 		b = append(b, p.Reason)
 	default:
 		return nil, ErrMalformed
-	}
-	// The reader's own decode judges the values, so there is one set of rules.
-	if _, err := DecodePayload(p.Type(), b); err != nil {
-		return nil, err
 	}
 	return b, nil
 }
