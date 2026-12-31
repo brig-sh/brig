@@ -1416,7 +1416,9 @@ and boots nothing when it cannot:
   create is confirmed. A create that is delivered again answers the same one.
 - **It has a stop time**, `stop_at`. The host writes it to the same record
   before the boot, and reads it back. When that fails, or the time has passed,
-  the create is answered `stop_at_not_armed`.
+  the create is answered `stop_at_not_armed`. That word also covers a time that
+  passed before the sandbox was up: the host then ends the start and removes what
+  it booted.
 
 A version 1 create boots at most once. When the agent dies once the record is
 written, the next agent confirms a create whose start had finished. It answers

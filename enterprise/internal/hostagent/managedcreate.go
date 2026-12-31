@@ -32,13 +32,14 @@ import (
 // one a managed sandbox may not run under.
 const failurePolicyNotLoaded = "policy_not_loaded"
 
-// The other failures of a version 1 create, which boots nothing on either.
+// The other failures of a version 1 create. It leaves no sandbox that it can show
+// to be its own on either.
 const (
 	// failureCredentialsNotExcluded is of a create for which brig cannot keep
 	// every credential of this host out of the sandbox.
 	failureCredentialsNotExcluded = "credentials_not_excluded"
-	// failureStopAtNotArmed is of a create whose stop time has passed, or that
-	// this host could not make sure to keep.
+	// failureStopAtNotArmed is of a create whose stop time passed before its
+	// sandbox was up, or that this host could not make sure to keep.
 	failureStopAtNotArmed = "stop_at_not_armed"
 )
 
@@ -837,14 +838,20 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 		}
 	}
 	err = loaded.start()
+	// By the context and not by err alone: the runtime can fail first, with a
+	// reason of its own, when the time ends what it does.
+	late := err != nil && errors.Is(context.Cause(startCtx), errStopAtPassed)
 	if ended := running.ended(); ended != nil {
 		// A start that finished just as the kill came is ended all the same.
-		err = ended
+		err, late = ended, false
 	}
 	if err != nil {
 		r := failStart(rec, "the sandbox did not start: "+cleanReason(err))
-		if errors.Is(err, wrap.ErrHostCredentials) {
+		switch {
+		case errors.Is(err, wrap.ErrHostCredentials):
 			r.Result.Failure = failureCredentialsNotExcluded
+		case late:
+			r.Result.Failure = failureStopAtNotArmed
 		}
 		return r
 	}
