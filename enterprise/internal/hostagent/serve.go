@@ -17,6 +17,7 @@ import (
 
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+	"github.com/brig-sh/brig/enterprise/internal/termscreen"
 )
 
 // ErrNoRestart matches an end of brig host serve that a restart cannot fix:
@@ -61,7 +62,13 @@ func stopMarkerError(reason string) error {
 // SIGINT, when it returns nil and leaves every sandbox running, or until it
 // cannot go on, when its error says why.
 func Serve(out io.Writer, deployment string) error {
-	return Config{Deployment: deployment}.serveUntilSignal(out)
+	return serveConfig(deployment).serveUntilSignal(out)
+}
+
+// serveConfig is the config of brig host serve, which alone opens terminal
+// connections.
+func serveConfig(deployment string) Config {
+	return Config{Deployment: deployment, newScreen: func(cols, rows uint16) screen { return termscreen.New(cols, rows) }}
 }
 
 func (c Config) serveUntilSignal(out io.Writer) error {
