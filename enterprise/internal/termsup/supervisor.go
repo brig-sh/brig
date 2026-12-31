@@ -158,23 +158,25 @@ func Run(ctx context.Context, dir string, stdin io.Reader, program Program) erro
 	defer stop()
 	// A core file would put the terminal on disk.
 	noCoreFile()
-	// FileListener makes a copy that is closed at exec. The descriptor itself
-	// is not, and the program must not inherit it.
-	f := os.NewFile(listenerFD, "socket")
-	ln, err := net.FileListener(f)
-	f.Close()
+	ln, err := listenOn(listenerFD)
 	if err != nil {
-		return errors.New("termsup: no socket was handed to the supervisor")
+		return errors.New("termsup: no Unix socket was handed to the supervisor")
 	}
 	defer ln.Close()
-	uln, ok := ln.(*net.UnixListener)
-	if !ok {
-		return errors.New("termsup: what was handed to the supervisor is not a Unix socket")
-	}
-	return supervise(ctx, dir, stdin, uln, program)
+	return supervise(ctx, dir, stdin, ln, program)
 }
 
-func supervise(ctx context.Context, dir string, stdin io.Reader, ln *net.UnixListener, program Program) error {
+// listener is the socket that clients connect to. A connection it returns is
+// closed at exec from the start: the program must never inherit one, as it could
+// then read and answer for the supervisor, and the client would not see the
+// supervisor close it.
+type listener interface {
+	// AcceptUnix returns net.ErrClosed once the listener is closed.
+	AcceptUnix() (*net.UnixConn, error)
+	Close() error
+}
+
+func supervise(ctx context.Context, dir string, stdin io.Reader, ln listener, program Program) error {
 	root, err := openDir(dir, false)
 	if err != nil {
 		return err
@@ -580,7 +582,7 @@ func (s *supervisor) writeMaster(p []byte) {
 	}
 }
 
-func (s *supervisor) accept(ln *net.UnixListener, others *sync.WaitGroup) {
+func (s *supervisor) accept(ln listener, others *sync.WaitGroup) {
 	for {
 		conn, err := ln.AcceptUnix()
 		if errors.Is(err, net.ErrClosed) {
