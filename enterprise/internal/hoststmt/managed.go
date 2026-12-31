@@ -80,6 +80,9 @@ type ManagedCreateArgs struct {
 	MemMB   int64
 	// Policy is nil when the sandbox is created without a policy.
 	Policy *ManagedPolicy
+	// V1 is the args of a version 1 create, and nil for a version 0 one. See
+	// ManagedCommandV1.Managed.
+	V1 *ManagedCreateArgsV1
 }
 
 // ManagedPolicy is the policy a create names: all three parts, or none.
