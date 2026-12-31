@@ -32,3 +32,12 @@ func NewSealerAt(k Key, next uint64) (*Sealer, error) {
 	aead, err := k.aead()
 	return &Sealer{key: k, seal: aead.Seal, counter: counter{next: next}}, err
 }
+
+// The steps of an exchange, so that a test can fix the host's private values
+// and compare what lies between the shares and the keys.
+var (
+	AnswerGrantWith = answerGrant
+	AnswerShare     = answerShare
+	Transcript      = transcript
+	Extract         = extract
+)
