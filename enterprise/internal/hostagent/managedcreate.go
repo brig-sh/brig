@@ -77,6 +77,9 @@ type createRequest struct {
 	// NoHostCredentials asks for a sandbox that no credential of this host
 	// enters: see wrap.Options.NoHostCredentials.
 	NoHostCredentials bool
+	// Shares are the directories of the agent the guest is shown read-only.
+	// load sets them: see showManagedSettings.
+	Shares []brigruntime.Share
 	// Booted is told of the boot as soon as the runtime made it, before the
 	// guest answers.
 	Booted func(wrap.BootedRun)
@@ -94,6 +97,9 @@ type loadedSandbox struct {
 	// NoHostCredentials is whether the load keeps every credential of this
 	// host out of the sandbox.
 	NoHostCredentials bool
+	// StateInMemory and ManagedSettings are what the record keeps under the
+	// same names.
+	StateInMemory, ManagedSettings bool
 	// start builds the sandbox's env and starts it with its agent, and does
 	// not attach to it.
 	start func() error
@@ -112,6 +118,14 @@ func (l *loadedSandbox) filtered() bool {
 // names a runtime binary of its own is refused, and so is an alias of a
 // profile.
 func (o sandboxOps) load(req createRequest) (*loadedSandbox, error) {
+	// Whatever auth its starts will ask for, which the create does not know.
+	if req.NoHostCredentials && req.Profile == nativeProfile && req.Home != "" {
+		share, err := showManagedSettings(req.Home)
+		if err != nil {
+			return nil, fmt.Errorf("the managed settings of the program could not be written: %w", err)
+		}
+		req.Shares = []brigruntime.Share{share}
+	}
 	cfg, err := o.loadConfig(req)
 	if err != nil {
 		return nil, err
@@ -122,6 +136,8 @@ func (o sandboxOps) load(req createRequest) (*loadedSandbox, error) {
 		Egress:  cfg.Egress,
 
 		NoHostCredentials: cfg.NoHostCredentials,
+		StateInMemory:     cfg.NoHostCredentials && signInDir(cfg.Profile) != "" && len(cfg.Profile.HostMounts()) == 0,
+		ManagedSettings:   len(req.Shares) > 0,
 		start: func() error {
 			// What brig run --detach does: the env, then the sandbox up with
 			// its agent, and nothing attached.
@@ -176,6 +192,7 @@ func (o sandboxOps) loadConfig(req createRequest) (*wrap.Config, error) {
 		Ctx:       req.Ctx,
 
 		NoHostCredentials: req.NoHostCredentials,
+		ReadOnlyShares:    req.Shares,
 		Booted: func(b wrap.BootedRun) {
 			o.logf("the runtime started sandbox %s", b.Sandbox)
 			if req.Booted != nil {
@@ -231,6 +248,12 @@ type sandboxRecord struct {
 	// see stopper, which reads it from here.
 	BootID string    `json:"boot_id,omitempty"`
 	StopAt time.Time `json:"stop_at,omitzero"`
+	// StateInMemory is set when the create kept the state directory of the
+	// program in guest memory and bound no path of it to the host, and
+	// ManagedSettings when it showed the guest the managed settings. A native
+	// sign-in needs both, and a record of an older agent holds neither.
+	StateInMemory   bool `json:"state_in_memory,omitempty"`
+	ManagedSettings bool `json:"managed_settings,omitempty"`
 	// Terminal is the interactive session of that boot, once a terminal_start
 	// was accepted.
 	Terminal *terminalRecord `json:"terminal,omitempty"`
@@ -816,6 +839,7 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	case !hasLinkLocalDeny(loaded.Egress):
 		return fail("the sandbox would start without its egress refusing %s; nothing was started", linkLocalDeny)
 	}
+	rec.StateInMemory, rec.ManagedSettings = loaded.StateInMemory, loaded.ManagedSettings
 	// The agent is stopping, on a signal or on a refusal that ends it, and only
 	// waits for this command. A sandbox booted now would run with no agent to
 	// take a kill for it. handleManaged leaves the command unanswered.
