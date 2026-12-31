@@ -600,6 +600,11 @@ const CapabilitySandboxPolicy = "sandbox_policy"
 // terminal_end.
 const CapabilityTerminalV1 = "terminal_v1"
 
+// CapabilityTerminalTransportV1 is the capability a managed host agent announces
+// when it also connects its terminals to the relay of the deployment, so that a
+// browser can attach to them.
+const CapabilityTerminalTransportV1 = "terminal_transport_v1"
+
 // MaxCapabilities is the most capabilities the deployment takes on a poll.
 const MaxCapabilities = 16
 
