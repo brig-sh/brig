@@ -1999,7 +1999,10 @@ sandbox, and boots nothing when it cannot. Every later command of Brig reads it
 while the sandbox is there, running or stopped. So a person's `brig run` or
 `brig sh` in that sandbox passes it no credential either, and `--pass-env` is
 refused. A restart that fails leaves no sandbox, and the next run boots on the
-same guest home: it passes no credential either, until `brig rm`.
+same guest home: it passes no credential either, until `brig rm`. The
+same holds for
+[the interactive program](cli-enterprise.md#the-interactive-program-of-a-sandbox)
+that the Control Room starts there: it gets the environment of such a run.
 
 When `boots.json` is there and Brig cannot read it, Brig cannot tell which
 sandbox this holds for. It then refuses each command that would pass a
