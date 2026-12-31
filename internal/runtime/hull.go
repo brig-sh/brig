@@ -1647,9 +1647,12 @@ func (h *hull) replaceCmd(spec ExecSpec) (argv, env []string, err error) {
 // its record and with no instance (#781) had nothing else to stop it: Config.Stop
 // reads the failure as nothing running, and `brig stop` exited 0 with the
 // gateway still up. Any other failure keeps the gateway, as releaseGateway
-// says: the sandbox may still be up behind it. hull also says "instance not
-// found" for metadata it cannot read (see Exists); brig reads that as absence
-// here too, as releaseUnbooted does.
+// says: the sandbox may still be up behind it.
+//
+// Run starts the gateway before hull creates the instance, and a stop does not
+// wait for a boot. A stop in that window also gets "instance not found", so it
+// takes the gateway away and the sandbox that is booting comes up without a
+// network. It gains no access by that.
 func (h *hull) Stop(name string) error {
 	err := h.quiet("stop", name, true)
 	if instanceNotFound(err) {
