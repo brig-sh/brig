@@ -41,6 +41,7 @@ func (s *Screen) drawn(b byte) rune {
 func (s *Screen) place(k int) []cell {
 	l, x := s.row(), s.cursor.x
 	if s.modes.insert {
+		s.shifted += s.cols - x
 		l.insert(x, k, s.cols, 0)
 	} else {
 		l.split(x)
@@ -69,36 +70,51 @@ func (s *Screen) print(r rune) {
 		s.combine(r)
 	default:
 		s.last = r
-		s.put(r, k == wide)
+		s.put(r, k == wide, 1)
 	}
 }
 
-func (s *Screen) put(r rune, wide bool) {
+// put prints a character n times. It places all that fit in a line at once, as
+// in insert mode each call of place moves the rest of the line.
+func (s *Screen) put(r rune, wide bool, n int) {
 	c := &s.cursor
 	if wide && s.cols < 2 {
 		r, wide = replacement, false
 	}
-	if c.pending && !s.modes.noWrap {
-		s.wrap()
-	}
-	if !wide {
-		s.place(1)[0] = cell{r: r, attr: c.pen}
-		s.advance(1)
-		return
-	}
-	if c.x == s.cols-1 {
-		// Half of the character fits, so it goes to the next line whole, or
-		// nowhere if lines do not wrap.
-		if s.modes.noWrap {
-			return
+	for n > 0 {
+		if c.pending && !s.modes.noWrap {
+			s.wrap()
 		}
-		s.place(1)[0] = cell{r: ' ', attr: c.pen}
-		s.wrap()
+		if !wide {
+			k := min(n, s.cols-c.x)
+			cells := s.place(k)
+			for i := range cells {
+				cells[i] = cell{r: r, attr: c.pen}
+			}
+			s.advance(k)
+			n -= k
+			continue
+		}
+		if c.x == s.cols-1 {
+			// Half of the character fits, so it goes to the next line whole. If
+			// lines do not wrap it goes nowhere, and the cursor is then on the last
+			// column and no longer after it.
+			if s.modes.noWrap {
+				c.pending = false
+				return
+			}
+			s.place(1)[0] = cell{r: ' ', attr: c.pen}
+			s.wrap()
+		}
+		k := min(n, (s.cols-c.x)/2)
+		cells := s.place(2 * k)
+		for i := 0; i < len(cells); i += 2 {
+			cells[i] = cell{r: r, attr: c.pen, part: head}
+			cells[i+1] = cell{attr: c.pen, part: tail}
+		}
+		s.advance(2 * k)
+		n -= k
 	}
-	cells := s.place(2)
-	cells[0] = cell{r: r, attr: c.pen, part: head}
-	cells[1] = cell{attr: c.pen, part: tail}
-	s.advance(2)
 }
 
 // combine puts a mark on the character before the cursor. At the start of a
@@ -121,10 +137,7 @@ func (s *Screen) repeat(n int) {
 	if s.last == 0 {
 		return
 	}
-	wide := s.classes.of(s.last) == wide
-	for range min(n, s.cols) {
-		s.put(s.last, wide)
-	}
+	s.put(s.last, s.classes.of(s.last) == wide, min(n, s.cols))
 }
 
 // wrap goes on in the next line.

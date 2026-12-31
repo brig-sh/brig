@@ -69,7 +69,8 @@ type parser struct {
 
 // Write takes output of the program. It never fails and never blocks, and it
 // takes a time in proportion to len(p): one character or sequence costs at most
-// what it costs to change every column once and to move every row once.
+// what it costs to change every column once and to move every row once. Only REP
+// can cost two or three times that, as its run can go on in the lines below.
 func (s *Screen) Write(p []byte) {
 	ps := &s.parser
 	for len(p) > 0 {
