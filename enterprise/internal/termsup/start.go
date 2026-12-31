@@ -150,8 +150,9 @@ func readJob(r io.Reader) (Job, error) {
 // when it has ended or is lost. One with another start id is refused with
 // ErrRunning while the recorded program runs, and takes the directory over
 // once that has ended or is lost. It then needs a higher generation than the
-// recorded one, or a new boot, and gets ErrGeneration without. So a late repeat
-// of an earlier start runs nothing, and an output offset never means two streams.
+// recorded one, or another boot, and gets ErrGeneration without. So a late repeat
+// of an earlier start of the same boot runs nothing. Boot ids have no order: the
+// caller must refuse a start for a boot that is not the current one.
 func Start(dir string, job Job, argv []string) (State, error) {
 	if len(argv) == 0 {
 		return State{}, errors.New("termsup: no supervisor command line")

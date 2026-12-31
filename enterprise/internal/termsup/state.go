@@ -70,13 +70,21 @@ type State struct {
 
 func (s State) active() bool { return s.Status == Starting || s.Status == Running }
 
-// supervisorAlive reports whether the recorded supervisor still runs.
+// startTime is a variable for the tests.
+var startTime = proc.StartTime
+
+// supervisorAlive reports whether the recorded supervisor still runs. One that
+// this system hides counts as running: taken for gone, a later Start would put
+// a second supervisor beside it.
 func (s State) supervisorAlive() bool {
 	if s.PID <= 1 || s.PIDStart == "" {
 		return false
 	}
-	now, err := proc.StartTime(s.PID)
-	return err == nil && now == s.PIDStart
+	now, err := startTime(s.PID)
+	if err != nil {
+		return hidden(s.PID)
+	}
+	return now == s.PIDStart
 }
 
 // openDir opens dir as a root, creating it 0700 when create is set. A dir that
