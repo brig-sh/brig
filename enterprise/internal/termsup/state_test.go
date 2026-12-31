@@ -93,6 +93,7 @@ func TestInspectTellsARecordedSupervisorFromAReusedPid(t *testing.T) {
 			}
 		}
 		got, err := Inspect(dir)
+		s.Began = s.Status != Starting
 		s.Status = tc.want
 		if err != nil || got != s {
 			t.Errorf("%s: Inspect = %+v, %v, want %+v", name, got, err, s)
