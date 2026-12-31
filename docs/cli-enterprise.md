@@ -1560,6 +1560,30 @@ These are its limits:
 - The host remembers the last 100 starts of a boot. An older one delivered again
   is answered `wrong_generation`, and starts nothing.
 
+#### The terminal connection of a managed host
+
+This version of Brig holds the code of the connection that would bring a browser
+to the interactive program, and does not open it yet. This is how it works.
+
+The agent dials out and takes no connection. For each boot that has a program it
+opens one WebSocket to `/terminal-relay/host` on the host and port of the
+deployment, with the trust store and the proxy of its other requests. A relay
+there copies frames between the browser and the host. The connection ends with
+the boot, and no stop, kill or revoke waits for it. When it breaks, the program
+runs on and the agent connects again, after 1 to 30 seconds.
+
+A browser attaches with a grant that the deployment signs for one attachment. It
+names the connector, the sandbox, its boot and the session, lets the browser
+read or write, lives at most a minute, and is renewed while the browser is
+there. The host checks it with the key that it checks commands with. One
+attachment at a time may write. A later writer ends the earlier one, and the host
+has that on disk before it answers, so a restarted agent does not take the
+earlier grant again. A session has at most 8 attachments.
+
+The browser and the host agree on keys that the relay does not get. A viewer
+that is too slow, or that comes back too late, is told that output is missing
+and gets the screen as it is now.
+
 ### `brig host leave`
 
 ```bash

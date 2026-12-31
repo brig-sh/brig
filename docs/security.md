@@ -2028,6 +2028,31 @@ These are its limits:
 The host stops such a sandbox by itself at the time the Control Room signed. See
 [A create with no host credential](cli-enterprise.md#a-create-with-no-host-credential).
 
+### The terminal connection of a managed host
+
+This version of Brig holds the code of this connection and does not open it yet.
+See [how it works](cli-enterprise.md#the-terminal-connection-of-a-managed-host).
+It moves neither promise: it reaches no host directory, and what it brings into
+the guest is what a person types.
+
+- **A signed grant lets a person type into the guest.** The host takes a grant
+  only when the deployment signed it for this host, sandbox, boot and session, and
+  for this minute. So whoever holds the deployment's signing key can type into the
+  sandbox, as they can already run a command there.
+- **The host dials out only.** The agent opens no listener, and connects to the
+  host and port of the deployment alone. It follows no redirect.
+- **The browser, the host and the guest can read what is typed and printed. The
+  relay cannot**, and it cannot change it unseen. It does see the sizes and times
+  of the frames, and it can hold them back. The web page comes from the
+  deployment, and its code handles the plaintext.
+- **The agent keeps none of it on disk.** It holds the last 1 MiB of the output
+  and a model of the screen in memory, which a host that swaps can swap. No log
+  line holds what was typed or printed, a grant, a key or a signature.
+- **Input that was acknowledged can still be lost.** The host acknowledges input
+  once it handed it to the supervisor of the program. When the connection to that
+  supervisor breaks before the program has read it, it is gone. The host never
+  sends input twice.
+
 ## The host lease
 
 In Brig Enterprise, a host that `brig login` enrolled asks its NOFire AI
