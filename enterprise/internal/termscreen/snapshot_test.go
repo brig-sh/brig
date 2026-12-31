@@ -279,6 +279,9 @@ func TestSnapshotRoundTrip(t *testing.T) {
 		"\x1b[2;3r\x1b[?6h\x1b[2;4H\x1b[31m\x1b(0\x1b7\x1b[?6l\x1b[m\x1b(B\x1b[H",
 		"\x1b[2;3r\x1b7\x1b[?6h0123456789\x1b[?1049h\x1b[1;2r\x1b[?6habcdefghij",
 		"\x1b[42m0123456789漢\x1b[41m0123456789012345678901234567890123456789",
+		// The alternate screen needs lines that wrap after the saved cursor of the
+		// main one is written.
+		"\x1b[?7l\x1b7\x1b[?7h0123456789a", "\x1b[?7l\x1b7\x1b[?1049h\x1b[?7h0123456789a", "\x1b7\x1b[?7l0123456789a",
 		"\x1b[3g", "\x1b[H\x1bH\x1b[10G\x1bH", "\x1b[=1u\x1b[>2u\x1b[?1049h\x1b[=4u\x1b[>8u\x1b[>16u",
 	} {
 		s := New(10, 4)

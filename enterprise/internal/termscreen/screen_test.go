@@ -202,6 +202,12 @@ func TestText(t *testing.T) {
 
 		{"SCOSC", "ab\x1b[scd\x1b[uX", "abXd", 3, 0},
 		{"DECRC with nothing saved", "ab\x1b8X", "Xb", 1, 0},
+		{"DECSC saves DECAWM", "\x1b[?7l\x1b7\x1b[?7h\x1b8abcdefghijkl", "abcdefghil", 9, 0},
+		{"DECRC sets DECAWM", "\x1b7\x1b[?7l\x1b8abcdefghijkl", "abcdefghij\nkl", 2, 1},
+		{"DECRC with nothing saved sets DECAWM", "\x1b[?7l\x1b8abcdefghijkl", "abcdefghij\nkl", 2, 1},
+		{"1049 restores DECAWM", "\x1b[?7l\x1b[?1049h\x1b[?7h\x1b[?1049labcdefghijkl", "abcdefghil", 9, 0},
+		{"DECSTR leaves DECAWM saved", "\x1b[?7l\x1b7\x1b[!p\x1b8abcdefghijkl", "abcdefghil", 9, 0},
+		{"DECSTR leaves the character sets saved", "\x1b(0\x1b7\x1b[!pq\x1b8xq", "│─", 2, 0},
 		{"1049", "ab\x1b[?1049hcd\x1b[?1049lX", "abX", 3, 0},
 		{"1049 shown", "ab\x1b[?1049hcd", "  cd", 4, 0},
 		{"1047 leaves the cursor", "ab\x1b[?1047hcd\x1b[?1047lX", "ab  X", 5, 0},

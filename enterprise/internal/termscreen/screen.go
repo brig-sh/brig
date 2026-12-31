@@ -76,6 +76,8 @@ type cursor struct {
 	shift   uint8
 	// origin is DECOM. While it is set, y is inside the scroll region.
 	origin bool
+	// noWrap is the reverse of DECAWM.
+	noWrap bool
 }
 
 // keys is the stack of the kitty keyboard flags. The last is in force.
@@ -119,11 +121,12 @@ const (
 	encodeSGR
 )
 
-// modes is what the program switched on, apart from DECOM, which is in cursor.
+// modes is what the program switched on, apart from DECOM and DECAWM, which are
+// in cursor.
 type modes struct {
 	cursorKeys, keypad bool // DECCKM, DECKPAM
 	insert, newline    bool // IRM, LNM
-	noWrap, hidden     bool // the reverse of DECAWM and DECTCEM
+	hidden             bool // the reverse of DECTCEM
 	paste, focus       bool // 2004, 1004
 	synchronized       bool // 2026
 	mouse              int  // 0, 1000, 1002 or 1003

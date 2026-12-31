@@ -9,7 +9,7 @@ func (s *Screen) printASCII(p []byte) {
 	s.last = s.drawn(p[len(p)-1])
 	drawing := c.drawing[c.shift]
 	for len(p) > 0 {
-		if c.pending && !s.modes.noWrap {
+		if c.pending && !s.cursor.noWrap {
 			s.wrap()
 		}
 		k := min(len(p), s.cols-c.x)
@@ -82,7 +82,7 @@ func (s *Screen) put(r rune, wide bool, n int) {
 		r, wide = replacement, false
 	}
 	for n > 0 {
-		if c.pending && !s.modes.noWrap {
+		if c.pending && !s.cursor.noWrap {
 			s.wrap()
 		}
 		if !wide {
@@ -99,7 +99,7 @@ func (s *Screen) put(r rune, wide bool, n int) {
 			// Half of the character fits, so it goes to the next line whole. If
 			// lines do not wrap it goes nowhere, and the cursor is then on the last
 			// column and no longer after it.
-			if s.modes.noWrap {
+			if s.cursor.noWrap {
 				c.pending = false
 				return
 			}
@@ -468,10 +468,12 @@ func (s *Screen) csiInter(b byte) {
 // softReset is DECSTR. It leaves the text, the position and the mouse alone.
 func (s *Screen) softReset() {
 	b, m := s.buffer(), &s.modes
-	b.top, b.bottom, b.saved = 0, s.rows-1, cursor{}
+	b.top, b.bottom = 0, s.rows-1
+	// The character sets, DECOM and DECAWM that DECSC saved stay.
+	b.saved.x, b.saved.y, b.saved.pen = 0, 0, attr{}
 	s.cursor = cursor{x: s.cursor.x, y: s.cursor.y, pending: s.cursor.pending}
 	m.cursorKeys, m.keypad, m.paste, m.focus = false, false, false, false
-	m.insert, m.noWrap, m.hidden = false, false, false
+	m.insert, m.hidden = false, false
 }
 
 // csiPrivate runs a control sequence that starts with '?'.
@@ -598,7 +600,7 @@ func (s *Screen) setMode(mode int, on bool) {
 		s.cursor.origin = on
 		s.moveToRow(0, 0)
 	case 7:
-		m.noWrap = !on
+		s.cursor.noWrap = !on
 	case 25:
 		m.hidden = !on
 	case 47, 1047:
