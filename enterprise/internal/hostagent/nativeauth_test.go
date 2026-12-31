@@ -284,7 +284,7 @@ func TestOnlyANativeStartIsIsolated(t *testing.T) {
 		}
 		want := spec.Cmd
 		if auth == "native" {
-			want = append([]string{"bash", "-p", "-c", isolatedScript, "bash"}, spec.Cmd...)
+			want = append([]string{"bash", "-p", "-c", isolatedScript, "bash", "claude", "--settings", `{"disableClaudeAiConnectors":true,"disableRemoteControl":true}`}, spec.Cmd[1:]...)
 		}
 		if !slices.Equal(run.argv, want) || spec.Cmd[0] != "claude" {
 			t.Errorf("%s: the program is %q, want %q", auth, run.argv, want)
