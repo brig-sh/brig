@@ -64,7 +64,9 @@ type sourceGuest struct {
 	// onRemove, when set, runs at the next removal, which is once a restart is
 	// past its first checks.
 	onRemove func()
-	envs     [][]runtime.Var
+	// onRun, when set, runs at each boot, before the sandbox is up.
+	onRun func()
+	envs  [][]runtime.Var
 }
 
 func (g *sourceGuest) Exists(string) (bool, error) { return g.exists, g.existsErr }
@@ -79,6 +81,9 @@ func (g *sourceGuest) Remove(name string) error {
 	return g.livenessRuntime.Remove(name)
 }
 func (g *sourceGuest) Run(spec runtime.RunSpec) error {
+	if g.onRun != nil {
+		g.onRun()
+	}
 	if err := g.runErr; err != nil {
 		g.runErr = nil
 		return err
@@ -474,6 +479,20 @@ func TestAMarkIsNotPrunedBeforeTheBoot(t *testing.T) {
 	PruneBoots(nil)
 	if n := len(BootRecords()); n != 0 {
 		t.Errorf("%d records are left of a sandbox that booted and is gone", n)
+	}
+}
+
+// The mark is on disk when the runtime is asked to boot, not only once the boot
+// is recorded: a brig that dies in between leaves a sandbox that is up.
+func TestTheMarkIsWrittenBeforeTheBoot(t *testing.T) {
+	g, load := everySourceHost(t)
+	marked := false
+	g.onRun = func() { marked = BootRecords()["brig-x"].NoHostCredentials }
+	if _, err := bringUp(load(Options{NoHostCredentials: true})); err != nil {
+		t.Fatal(err)
+	}
+	if !marked {
+		t.Error("the sandbox boots without the mark")
 	}
 }
 
