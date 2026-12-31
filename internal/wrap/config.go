@@ -177,6 +177,12 @@ type Config struct {
 
 	TrustWorkspace bool
 
+	// NoHostCredentials keeps every credential of the host out of this
+	// sandbox, at the boot and in whatever brig runs in it later. Load sets it
+	// for a build that asked with Options.NoHostCredentials, and for a sandbox
+	// that was booted so. See hostcreds.go.
+	NoHostCredentials bool
+
 	// Verify is how strictly the guest image is checked before boot, and
 	// VerifyPolicy is what counts as ours.
 	Verify       verify.Mode
@@ -532,6 +538,12 @@ type Options struct {
 	// not end a boot the runtime has begun, nor remove what they booted: that
 	// is the caller's to do, once they have returned.
 	Ctx context.Context
+	// NoHostCredentials asks for a sandbox that no credential of this host
+	// enters: no stored secret, no variable of brig's own environment, no file
+	// binding, no broker route and none of the host's agent or git
+	// configuration. A run that cannot hold to it fails with
+	// ErrHostCredentials before it boots. See hostcreds.go.
+	NoHostCredentials bool
 	// Identity, when set, names the sandbox, the home, the index entry and
 	// the settings prefix in place of the profile's name. BRIG_NAME and
 	// BRIG_WORKSPACE do not apply to it, and Workspace must be empty. See
@@ -729,7 +741,17 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		}
 	}
 
-	bindings, envWarnings := envOverride(t.Env, env.Fields("FORWARD_ENV", nil))
+	// Before anything reads a credential source of the profile.
+	noHostCredentials := o.NoHostCredentials || bootedWithoutHostCredentials(rt, vmName)
+	forwarded := env.Fields("FORWARD_ENV", nil)
+	if noHostCredentials {
+		t, forwarded = withoutHostCredentials(t), nil
+	}
+	bindings, envWarnings := envOverride(t.Env, forwarded)
+	if noHostCredentials && !o.NoHostCredentials {
+		envWarnings = append(envWarnings, "sandbox "+vmName+" was created to hold no credential of this host, "+
+			"so this run passes it none")
+	}
 	boundEnv := bindingNames(bindings)
 	// What the profile declares and what this run binds, before the policies
 	// take anything out of either. They differ: BRIG_FORWARD_ENV replaces the
@@ -1211,10 +1233,10 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		githubKept:     githubKept,
 		OpenStore:      openStore,
 		MacOSVersion:   macOSVersion,
-		GitConfig:      strict("GIT_CONFIG", false),
+		GitConfig:      strict("GIT_CONFIG", false) && !noHostCredentials,
 		HostConfig:     hostProjections(t, o.Skills || strict("SKILLS", false)),
 		GitHosts:       env.Fields("GIT_HOSTS", []string{"github.com"}),
-		GitIdentity:    env.Bool("GIT_IDENTITY", true),
+		GitIdentity:    env.Bool("GIT_IDENTITY", true) && !noHostCredentials,
 		TrustWorkspace: strict("TRUST_WORKSPACE", true),
 		Network:        network,
 		services:       slices.Clone(o.services),
@@ -1267,6 +1289,8 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		policySourced:  o.PolicySource != nil,
 		bootedHook:     o.Booted,
 		ctx:            o.Ctx,
+
+		NoHostCredentials: noHostCredentials,
 	}
 	if strictErr != nil {
 		return nil, strictErr
