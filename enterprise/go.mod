@@ -6,6 +6,7 @@ require (
 	github.com/brig-sh/brig v0.0.0
 	github.com/cloudflare/circl v1.6.3
 	github.com/google/go-tpm v0.9.8
+	github.com/gorilla/websocket v1.5.3
 	github.com/klauspost/compress v1.20.2
 	golang.org/x/sys v0.50.0
 )
