@@ -612,7 +612,8 @@ func TestManagedV1AsManaged(t *testing.T) {
 		got := cmd.Managed()
 		if got.Command != cmd.Command || got.Connector != cmd.Connector || got.Invocation != cmd.Invocation || got.Kind != kind ||
 			got.Sandbox != cmd.Sandbox || got.SandboxRef != cmd.SandboxRef || got.Nonce != cmd.Nonce ||
-			!got.IssuedAt.Equal(cmd.IssuedAt) || !got.NotAfter.Equal(cmd.NotAfter) || got.Exec != nil {
+			!got.IssuedAt.Equal(cmd.IssuedAt) || !got.NotAfter.Equal(cmd.NotAfter) || got.Exec != nil ||
+			got.TerminalStart != cmd.TerminalStart || got.TerminalEnd != cmd.TerminalEnd {
 			t.Errorf("%s reads %+v, from %+v", kind, got, cmd)
 		}
 		if kind != hoststmt.ManagedCreate {
