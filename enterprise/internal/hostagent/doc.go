@@ -82,6 +82,13 @@
 // end and do not wait for it. The report names where the program stands, once
 // the control plane asked for that.
 //
+// A start with a native sign-in is for a person who signs in to Claude Code in
+// that terminal. It runs only in a sandbox whose create kept the state of the
+// program in guest memory and showed it the managed settings, and that the guest
+// still shows to be so: see nativeauth.go. The agent holds no part of the
+// sign-in. It asks the program for one word of state while it runs, and the
+// report carries that word alone: see signin.go.
+//
 // An exec runs on hull, in a sandbox the agent created, under a supervisor of
 // its own (internal/execsup), started as the hidden brig host
 // exec-supervisor. Its directory is exec/<command id>/ beside the journal.

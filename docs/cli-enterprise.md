@@ -1043,7 +1043,8 @@ deployment exits `1`.
 While that lease is held, it polls the Control Room for commands and announces
 on each poll that it can load a sandbox policy, and, when the host runs hull,
 that it serves the interactive sandboxes of
-[version 1](#a-create-with-no-host-credential). It takes exec in a sandbox,
+[version 1](#a-create-with-no-host-credential) and
+[a native sign-in](#a-native-sign-in) in them. It takes exec in a sandbox,
 described below. It takes create, stop and remove of a sandbox, which it
 confirms only when the runtime reads the sandbox back as running, stopped or
 gone, and kill and credential revoke, which the lease's `contain` grant permits
@@ -1469,8 +1470,10 @@ other. An exec does not: it is answered failed, with `interactive_sandbox` in
 the reason. The host's own record decides that, not the command.
 
 The agent announces version 1 to the Control Room as `terminal_v1`, beside
-`sandbox_policy`, on a host that runs hull. `terminal_start` and `terminal_end`
-are described next. `workspace_prepare` is answered as not run by this version
+`sandbox_policy`, on a host that runs hull. Beside that it announces
+`native_auth_v1` when its `claude-code` profile keeps the state of the program in
+guest memory, as the shipped one does. `terminal_start` and `terminal_end` are
+described next. `workspace_prepare` is answered as not run by this version
 of Brig.
 
 #### The interactive program of a sandbox
@@ -1505,7 +1508,7 @@ not confirmed names the reason in `failure`:
 | `wrong_generation` | both | A start whose generation is not the last one plus one, or that comes while a program runs. An end whose generation is not the last one. |
 | `start_conflict` | start | The start id was used with other args, or the boot has another session. |
 | `workspace_not_ready` | start | The start names a commit. Only `empty` is served. |
-| `auth_not_isolated` | start | The start asks for `native` auth. Only `none` is served. |
+| `auth_not_isolated` | start | The start asks for `native` auth, and a condition of [a native sign-in](#a-native-sign-in) does not hold. The detail says which. |
 | `start_failed` | start | The program did not start: the sandbox does not run or is paused, its stop time or the command's `not_after` has passed, or the runtime could not run the program. |
 | `wrong_session` | end | The boot has no such session. |
 | `end_unconfirmed` | end | The host cannot show that the program ended. |
@@ -1559,6 +1562,55 @@ These are its limits:
 - **It runs on hull alone.**
 - The host remembers the last 100 starts of a boot. An older one delivered again
   is answered `wrong_generation`, and starts nothing.
+
+#### A native sign-in
+
+With `auth` set to `none`, a program starts with no sign-in, and nobody is told
+whether a person makes one. With `native`, the start is for a person who signs in
+to Claude Code themself, in the terminal, and the host first makes sure that the
+sign-in stays in guest memory. It runs when all of this holds, and is refused as
+`auth_not_isolated` otherwise, with a fixed text for the condition that failed:
+
+- The host announces `native_auth_v1`.
+- The sandbox runs the `claude-code` profile, and Brig's boot record still marks
+  it as one that holds no credential of the host.
+- Its create bound no history, sessions, projects, plugins or settings from the
+  host, and nothing is mounted below the CLI's state directory now.
+- That directory, `/brig/claude`, is on a tmpfs, and so is
+  `~/.config/anthropic`.
+- `/etc/claude-code/managed-settings.json` has the digest of the file that the
+  host agent wrote. It is a read-only mount, and holds
+  `disableClaudeAiConnectors` and `disableRemoteControl`, both `true`.
+- The CLI is version 2.1.339 or later.
+- No settings file in the guest home names an `apiKeyHelper` or one of the
+  variables below, and there is no Anthropic profile in `~/.config/anthropic`.
+
+A sandbox that an earlier Brig created does not meet them, so create it again. A
+person who signed in through an Anthropic profile left one in the sandbox, so its
+next native start is refused too.
+
+The guest has 20 seconds for its part of the answer. A stop or a kill does not
+wait for it. `ANTHROPIC_*`, `CLAUDE_CODE_USE_*`, `CLAUDE_CODE_OAUTH_*`, `GH_TOKEN`
+and `GITHUB_TOKEN` are taken out of the program's environment as the last step
+before it starts, and it writes no core dump.
+
+While the program runs, the agent asks it with `claude auth status`, once after
+the start and then at most once a minute. The report carries one word of the
+answer as `sign_in` in the `terminal` object:
+
+| `sign_in` | Meaning |
+| --- | --- |
+| `signed_out` | Nobody is signed in. |
+| `signed_in` | Somebody is. |
+| `expired` | Somebody was, and has to sign in again. |
+| `unknown` | The CLI was not asked yet, gave no answer within 10 seconds or none that Brig can read, or the program does not run. |
+
+The key is left out for a program that was started with `none`. A change can take
+a minute to show. An agent that starts again asks before its first report, which
+a CLI that does not answer can hold back for 10 seconds.
+
+[A sign-in inside a managed sandbox](security.md#a-sign-in-inside-a-managed-sandbox)
+says what this protects and where it ends.
 
 ### `brig host leave`
 
