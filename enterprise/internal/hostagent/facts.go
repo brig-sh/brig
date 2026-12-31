@@ -80,12 +80,13 @@ type hostFacts struct {
 
 	mu      sync.Mutex
 	version string // the runtime's version, or "" when none was read
-	// ttySignals is whether the runtime says that it passes the signals of a
-	// terminal on: see servesTerminal.
-	ttySignals bool
-	asked      runtimeBinary // the binary last asked
-	askedAt    time.Time     // when; zero before the first time
-	retry      time.Duration // the wait after a failed probe, or 0 after one that answered
+	// ttySignals is whether the runtime said, the last time that it answered, that
+	// it passes the signals of a terminal on. ttyKnown is whether it ever did. See
+	// servesTerminal.
+	ttySignals, ttyKnown bool
+	asked                runtimeBinary // the binary last asked
+	askedAt              time.Time     // when; zero before the first time
+	retry                time.Duration // the wait after a failed probe, or 0 after one that answered
 }
 
 // binary is the runtime's binary when it may be run. Only an absolute path is:
@@ -100,9 +101,9 @@ func (h *hostFacts) binary() (string, bool) {
 
 // refresh asks the runtime for its version, and on macOS for ttySignals, when
 // it was never asked, when versionRefresh has passed, or when the binary's
-// path, size or modification time changed. A probe that fails leaves what an
-// unchanged binary said as it was, and is tried again sooner, from
-// versionRetry on. It waits for the answer.
+// path, size or modification time changed. A probe that fails leaves ttySignals as
+// it was, and the version too if the binary is unchanged, and is tried again
+// sooner, from versionRetry on. It waits for the answer.
 func (h *hostFacts) refresh(now time.Time) {
 	bin, ok := h.binary()
 	if !ok {
@@ -123,7 +124,7 @@ func (h *hostFacts) refresh(now time.Time) {
 		return
 	}
 	if seen != h.asked {
-		h.version, h.ttySignals, h.retry = "", false, 0 // they were another binary's
+		h.version, h.retry = "", 0 // they were another binary's
 	}
 	h.asked, h.askedAt = seen, now
 	h.mu.Unlock()
@@ -148,7 +149,7 @@ func (h *hostFacts) refresh(now time.Time) {
 		h.retry = failed
 		return
 	}
-	h.ttySignals = signals
+	h.ttySignals, h.ttyKnown = signals, true
 }
 
 // watch refreshes at once and then each interval, until ctx ends.
@@ -171,26 +172,25 @@ func (h *hostFacts) watch(ctx context.Context, interval time.Duration) {
 // servesTerminal reports whether the hull of this host can serve a terminal. On
 // macOS it takes a hull that says it passes the signals of an end on:
 // capabilities.exec.ttySignals of its `version --json`. An earlier one dies of
-// the signal, so no terminal_end could be confirmed. A report that cannot be read
-// counts as no. hull on Linux passes them on in every release, and has no such
-// key to say so.
+// the signal, so no terminal_end could be confirmed. hull on Linux passes them on
+// in every release, and has no such key to say so.
 //
-// It goes by what the last refresh read, so a hull that is replaced under the
-// agent counts from the next one on. It starts no process, and waits only for the
-// first probe, which is bounded: a command that is delivered as the agent starts
-// must not be refused for a question that nobody has asked yet.
-func (h *hostFacts) servesTerminal(ctx context.Context) bool {
+// It goes by the last report that could be read, so a hull that is replaced under
+// the agent counts once it has answered. known is false while none was read: a
+// command that comes then must not be refused for good because of a slow probe. It
+// starts no process, and waits only for the first probe, which is bounded.
+func (h *hostFacts) servesTerminal(ctx context.Context) (served, known bool) {
 	if h.readers.os != "darwin" {
-		return true
+		return true, true
 	}
 	select {
 	case <-h.first:
 	case <-ctx.Done():
-		return false
+		return false, false
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.ttySignals
+	return h.ttySignals, h.ttyKnown
 }
 
 // read gathers the facts of this host and of its runtime. It starts no

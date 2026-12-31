@@ -441,7 +441,7 @@ func (c Config) report(ctx context.Context, stateDir, gatewayDir string, files h
 	// waits while it is closed: the managed leaser may open it again.
 	if ml != nil {
 		if mc := c.managedCommander(ctx, stateDir, p, rs, g.Leases, ml, logf); mc != nil {
-			mc.terminalServed = func() bool { return facts.servesTerminal(cctx) }
+			mc.terminalServed = func() (bool, bool) { return facts.servesTerminal(cctx) }
 			go func() { defer close(commandsDone); mc.run(cctx) }()
 		} else {
 			close(commandsDone)

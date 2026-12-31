@@ -1498,10 +1498,17 @@ a file, a log line, an answer or a report.
 On Linux, each hull that Brig supports serves this. On macOS, it needs a hull
 that reports `capabilities.exec.ttySignals` as `true` in `hull version --json`.
 Such a hull passes the signals that end a program on to it. An earlier one dies
-of them, so the host could never confirm an end. On macOS with another hull, or
-when the report cannot be read, the agent does not announce `terminal_v1`, says
-so in its log, and answers both commands as not run. It sees a hull that is
-upgraded in place without a restart.
+of them, so the host could never confirm an end. On macOS with another hull, the
+agent does not announce `terminal_v1`, says so in its log, and answers a
+`terminal_start` as not run. It sees a hull that is upgraded in place without a
+restart.
+
+A report can fail, on a loaded host for example. The agent then goes by the last
+one that it read. While it has read none, it announces nothing and leaves a start
+unanswered, so it is delivered again.
+
+A `terminal_end` does not depend on any of this: the host ends a program that it
+has on record.
 
 ##### The answers
 
