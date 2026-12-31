@@ -124,6 +124,44 @@ func TestStopWithoutARecordSignalsNoOtherProcess(t *testing.T) {
 	}
 }
 
+// The state #781 describes: a gateway with no record and no hull instance.
+// `hull stop` answers "instance not found" and exits non-zero, and the gateway
+// must still go. Config.Stop reads that failure as nothing running, so this
+// stop was the only chance `brig stop` had to shut it down.
+func TestStopWithNoInstanceStopsTheGateway(t *testing.T) {
+	scratchIsolatedDir(t)
+	const sandbox = "brig-no-instance"
+	sock := mustSocket(t, sandbox)
+	pid := startHelperGateway(t, sock, false, false)
+	h := &hull{bin: stubRuntimeBin(t, "error: instance not found: "+sandbox, 1)}
+
+	if err := h.Stop(sandbox); err == nil {
+		t.Fatal("a `hull stop` that exited non-zero was reported as a stop")
+	}
+	waitGone(t, pid, sock)
+	if gatewayReachable(sock) {
+		t.Error("the socket still answers after a stop of a sandbox hull has no instance of")
+	}
+}
+
+// Negative: any other failure of `hull stop` keeps the gateway. The sandbox
+// may still be running behind it.
+func TestStopThatFailsOtherwiseKeepsTheGateway(t *testing.T) {
+	scratchIsolatedDir(t)
+	const sandbox = "brig-stop-fails"
+	sock := mustSocket(t, sandbox)
+	t.Cleanup(func() { killGatewaysOn(sock) })
+	pid := startHelperGateway(t, sock, false, false)
+	h := &hull{bin: stubRuntimeBin(t, "error: timed out waiting for the VM to stop", 1)}
+
+	if err := h.Stop(sandbox); err == nil {
+		t.Fatal("a `hull stop` that exited non-zero was reported as a stop")
+	}
+	if !ownsGateway(pid, sock) || !gatewayReachable(sock) {
+		t.Error("a failed stop took the gateway from a sandbox that may still be up")
+	}
+}
+
 // A gateway that does not come up in time is stopped before the start gives up
 // on it. Left running, it could come up later and serve the socket with no
 // record beside it, which no stop could find.
