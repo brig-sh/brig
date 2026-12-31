@@ -502,6 +502,14 @@ func TestResize(t *testing.T) {
 	if got := textOf(s); got != "2\n3\n4\n5X" {
 		t.Errorf("the main screen came back as\n%s", got)
 	}
+	// What REP repeats no longer fits.
+	s = screenOf(2, 2, "漢")
+	s.Resize(1, 2)
+	s.Write([]byte("\x1b[b"))
+	check(t, s)
+	if got := textOf(s); got != "\ufffd" {
+		t.Errorf("a wide character on one column is %q", got)
+	}
 	// Tab stops of the program stay, and new columns get the default ones.
 	s = screenOf(10, 1, "\x1b[3g\x1b[3G\x1bH")
 	s.Resize(20, 1)
