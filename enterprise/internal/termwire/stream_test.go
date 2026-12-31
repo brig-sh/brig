@@ -163,9 +163,10 @@ func TestSealer(t *testing.T) {
 		"generation 0":            {0, 0, termwire.Output{Data: termwire.Text("x")}, termwire.ErrBadFrame},
 		"a large generation":      {1 << 31, 0, termwire.Output{Data: termwire.Text("x")}, termwire.ErrBadFrame},
 		"empty output":            {1, 0, termwire.Output{}, termwire.ErrMalformed},
-		"output too long":         {1, 0, termwire.Output{Data: make(termwire.Text, 65469)}, termwire.ErrMalformed},
+		"output too long":         {1, 0, termwire.Output{Data: make(termwire.Text, 65469)}, termwire.ErrBadFrame},
 		"lost with a code":        {1, 0, termwire.Exit{Kind: termwire.ExitLost, Code: 1}, termwire.ErrMalformed},
 		"nothing":                 {1, 0, nil, termwire.ErrMalformed},
+		"a nil pointer":           {1, 0, (*termwire.Output)(nil), termwire.ErrMalformed},
 		"position and payload":    {1, 5, termwire.Started{}, termwire.ErrBadFrame},
 	} {
 		if b, err := s.Seal(tc.generation, tc.position, tc.p); !errors.Is(err, tc.want) || b != nil {
