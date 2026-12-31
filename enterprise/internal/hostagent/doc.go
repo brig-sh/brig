@@ -70,6 +70,18 @@
 // An agent that ends for good stays until those sandboxes are stopped. No exec
 // runs in one.
 //
+// What runs in one is the interactive program of its boot, which a
+// terminal_start starts on hull under a supervisor of its own
+// (internal/termsup), started as the hidden brig host terminal-supervisor. Its
+// directory is terminal/<boot id>/ beside the connectors' directories. The
+// session, the generation and each start are in the record of the sandbox before
+// anything is launched, and that record, not the command and not the journal,
+// says which boot is current and what a repeat is answered with. The supervisor
+// outlives the agent, as that of an exec does. A stop, a remove, a kill, a
+// credential revoke, the stopper and a refusal of the host tell the program to
+// end and do not wait for it. The report names where the program stands, once
+// the control plane asked for that.
+//
 // An exec runs on hull, in a sandbox the agent created, under a supervisor of
 // its own (internal/execsup), started as the hidden brig host
 // exec-supervisor. Its directory is exec/<command id>/ beside the journal.
