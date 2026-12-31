@@ -103,7 +103,8 @@ func bootedWithoutHostCredentials(rt runtime.Runtime, vmName string) (bool, erro
 	if err != nil {
 		return true, fmt.Errorf("brig cannot tell whether the sandbox %s was created to hold no credential of this "+
 			"host, so it passes it none and does not run: %w. Put back a good copy of the file. Without one, "+
-			"`brig rm` each sandbox that was created to hold none, and then delete the file", vmName, err)
+			"delete the file. Only `brig host serve` creates such sandboxes: on a host that runs it, "+
+			"`brig rm` them first", vmName, err)
 	}
 	return true, nil
 }

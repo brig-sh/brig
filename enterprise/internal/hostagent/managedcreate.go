@@ -606,13 +606,27 @@ func (m *managedCommander) othersSession(sandbox string) bool {
 // remembers a session of someone else's for the name, it leaves all of that as
 // it is. The caller has seen that the sandbox is gone.
 func (m *managedCommander) forgetGone(sandbox string) error {
+	return m.forget(sandbox, false)
+}
+
+// forgetUnseen is forgetGone for a sandbox whose boot may still be going on, as
+// the agent that began it died. The runtime does not list it yet, so the mark
+// that it holds no credential of this host stays. brig rm and the next boot of
+// the name drop it.
+func (m *managedCommander) forgetUnseen(sandbox string) error {
+	return m.forget(sandbox, true)
+}
+
+func (m *managedCommander) forget(sandbox string, keepMark bool) error {
 	if m.othersSession(sandbox) {
 		return nil
 	}
 	if _, err := wrap.ForgetSandbox(sandbox); err != nil {
 		return err
 	}
-	wrap.ForgetUnbooted(sandbox)
+	if !keepMark {
+		wrap.ForgetUnbooted(sandbox)
+	}
 	_, err := m.homes.remove(sandbox)
 	return err
 }
@@ -1169,7 +1183,7 @@ func (m *managedCommander) endInteractive(rec sandboxRecord, record managedRecor
 	case present:
 		res.Detail += "; " + notBooted
 	default:
-		if err := m.forgetGone(rec.Sandbox); err != nil {
+		if err := m.forgetUnseen(rec.Sandbox); err != nil {
 			m.logf("could not delete what sandbox %s left: %s", rec.Sandbox, cleanReason(err))
 		}
 		res.Detail += "; no sandbox of the name is on this host"
