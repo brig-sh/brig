@@ -172,6 +172,12 @@ func (g *guestFake) shell(argv []string) error {
 		g.files[args[0]] = &guestFile{owner: args[1], mode: "755"}
 		return nil
 	}
+	if script == seedStateScript {
+		if g.files[args[1]] == nil {
+			g.files[args[1]] = &guestFile{owner: args[2], mode: "600", body: "copy of " + args[0]}
+		}
+		return nil
+	}
 	if strings.Contains(script, "dirname") {
 		g.files[args[0]] = &guestFile{owner: "root", mode: "600"}
 		return nil
