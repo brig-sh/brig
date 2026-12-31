@@ -84,11 +84,11 @@ func TestVectors(t *testing.T) {
 	}
 	// Pinned, so a manifest that lost its cases does not pass.
 	want := map[string]count{
-		"statement_connect": {1, 3}, "statement_grant": {4, 17}, "statement_hello": {1, 6},
+		"statement_connect": {1, 3}, "statement_grant": {4, 18}, "statement_hello": {1, 6},
 		"key_exchange": {1, 4}, "frame": {16, 15}, "frame_sequence": {2, 2},
 	}
-	if !maps.Equal(got, want) || len(v.Cases) != 72 {
-		t.Errorf("%d cases, %v; want 72, %v", len(v.Cases), got, want)
+	if !maps.Equal(got, want) || len(v.Cases) != 73 {
+		t.Errorf("%d cases, %v; want 73, %v", len(v.Cases), got, want)
 	}
 }
 
@@ -221,6 +221,7 @@ func (v vectors) statement(t *testing.T, c testCase) error {
 	var ctx struct {
 		Connector  string    `json:"connector"`
 		Session    string    `json:"session"`
+		Sandbox    string    `json:"sandbox"`
 		BootID     string    `json:"boot_id"`
 		LastEpoch  uint64    `json:"last_epoch"`
 		LastWriter string    `json:"last_writer"`
@@ -229,7 +230,7 @@ func (v vectors) statement(t *testing.T, c testCase) error {
 	}
 	strict(t, c.Context, &ctx)
 	s := termwire.Session{
-		Connector: ctx.Connector, Sandbox: "brig-ubuntu-demo", Session: ctx.Session, BootID: ctx.BootID,
+		Connector: ctx.Connector, Sandbox: ctx.Sandbox, Session: ctx.Session, BootID: ctx.BootID,
 		LastEpoch: ctx.LastEpoch, LastWriter: ctx.LastWriter,
 	}
 	if ctx.Previous != nil {
