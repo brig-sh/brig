@@ -4938,3 +4938,32 @@ func TestManagedLoadRefusesAPausedSandboxBeforeBuildEnv(t *testing.T) {
 		t.Errorf("start = %v, want the paused refusal", err)
 	}
 }
+
+// A record can be read while it is written again: the reader gets one of the
+// two, and no error, as the stopper would log it and look past the sandbox.
+func TestSandboxRecordReadsWhileItIsWritten(t *testing.T) {
+	records := newSandboxRecords(t.TempDir(), managedConnector)
+	r := sandboxRecord{V: 1, Sandbox: managedSandbox}
+	if err := records.write(r); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 500 {
+			if err := records.write(r); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	for {
+		if _, ok, err := records.read(managedSandbox); err != nil || !ok {
+			t.Fatalf("the record reads as %v, %v", ok, err)
+		}
+		select {
+		case <-done:
+			return
+		default:
+		}
+	}
+}
