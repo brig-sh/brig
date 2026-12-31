@@ -24,7 +24,7 @@ import (
 // The three together are what keep a sandbox from running more than 60 s past
 // its stop time: one look late, one try that hangs, and the stop after it.
 func TestStopperIsWithinTheBound(t *testing.T) {
-	if late := stopEvery + (stopAgainAfter+1)*stopEvery; late >= time.Minute {
+	if late := stopEvery + stopPatience + stopEvery; late >= time.Minute {
 		t.Errorf("a stop after one that hangs begins %v late", late)
 	}
 }
@@ -352,6 +352,17 @@ func (v *v1Env) testStopper(t *testing.T) *stopper {
 	return cfg.newStopper(v.stateDir, t.Logf)
 }
 
+// testPatience is how long a stopper of these tests waits for a runtime that
+// hangs.
+const testPatience = 25 * time.Millisecond
+
+// lookFor has s look every few milliseconds, for several times testPatience.
+func lookFor(s *stopper) {
+	for end := time.Now().Add(8 * testPatience); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		s.sweep()
+	}
+}
+
 func (v *v1Env) armedRecord(t *testing.T) sandboxRecord {
 	t.Helper()
 	rec := v.v1Record()
@@ -436,6 +447,7 @@ func TestAStopThatHangsIsNotTheLast(t *testing.T) {
 	v.rt.set("brig-ubuntu-build-2", stateRunning)
 	release := make(chan struct{})
 	s := v.testStopper(t)
+	s.patience = testPatience
 	works := s.kill
 	calls := make(chan string, 100)
 	s.kill = func(sandbox string) readBack {
@@ -446,10 +458,7 @@ func TestAStopThatHangsIsNotTheLast(t *testing.T) {
 		return works(sandbox)
 	}
 	v.clock.add(testStopAfter)
-	for range 20 {
-		s.sweep()
-		time.Sleep(5 * time.Millisecond)
-	}
+	lookFor(s)
 	if up, _ := v.rt.Running("brig-ubuntu-build-2"); up {
 		t.Error("the other sandbox waits for the stop that hangs")
 	}
@@ -477,6 +486,7 @@ func TestAListThatHangsIsNotTheLast(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
 	s := v.testStopper(t)
+	s.patience = testPatience
 	first := make(chan struct{}, 1)
 	first <- struct{}{}
 	s.list = func() ([]brigruntime.Instance, error) {
@@ -488,10 +498,7 @@ func TestAListThatHangsIsNotTheLast(t *testing.T) {
 		return v.rt.List()
 	}
 	v.clock.add(testStopAfter)
-	for range 20 {
-		s.sweep()
-		time.Sleep(5 * time.Millisecond)
-	}
+	lookFor(s)
 	if v.runs() {
 		t.Error("still runs: the stop waits for a list that hangs")
 	}
@@ -521,13 +528,11 @@ func TestStopsGoOnWhileEveryListHangs(t *testing.T) {
 	v.rt.set(managedSandbox, stateRunning)
 	release := make(chan struct{})
 	s := v.testStopper(t)
+	s.patience = testPatience
 	lines := logOf(s)
 	s.list = func() ([]brigruntime.Instance, error) { <-release; return v.rt.List() }
 	v.clock.add(testStopAfter)
-	for range 20 {
-		s.sweep()
-		time.Sleep(5 * time.Millisecond)
-	}
+	lookFor(s)
 	if v.runs() {
 		t.Error("still runs: the stop waits for the lists that hang")
 	}
@@ -543,6 +548,62 @@ func TestStopsGoOnWhileEveryListHangs(t *testing.T) {
 	s.wg.Wait()
 	if n := len(lines()); v.runs() || n != 5 {
 		t.Errorf("running %v after %q, want the sandbox someone started again stopped, and logged", v.runs(), lines())
+	}
+}
+
+// A stop that works and whose read-back hangs, as the list of the same runtime
+// does, ran for the sandbox all the same. Once the runtime answers, a sandbox
+// that someone started again meanwhile is stopped too.
+func TestStopsGoOnWhileTheirReadBackHangs(t *testing.T) {
+	v := newV1Env(t)
+	v.armedRecord(t)
+	v.rt.set(managedSandbox, stateRunning)
+	release := make(chan struct{})
+	s := v.testStopper(t)
+	s.patience = testPatience
+	s.list = func() ([]brigruntime.Instance, error) { <-release; return v.rt.List() }
+	works := s.kill
+	s.kill = func(sandbox string) readBack {
+		rb := works(sandbox)
+		<-release
+		return rb
+	}
+	v.clock.add(testStopAfter)
+	lookFor(s)
+	if v.runs() {
+		t.Error("still runs: the stop waits for a read-back that hangs")
+	}
+	if n := v.killed(); n != maxStopTries {
+		t.Errorf("%d stops wait for their read-back, want %d", n, maxStopTries)
+	}
+	v.rt.set(managedSandbox, stateRunning)
+	close(release)
+	s.wg.Wait()
+	s.sweep()
+	s.wg.Wait()
+	if v.runs() {
+		t.Error("still runs once the runtime answers")
+	}
+}
+
+// A list that takes longer than a look is waited for: without it, a sandbox that
+// is stopped already would be stopped again at each look.
+func TestAListThatIsSlowIsWaitedFor(t *testing.T) {
+	v := newV1Env(t)
+	v.armedRecord(t)
+	v.rt.set(managedSandbox, stateStopped)
+	release := make(chan struct{})
+	s := v.testStopper(t)
+	asked := make(chan struct{}, 100)
+	s.list = func() ([]brigruntime.Instance, error) { asked <- struct{}{}; <-release; return v.rt.List() }
+	v.clock.add(testStopAfter)
+	for range 20 {
+		s.sweep()
+	}
+	close(release)
+	s.wg.Wait()
+	if n := v.killed(); n != 0 || len(asked) != 1 {
+		t.Errorf("%d stops of a stopped sandbox and %d lists, want none and one", n, len(asked))
 	}
 }
 

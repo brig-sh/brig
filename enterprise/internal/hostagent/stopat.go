@@ -24,10 +24,12 @@ const (
 	// time. With the time a stop takes, it keeps a sandbox from running more
 	// than 60 s past it.
 	stopEvery = 10 * time.Second
-	// stopAgainAfter is after how many looks one that still waits for the
-	// runtime no longer holds up the next: the runtime's commands have no
-	// timeout of their own, and one that hangs must not be the last.
-	stopAgainAfter = 2
+	// stopPatience is how long a command of the runtime may go without an answer
+	// before it counts as one that hangs, and no longer holds up the next: the
+	// runtime's commands have no timeout of their own, and one that hangs must
+	// not be the last. It is a time and not a number of looks, so that a runtime
+	// that takes longer than one look is not taken for one that hangs.
+	stopPatience = 20 * time.Second
 	// maxStopTries bounds how many of those wait at once, for one sandbox and
 	// for the list.
 	maxStopTries = 3
@@ -76,6 +78,7 @@ type stopper struct {
 	boot     func(sandbox string) bootInfo
 	every    time.Duration
 	hold     time.Duration
+	patience time.Duration
 
 	// mu guards the maps, which are keyed by the path of a record.
 	mu sync.Mutex
@@ -85,8 +88,8 @@ type stopper struct {
 	// begun is the command of each record whose stop has begun and is not
 	// confirmed.
 	begun map[string]string
-	// tries counts the calls to the runtime that have not returned, and said
-	// is the last line logged of a record.
+	// tries is the calls to the runtime that have not returned, and said is the
+	// last line logged of a record.
 	tries map[string]*stopTries
 	said  map[string]string
 	wg    sync.WaitGroup
@@ -101,14 +104,22 @@ type armedStop struct {
 	rec  sandboxRecord
 }
 
-type stopTries struct{ running, waited int }
+// stopTries is the calls to the runtime about one key.
+type stopTries struct {
+	// running counts those that have not returned, and silent those of them that
+	// began since the last one that did. The first of the silent ones began at
+	// first, and the last at last.
+	running, silent int
+	first, last     time.Time
+}
 
 // newStopper builds the stopper of brig host serve. The runtime is found when
 // it is first needed, and looked for again until it is found: at the boot of a
 // host the agent can come up before it.
 func (c Config) newStopper(stateDir string, logf func(string, ...any)) *stopper {
 	s := &stopper{stateDir: stateDir, now: c.Now, logf: logf, list: c.contain.list, kill: c.contain.kill, boot: c.contain.boot,
-		every: orDefault(c.contain.stopEvery, stopEvery), hold: orDefault(c.contain.stopHold, stopHold)}
+		every: orDefault(c.contain.stopEvery, stopEvery), hold: orDefault(c.contain.stopHold, stopHold),
+		patience: stopPatience}
 	var mu sync.Mutex
 	var rt sandboxRuntime
 	find := func() (sandboxRuntime, error) {
@@ -266,17 +277,21 @@ func (s *stopper) due() []armedStop {
 // sweep stops each sandbox that is due and that the runtime does not list as
 // stopped. The runtime is asked in goroutines of its own, so that one that does
 // not answer holds up neither the next look nor another sandbox. A list that
-// cannot be read, or that hangs, stops nothing from being stopped.
+// cannot be read, or that hangs, stops nothing from being stopped. One that is
+// only slow is waited for, as a stop without it stops each sandbox that is past
+// its time once more, the stopped ones too.
 func (s *stopper) sweep() {
 	due := s.due()
 	if len(due) == 0 {
 		return
 	}
-	if !s.take("") {
+	if s.hangs("") {
 		s.say(listKey, "the runtime has not answered with its list of sandboxes, so the agent stops each one that is past its stop time without it")
 		for _, a := range due {
 			s.begin(a)
 		}
+	}
+	if !s.take("") {
 		return
 	}
 	s.wg.Add(1)
@@ -313,12 +328,13 @@ func (s *stopper) begin(a armedStop) {
 }
 
 // listed notes that the runtime listed its sandboxes, so that a stop of one of
-// due, or a list that hangs, is news again. A list that another look waited for
-// is no such news: a runtime that is always slow would be a line for each.
+// due, or a list that hangs, is news again. A list that took as long as one that
+// hangs is no such news: a runtime that is always so slow would be a line for
+// each.
 func (s *stopper) listed(due []armedStop) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if t := s.tries[""]; t != nil && t.running == 1 && t.waited == 0 {
+	if !s.hangsLocked("") {
 		delete(s.said, listKey)
 	}
 	for _, a := range due {
@@ -409,9 +425,22 @@ func (s *stopper) settle(a armedStop, stopped bool) {
 	}
 }
 
+// hangs reports whether a call about key has been without an answer for
+// s.patience, and none has returned since it began.
+func (s *stopper) hangs(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hangsLocked(key)
+}
+
+func (s *stopper) hangsLocked(key string) bool {
+	t := s.tries[key]
+	return t != nil && t.silent > 0 && time.Since(t.first) >= s.patience
+}
+
 // take reports whether the runtime may be asked about key now, and counts the
-// call. While one still waits, another may start after stopAgainAfter looks, up
-// to maxStopTries.
+// call. While one is without an answer, another may start after s.patience, up
+// to maxStopTries of them.
 func (s *stopper) take(key string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -423,20 +452,25 @@ func (s *stopper) take(key string) bool {
 		t = &stopTries{}
 		s.tries[key] = t
 	}
-	if t.running > 0 {
-		if t.waited++; t.waited < stopAgainAfter || t.running >= maxStopTries {
-			return false
-		}
+	if t.running >= maxStopTries || t.silent > 0 && time.Since(t.last) < s.patience {
+		return false
 	}
-	t.waited = 0
+	t.last = time.Now()
+	if t.silent == 0 {
+		t.first = t.last
+	}
 	t.running++
+	t.silent++
 	return true
 }
 
+// give notes that a call about key returned. The runtime answers, so an earlier
+// call that still hangs holds up nothing from here on.
 func (s *stopper) give(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if t := s.tries[key]; t != nil {
+		t.silent = 0
 		if t.running--; t.running == 0 {
 			delete(s.tries, key)
 		}
