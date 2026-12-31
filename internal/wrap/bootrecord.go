@@ -63,8 +63,8 @@ type BootRecord struct {
 	// boot. See attachableHome.
 	HomeChecks []string `json:"homeChecks,omitempty"`
 	// NoHostCredentials is set when the sandbox was booted to hold no
-	// credential of this host. Every later run on it holds to that, for as
-	// long as the sandbox is there. See hostcreds.go.
+	// credential of this host. Every later run on it holds to that, until brig
+	// rm. See hostcreds.go.
 	NoHostCredentials bool `json:"noHostCredentials,omitempty"`
 }
 
@@ -201,7 +201,8 @@ func (c *Config) recordBoot() BootRecord {
 // update and is left as it is. readIndex takes such a file for an empty one,
 // which suits a read, but the write after it would keep only this change and
 // drop the record of every other sandbox, each a sandbox a host agent then
-// cannot contain.
+// cannot contain, or one that a later run would pass the credentials it was
+// made to hold none of.
 func updateBoots(change func(all map[string]BootRecord) bool) error {
 	path, err := indexPath(bootRecordName)
 	if err != nil {
@@ -212,23 +213,38 @@ func updateBoots(change func(all map[string]BootRecord) bool) error {
 		return err
 	}
 	defer unlock()
-	all := map[string]BootRecord{}
-	blob, err := readStateFile(bootRecordName)
+	all, err := loadBoots()
 	if err != nil {
-		return fmt.Errorf("%s cannot be read, so brig leaves it as it is: %w", path, err)
-	}
-	if blob != nil {
-		if err := json.Unmarshal(blob, &all); err != nil {
-			return fmt.Errorf("%s does not hold boot records, so brig leaves it as it is: %w", path, err)
-		}
-		if all == nil {
-			all = map[string]BootRecord{}
-		}
+		return err
 	}
 	if !change(all) {
 		return nil
 	}
 	return writeIndex(bootRecordName, all)
+}
+
+// loadBoots is BootRecords for a caller that must not take a file it cannot
+// read, or one that does not parse, for an empty one. A file that is not there
+// is empty.
+func loadBoots() (map[string]BootRecord, error) {
+	path, err := indexPath(bootRecordName)
+	if err != nil {
+		return nil, err
+	}
+	all := map[string]BootRecord{}
+	blob, err := readStateFile(bootRecordName)
+	if err != nil {
+		return nil, fmt.Errorf("%s cannot be read, so brig leaves it as it is: %w", path, err)
+	}
+	if blob != nil {
+		if err := json.Unmarshal(blob, &all); err != nil {
+			return nil, fmt.Errorf("%s does not hold boot records, so brig leaves it as it is: %w", path, err)
+		}
+		if all == nil {
+			all = map[string]BootRecord{}
+		}
+	}
+	return all, nil
 }
 
 // BootedRun describes a boot to a build's Booted hook. It carries names, a
@@ -275,6 +291,23 @@ func ForgetBoot(name string) {
 	})
 }
 
+// ForgetUnbooted drops the record of name only while it holds no boot: the mark
+// that a create wrote before a boot that then failed. The host agent calls it
+// for a create of its own that left no sandbox. A record of a boot stays, as it
+// says whose boot was last under the name.
+func ForgetUnbooted(name string) {
+	if rec, ok := BootRecords()[name]; !ok || !rec.BootedAt.IsZero() {
+		return
+	}
+	_ = updateBoots(func(all map[string]BootRecord) bool {
+		if rec, ok := all[name]; !ok || !rec.BootedAt.IsZero() {
+			return false
+		}
+		delete(all, name)
+		return true
+	})
+}
+
 // recordedBoot is the BootedAt of the boot recorded for name, and zero when
 // none is.
 func recordedBoot(name string) time.Time {
@@ -289,21 +322,37 @@ func recordedBoot(name string) time.Time {
 //
 // The check and the removal are one update under the lock, so a record
 // written between them is not dropped either.
+//
+// The mark that the sandbox holds no credential of the host stays, with no boot
+// beside it. The run can still fail before it boots, and the next one has to
+// know. A boot that has no such mark replaces the record.
 func forgetBootOf(name string, bootedAt time.Time) {
 	if bootedAt.IsZero() {
 		return
 	}
 	_ = updateBoots(func(all map[string]BootRecord) bool {
-		if rec, ok := all[name]; !ok || !rec.BootedAt.Equal(bootedAt) {
+		rec, ok := all[name]
+		if !ok || !rec.BootedAt.Equal(bootedAt) {
 			return false
 		}
-		delete(all, name)
+		if rec.NoHostCredentials {
+			all[name] = BootRecord{NoHostCredentials: true}
+		} else {
+			delete(all, name)
+		}
 		return true
 	})
 }
 
 // PruneBoots drops the record of every sandbox not in keep, so a sandbox
 // removed outside brig does not hand its record to the next one of its name.
+//
+// A record that marks a sandbox as holding no credential of the host, with no
+// boot yet, stays. It was written before the boot, and the runtime does not
+// list the sandbox while it pulls the image. Dropped then, a brig that dies
+// before it records the boot leaves the sandbox up with no mark. brig rm, the
+// next boot of the name and the host agent's cleanup of a failed create drop
+// such a record.
 func PruneBoots(keep []string) {
 	// As ForgetBoot, nothing recorded is nothing to lock.
 	if len(BootRecords()) == 0 {
@@ -311,7 +360,10 @@ func PruneBoots(keep []string) {
 	}
 	_ = updateBoots(func(all map[string]BootRecord) bool {
 		pruned := false
-		for name := range all {
+		for name, rec := range all {
+			if rec.NoHostCredentials && rec.BootedAt.IsZero() {
+				continue
+			}
 			if !slices.Contains(keep, name) {
 				delete(all, name)
 				pruned = true

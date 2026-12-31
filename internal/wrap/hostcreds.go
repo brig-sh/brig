@@ -76,17 +76,35 @@ func withoutHostCredentials(t profile.Profile) profile.Profile {
 	return out
 }
 
-// bootedWithoutHostCredentials reports whether the sandbox vmName was booted
-// with no credential of the host and is still there, running or stopped. The
-// record outlives a sandbox that the runtime's own tool removed, and says
-// nothing of a new one under the name. A runtime that cannot say is taken to
-// hold it.
-func bootedWithoutHostCredentials(rt runtime.Runtime, vmName string) bool {
-	if !BootRecords()[vmName].NoHostCredentials {
-		return false
+// bootedWithoutHostCredentials reports whether a run of vmName has to keep the
+// credentials of the host out, because the sandbox was made to hold none. It
+// holds while the sandbox is there, running or stopped, and a runtime that
+// cannot say is taken to hold it.
+//
+// It holds as well while a session names the sandbox. A restart removes the
+// sandbox before it boots the next one, and a boot that fails in between leaves
+// the session on the same guest home with no sandbox. The run after it boots on
+// that home. brig rm ends it, as it drops the session and the record.
+//
+// A file of boot records that is there and cannot be read says nothing either
+// way, so it is an error, for the run to refuse: see Config.bootsUnread. Only a
+// name with neither a sandbox nor a session is known to be a new one.
+func bootedWithoutHostCredentials(rt runtime.Runtime, vmName string) (bool, error) {
+	all, err := loadBoots()
+	if err == nil && !all[vmName].NoHostCredentials {
+		return false, nil
 	}
-	exists, err := sandboxExists(rt, vmName)
-	return err != nil || exists
+	if len(HomesOfSandbox(vmName)) == 0 {
+		if exists, existsErr := sandboxExists(rt, vmName); existsErr == nil && !exists {
+			return false, nil
+		}
+	}
+	if err != nil {
+		return true, fmt.Errorf("brig cannot tell whether the sandbox %s was created to hold no credential of this "+
+			"host, so it passes it none and does not run: %w. Put back a good copy of the file. Without one, "+
+			"`brig rm` each sandbox that was created to hold none, and then delete the file", vmName, err)
+	}
+	return true, nil
 }
 
 // markNoHostCredentials records that the sandbox about to boot holds no
@@ -122,7 +140,11 @@ func (c *Config) hostCredentialRefusal(set creds.Set) error {
 	if !c.NoHostCredentials {
 		// The sandbox was made after Load looked, by the host agent or another
 		// brig. What this run resolved holds the credentials.
-		if bootedWithoutHostCredentials(c.Runtime, c.VMName) {
+		marked, err := bootedWithoutHostCredentials(c.Runtime, c.VMName)
+		if err != nil {
+			return err
+		}
+		if marked {
 			return fmt.Errorf("sandbox %s was created to hold no credential of this host while this run began; "+
 				"run the command again", c.VMName)
 		}
@@ -164,14 +186,14 @@ func (c *Config) hostCredentialRefusal(set creds.Set) error {
 // an entry the profile writes out. It goes by the value as well as the name, so
 // a value from elsewhere under one of these names stays out.
 func (c *Config) mayEnter(v runtime.Var) bool {
-	switch v.Name {
-	case "HOME":
-		return v.Value == c.Profile.GuestHome
-	case projectVar:
+	switch {
+	case v.Name == projectVar:
 		return v.Value == c.GuestProject
-	case "GIT_TERMINAL_PROMPT":
-		return v.Value == gitPromptOff
+	case v.Name == "HOME" && v.Value == c.Profile.GuestHome,
+		v.Name == "GIT_TERMINAL_PROMPT" && v.Value == gitPromptOff:
+		return true
 	}
+	// A profile may write out either of those two with a value of its own.
 	return slices.ContainsFunc(c.Profile.Env, func(b profile.EnvBinding) bool {
 		return b.Name == v.Name && b.Value == v.Value && len(b.RefList()) == 0
 	})

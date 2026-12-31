@@ -182,6 +182,10 @@ type Config struct {
 	// for a build that asked with Options.NoHostCredentials, and for a sandbox
 	// that was booted so. See hostcreds.go.
 	NoHostCredentials bool
+	// bootsUnread is why brig cannot tell whether the sandbox was booted so,
+	// or nil. Load also serves stop, rm and info, so it notes it, takes no
+	// credential from the host, and leaves the refusal to sessionRefusal.
+	bootsUnread error
 
 	// Verify is how strictly the guest image is checked before boot, and
 	// VerifyPolicy is what counts as ours.
@@ -742,13 +746,17 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	}
 
 	// Before anything reads a credential source of the profile.
-	noHostCredentials := o.NoHostCredentials || bootedWithoutHostCredentials(rt, vmName)
+	noHostCredentials := o.NoHostCredentials
+	var bootsUnread error
+	if !noHostCredentials {
+		noHostCredentials, bootsUnread = bootedWithoutHostCredentials(rt, vmName)
+	}
 	forwarded := env.Fields("FORWARD_ENV", nil)
 	if noHostCredentials {
 		t, forwarded = withoutHostCredentials(t), nil
 	}
 	bindings, envWarnings := envOverride(t.Env, forwarded)
-	if noHostCredentials && !o.NoHostCredentials {
+	if noHostCredentials && !o.NoHostCredentials && bootsUnread == nil {
 		envWarnings = append(envWarnings, "sandbox "+vmName+" was created to hold no credential of this host, "+
 			"so this run passes it none")
 	}
@@ -1291,6 +1299,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		ctx:            o.Ctx,
 
 		NoHostCredentials: noHostCredentials,
+		bootsUnread:       bootsUnread,
 	}
 	if strictErr != nil {
 		return nil, strictErr

@@ -94,6 +94,9 @@ func (c *Config) execEnvRefusal(lookup func(string) (string, bool)) (err error) 
 			"variables its run reads, and a line that adds one is not what was approved. "+
 			"Bind the variable in the target's profile", c.subject())
 	}
+	if c.bootsUnread != nil {
+		return c.bootsUnread
+	}
 	if c.NoHostCredentials {
 		return fmt.Errorf("--pass-env does not go with %s: the sandbox was created to hold no credential of "+
 			"this host, so brig passes it no variable of yours", c.VMName)

@@ -125,6 +125,11 @@ func (c *Config) sessionRefusal() error {
 	if err := c.runtimeRefusal(); err != nil {
 		return err
 	}
+	// Before the routes and the servers, which are the run's way to the
+	// credentials of the host.
+	if c.bootsUnread != nil {
+		return c.bootsUnread
+	}
 	if err := c.routeRefusal(); err != nil {
 		return err
 	}

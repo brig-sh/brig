@@ -1998,7 +1998,13 @@ Brig writes this to its record of the boot, in `boots.json`, before it starts th
 sandbox, and boots nothing when it cannot. Every later command of Brig reads it
 while the sandbox is there, running or stopped. So a person's `brig run` or
 `brig sh` in that sandbox passes it no credential either, and `--pass-env` is
-refused.
+refused. A restart that fails leaves no sandbox, and the next run boots on the
+same guest home: it passes no credential either, until `brig rm`.
+
+When `boots.json` is there and Brig cannot read it, Brig cannot tell which
+sandbox this holds for. It then refuses each command that would pass a
+credential into a sandbox that exists or that it remembers a session for, and
+the error names the file and says what to do. Brig never replaces such a file.
 
 These are its limits:
 
@@ -2009,7 +2015,10 @@ These are its limits:
   the guest home, or run the runtime's own tool with a secret on its command
   line. Anything that runs as the same user can also edit `boots.json`.
 - **It ends with the sandbox.** A new sandbox of the same name, made by a person
-  or by a version 0 create, gets the credentials of its profile.
+  or by a version 0 create, gets the credentials of its profile. When the sandbox
+  was removed with the runtime's own tool, run `brig rm` of it first: until then
+  Brig remembers its session, and a run of the name gets no credential. `brig ls`
+  drops that session too.
 - **It says nothing of what the guest makes itself.** Somebody who signs in
   inside the sandbox leaves that sign-in in its guest home.
 
