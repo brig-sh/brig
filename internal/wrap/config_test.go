@@ -350,3 +350,38 @@ func TestOffSpellingsDoNotForwardADeniedCredential(t *testing.T) {
 		}
 	}
 }
+
+// The secret store settings are read by the brig process and stay there.
+// A run forwards variables by name, and none of these is among them, so a
+// guest never learns which project holds the secrets or the ids they have.
+// The forwarded TOK proves the set was built from this environment.
+func TestTheSecretStoreSettingsAreNotForwarded(t *testing.T) {
+	settings := map[string]string{
+		"BRIG_SECRET_STORE":             "gcp-secret-manager",
+		"BRIG_SECRET_STORE_GCP_PROJECT": "store-project-x",
+		"BRIG_SECRET_STORE_PREFIX":      "storeprefix",
+	}
+	for k, v := range settings {
+		t.Setenv(k, v)
+	}
+	t.Setenv("TOK", "tok")
+	c := bindingConfig(t, "")
+	c.Env = []profile.EnvBinding{{Name: "TOK", Ref: "env.TOK"}}
+	set, err := c.BuildEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !set.Has("TOK") {
+		t.Fatal("TOK was not forwarded, so this test checks nothing")
+	}
+	for _, v := range set.Vars {
+		if _, ok := settings[v.Name]; ok {
+			t.Errorf("%s was forwarded into the guest", v.Name)
+		}
+		for _, value := range settings {
+			if strings.Contains(v.Value, value) {
+				t.Errorf("%s carries the value of a secret store setting: %q", v.Name, v.Value)
+			}
+		}
+	}
+}

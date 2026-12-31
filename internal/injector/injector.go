@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
@@ -61,6 +62,9 @@ const (
 	// RevokedName holds the sandboxes whose broker access is revoked. It
 	// outlives the broker, so a revocation holds until it is reinstated.
 	RevokedName = "revoked.json"
+	// RouteEndsName holds when the routes that end do so, or did. It outlives
+	// the broker, so a registration with the next one gets no route back.
+	RouteEndsName = "routeends.json"
 )
 
 // TokenTTL is the lifetime of a session token minted for one exec.
@@ -119,6 +123,15 @@ type Route struct {
 	// Route is the route as policy.Routes expanded it. The broker expands
 	// it again, so a lifecycle comes only from a preset.
 	Route v1alpha1.Route `json:"route"`
+	// NotAfter is when the route ends, or nil for a route with no deadline.
+	// From then on the broker refuses its requests and mints no token for
+	// it, whether or not a brig is running. The broker records it, and a
+	// later registration of the route that carries none is held to it, also
+	// after the sandbox was removed, until 8 hours past NotAfter. One more
+	// than 8 hours ahead is refused with 400. A broker older than the field
+	// refuses the registration with 400, and never serves the route without
+	// its end.
+	NotAfter *time.Time `json:"notAfter,omitempty"`
 }
 
 // Sandbox is a sandbox and its routes, the body of add-sandbox.
@@ -283,6 +296,41 @@ type RevokeResponse struct {
 	Revocation Revocation `json:"revocation"`
 }
 
+// EndRoutesRequest is the body of end-routes. By and Reason are free text
+// for the record and the audit log, as in RevokeRequest.
+type EndRoutesRequest struct {
+	// Routes are the names of the routes to end, at least one.
+	Routes []string `json:"routes"`
+	By     string   `json:"by,omitempty"`
+	Reason string   `json:"reason,omitempty"`
+}
+
+// RouteEnd is when one route of a sandbox ends, as the broker records it.
+type RouteEnd struct {
+	// ID is the sandbox.
+	ID string `json:"id"`
+	// Policy is the policy that declares the route. A route of the same name
+	// from another policy is another route, and the record is not its.
+	Policy string `json:"policy"`
+	Route  string `json:"route"`
+	// NotAfter is the deadline the route was registered with. Every record
+	// has one: the broker drops the record 8 hours after it.
+	NotAfter *time.Time `json:"notAfter,omitempty"`
+	// EndedAt is when end-routes ended the route, or nil.
+	EndedAt *time.Time `json:"endedAt,omitempty"`
+	By      string     `json:"by,omitempty"`
+	Reason  string     `json:"reason,omitempty"`
+}
+
+// EndRoutesResponse is the answer to end-routes.
+type EndRoutesResponse struct {
+	// Ended is the record of each named route, in the order of the request.
+	Ended []RouteEnd `json:"ended"`
+	// Already names the routes that had ended before. Each keeps its record,
+	// and the By and Reason of this request are not recorded for it.
+	Already []string `json:"already,omitempty"`
+}
+
 // ReinstateResponse is the answer to reinstate-sandbox.
 type ReinstateResponse struct {
 	// Reinstated is whether the sandbox was revoked.
@@ -297,6 +345,28 @@ type MCPServer struct {
 	// of the secret the server names. The broker accepts it on a preset
 	// server alone.
 	Source *MCPSource `json:"source,omitempty"`
+	// Supplied, if set, says the server is of a policy set supplied from
+	// outside the host, such as a host lease's, and not of a policy of the
+	// person's. The broker keeps it with the Source of the same registration.
+	// A later registration of the same servers that names Supplied and
+	// carries no Source keeps the stored source only when it was registered
+	// under an equal Supplied, and is refused otherwise with RefusalMCPSource.
+	// Omitted for any other server, whose registration is as it always was.
+	Supplied *MCPSupplied `json:"supplied,omitempty"`
+}
+
+// MCPSupplied says whose credential a server of a supplied set is served
+// with. brig cannot always send the source of such a server: when the
+// deployment that would name its address does not answer, the set as
+// declared is registered with no source, so that the broker keeps the one it
+// holds and the agent already running keeps its token. The broker holds
+// whatever source the sandbox was last registered with, and that can be the
+// person's own for the same server, at another deployment. MCPSupplied lets
+// it tell the two apart.
+type MCPSupplied struct {
+	// Deployment is where the set says its servers sign in, or "" for a set
+	// that names none.
+	Deployment string `json:"deployment,omitempty"`
 }
 
 // MCPSource is a credential a build supplies for a preset server. The broker
@@ -333,6 +403,85 @@ type MCPMintRequest struct {
 	Session string `json:"session,omitempty"`
 	// TTLSeconds is the token's lifetime. The broker caps it at TokenTTL.
 	TTLSeconds int64 `json:"ttlSeconds"`
+}
+
+// The bounds of a grant. A grant is a credential placed with the broker for
+// one route or one MCP server of one registered sandbox, held in memory and
+// never written anywhere.
+const (
+	// GrantMaxValue is the most bytes a granted value has.
+	GrantMaxValue = 16 << 10
+	// GrantMaxTTL is how far ahead a grant may expire.
+	GrantMaxTTL = 24 * time.Hour
+	// GrantMaxID is the most bytes a grant id has.
+	GrantMaxID = 64
+	// GrantActive and GrantRevoked are the states the broker answers with.
+	GrantActive  = "active"
+	GrantRevoked = "revoked"
+)
+
+// GrantRequest is the body of grant-route and grant-mcp. It is the one
+// control request that carries a credential, so nothing here prints it:
+// String and GoString leave the value out.
+type GrantRequest struct {
+	// GrantID names the grant, for the revoke call, the status and the
+	// audit line: 1 to GrantMaxID letters, digits, dots, dashes and
+	// underscores, unique among the grants of the sandbox.
+	GrantID string `json:"grantId"`
+	// Value is the credential, sent upstream as it is.
+	Value string `json:"value"`
+	// ExpiresAt is when the broker drops the grant by itself, at most
+	// GrantMaxTTL ahead.
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+// String names the grant without its value, so a request that ends up in a
+// log line or an error does not carry the credential there.
+func (g GrantRequest) String() string {
+	return fmt.Sprintf("grant %s, expires %s", g.GrantID, g.ExpiresAt.UTC().Format(time.RFC3339))
+}
+
+// GoString is String, for %#v.
+func (g GrantRequest) GoString() string { return g.String() }
+
+// GrantResponse is the answer to grant-route and grant-mcp. It never holds
+// the value.
+type GrantResponse struct {
+	GrantID   string    `json:"grantId"`
+	State     string    `json:"state"`
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+// UngrantResponse is the answer to revoke-grant. The broker sends it only
+// after the requests that used the grant have ended and the upstream
+// connections opened for it are closed.
+type UngrantResponse struct {
+	State string `json:"state"`
+}
+
+// GrantInfo is one live grant as status lists it: its id, its target and
+// its expiry, and never its value.
+type GrantInfo struct {
+	GrantID string `json:"grantId"`
+	// Route or MCP names the target: a route, or an MCP server.
+	Route     string    `json:"route,omitempty"`
+	MCP       string    `json:"mcp,omitempty"`
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+// ValidGrantID refuses a grant id that is not 1 to GrantMaxID letters,
+// digits, dots, dashes and underscores, or that is "." or "..". The id is a
+// path segment of the revoke call and a field of the audit line. The error
+// does not repeat the id: a caller that put the value in the wrong field
+// must not read it back in an error.
+func ValidGrantID(id string) error {
+	if id == "" || id == "." || id == ".." || len(id) > GrantMaxID || strings.ContainsFunc(id, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
+			r == '-' || r == '_' || r == '.')
+	}) {
+		return fmt.Errorf("the grant id is not 1 to %d letters, digits, dots, dashes and underscores", GrantMaxID)
+	}
+	return nil
 }
 
 // StopRequest is the body of stop.
@@ -381,4 +530,13 @@ type Status struct {
 	// Services maps each guest service with a sandbox registered for it to
 	// those sandbox ids, sorted.
 	Services map[string][]string `json:"services,omitempty"`
+	// SecretStore is the secret store settings the broker was started with,
+	// by name, the unset ones left out (see SecretStoreSettings). They name
+	// a store and hold no credential. A broker older than the field sends
+	// none, and counts as started with all of them unset.
+	SecretStore map[string]string `json:"secretStore,omitempty"`
+	// Grants lists, per sandbox id, the grants that are live for it, sorted
+	// by id: each with its target and its expiry, never its value. A sandbox
+	// with none is left out.
+	Grants map[string][]GrantInfo `json:"grants,omitempty"`
 }

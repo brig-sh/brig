@@ -66,16 +66,18 @@ func TestAGCPRunThatForwardsGoogleIdentityVariablesIsRefused(t *testing.T) {
 		}
 	}
 
-	// The token file the guest points gcloud at is the route's, so its
-	// refusal says where to set it instead.
+	// brig points gcloud at the route's token file itself, so a value from
+	// the profile would name another file, and the refusal says where brig
+	// puts it.
 	file := routedConfig(t, gcpEndpoint, &hullRecorder{})
 	file.Env = append(file.Env, profile.EnvBinding{Name: "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE", Value: "/root/tok"})
-	if err := file.gcpShadowRefusal(); err == nil || !strings.Contains(err.Error(), "the guest sets CLOUDSDK_AUTH_ACCESS_TOKEN_FILE itself") {
-		t.Errorf("gcpShadowRefusal = %v, want a refusal that says the guest sets the token file", err)
+	if err := file.gcpShadowRefusal(); err == nil ||
+		!strings.Contains(err.Error(), "brig sets CLOUDSDK_AUTH_ACCESS_TOKEN_FILE to /brig/gcp/token itself") {
+		t.Errorf("gcpShadowRefusal = %v, want a refusal that says brig sets the token file", err)
 	}
 	one := routedConfig(t, gcpEndpoint, &hullRecorder{})
 	one.Env = append(one.Env, profile.EnvBinding{Name: "CLOUDSDK_CONFIG", Value: "/x"})
-	if err := one.gcpShadowRefusal(); err == nil || strings.Contains(err.Error(), "the guest sets") {
+	if err := one.gcpShadowRefusal(); err == nil || strings.Contains(err.Error(), "brig sets") {
 		t.Errorf("gcpShadowRefusal = %v, want a refusal without the token file note", err)
 	}
 

@@ -25,7 +25,7 @@ the same two codes ([Exit codes](cli.md#exit-codes)).
 | Line | Exit status |
 |---|---|
 | `runtime`, with a missing or broken runtime, or a hull older than Brig needs | `4` |
-| `secrets`, with a secret store that does not open | `6` |
+| `secrets`, with a secret store that does not open, or a remote store that refuses a list | `6` |
 | Every other line, a `!!` line included | `0`. The line prints its fix. |
 
 `brig doctor` prints `!!` and exits `0` in these two verification cases, but
@@ -45,6 +45,13 @@ echo "$BRIG_VERIFY"
 `ghcr.io/brig-sh/`. `claude-desktop` and `ubuntu` are both outside it.
 `brig doctor claude-desktop` does not report that refusal.
 
+With `BRIG_SECRET_STORE=gcp-secret-manager`, the `secrets` line lists at
+most one secret and destroys nothing, so `brig doctor` cannot see that the
+service account lacks `secretmanager.versions.destroy`. Without that
+permission every `brig secret update`, and every renewal the broker writes
+back, still succeeds, and each superseded version stays readable. See
+[A server with no keyring](secrets.md#a-server-with-no-keyring).
+
 ## No runtime found on PATH
 
 ```
@@ -52,29 +59,29 @@ brig: no runtime found on PATH: brig drives hull on macOS, and none was there.
 See https://github.com/brig-sh/brig/blob/main/docs/install.md, or point BRIG_RUNTIME_BIN at a build
 ```
 
-On Linux the runtime is `hull` when a `hull` is on `PATH`, and `nerdctl`
-otherwise. So with neither on `PATH`, the message names nerdctl:
+On Linux the message names the runtime bundle:
 
 ```
-brig: no runtime found on PATH: install nerdctl, or point BRIG_RUNTIME_BIN at one
+brig: no runtime found on PATH: brig drives hull, and none was there. The runtime bundle carries one: see https://github.com/brig-sh/brig/blob/main/docs/install.md#linux, or point BRIG_RUNTIME_BIN at a build
 ```
 
 **Exit code:** `4` on both platforms.
 
-**Cause:** The runtime is not installed, or not on PATH. On macOS this
-usually follows a from-source install of Brig.
+**Cause:** hull is not installed, or not on PATH. On macOS this usually
+follows a from-source install of Brig. On Linux, the runtime bundle puts hull
+on PATH.
 
 **Fix:**
 
 1. Look for the runtime:
 
    ```bash
-   which hull        # macOS
-   which nerdctl     # Linux
+   which hull
    ```
 
 2. If it is missing, install it ([Install Brig](install.md)). On macOS,
-   `brew install --cask brig` installs hull too.
+   `brew install --cask brig` installs hull too. On Linux, install the
+   [runtime bundle](install.md#linux).
 3. If you have a build that is not on PATH, point Brig at it:
 
    ```bash
@@ -146,13 +153,15 @@ the exit status, and a run is not refused over it.
 ## unknown BRIG_RUNTIME
 
 ```
-brig: runtime unavailable: unknown BRIG_RUNTIME "podman" (want hull or nerdctl)
+brig: runtime unavailable: unknown BRIG_RUNTIME "podman" (want hull)
 ```
 
 **Exit code:** `4`
 
 **Cause:** `BRIG_RUNTIME` names a runtime that Brig does not support.
-`brig ls` and `brig info` fail with this message too.
+`brig ls` and `brig info` fail with this message too. `BRIG_RUNTIME=docker`
+gets it. For `BRIG_RUNTIME=nerdctl`, see
+[The nerdctl runtime](migration.md#the-nerdctl-runtime).
 
 **Fix:**
 
@@ -162,7 +171,7 @@ brig: runtime unavailable: unknown BRIG_RUNTIME "podman" (want hull or nerdctl)
    echo "$BRIG_RUNTIME"
    ```
 
-2. Set it to `hull` or `nerdctl`. Or unset it, and Brig looks on PATH:
+2. Set it to `hull`. Or unset it, and Brig looks on PATH:
 
    ```bash
    unset BRIG_RUNTIME
@@ -449,6 +458,15 @@ boot the cached copy unchecked
 **Cause:** Brig did not reach the registry, so nothing was checked. The
 usual cause is an offline host, or a captive portal.
 
+If the detail ends in `DENIED`, the registry answered and refused: no public
+image has that name. Check the image reference. Brig checks images under
+`ghcr.io/brig-sh/` without your Docker login, so `docker login` does not
+change the answer. To check a private package there, set the agent's own
+`BRIG_<AGENT>_VERIFY_REGISTRY` to that package, for example
+`BRIG_CODEX_VERIFY_REGISTRY=ghcr.io/brig-sh/<name>`. Brig then uses your
+Docker login for that agent. Do not use `BRIG_VERIFY_REGISTRY` for this. It
+applies to every agent, and Brig does not check an image outside it.
+
 **Fix:** Reconnect and run again. If you trust the copy on disk enough to
 boot it once unverified, answer `y` at the prompt.
 
@@ -464,11 +482,11 @@ When the registry answers, the run prints
 ## cosign did not answer
 
 ```
-brig: cannot verify image ghcr.io/brig-sh/claude-code-stock:root: cosign did
+brig: cannot verify image registry.example.com/team/agent:latest: cosign did
 not answer within 30s. It waits on docker-credential-desktop, set by
 credsStore in /Users/you/.docker/config.json. Start the app that helper
-belongs to, or run brig with DOCKER_CONFIG set to an empty directory (and
-restart brigd with it set, if brigd is running)
+belongs to, or run brig with DOCKER_CONFIG set to a directory whose
+config.json holds only {} (and restart brigd with it set, if brigd is running)
   ↳ the copy on disk was not checked against what the registry serves
 brig: Boot the cached copy unverified? [y/N]
 ```
@@ -489,12 +507,24 @@ answer, for example `docker-credential-desktop` while Docker Desktop is not
 running. If the message names no helper, see
 [Cannot reach the registry](#cannot-reach-the-registry).
 
-**Fix:** Start Docker Desktop, or point `DOCKER_CONFIG` at an empty
-directory for the run. The images that Brig boots are public, so cosign
-needs no credentials for them.
+Brig's own images and boot assets are public, and cosign checks them with an
+empty Docker config. hull downloads them with an empty one too, so a helper
+that does not answer cannot hold a first boot on macOS. Both read your Docker
+`config.json` in two cases:
+
+- `BRIG_VERIFY_REGISTRY`, `BRIG_VERIFY_IDENTITY` or `BRIG_VERIFY_ISSUER` is
+  set, or the `BRIG_<AGENT>_` form of one.
+- `BRIG_BOOT_ASSETS_REF` names a mirror under `ghcr.io/brig-sh/boot-assets`,
+  such as `ghcr.io/brig-sh/boot-assets-mirror`.
+
+**Fix:** Start Docker Desktop. If your registry is public, you can instead
+point `DOCKER_CONFIG` at a directory whose `config.json` holds only `{}`.
+Without that file, cosign can read the credentials Podman saved.
 
 ```bash
-DOCKER_CONFIG="$(mktemp -d)" brig run claude
+dir="$(mktemp -d)"
+echo '{}' > "$dir/config.json"
+DOCKER_CONFIG="$dir" brig run claude
 ```
 
 If brigd runs your boots, restart brigd with `DOCKER_CONFIG` set.
@@ -576,6 +606,9 @@ or set BRIG_IMAGE to a digest you have checked yourself
 **Cause:** The image is under the Brig registry, and its signature does not
 match the workflow that builds Brig images.
 
+If the detail ends in `DENIED`, no signature was read. See
+[Cannot reach the registry](#cannot-reach-the-registry).
+
 If you set `BRIG_VERIFY_REGISTRY`, `BRIG_VERIFY_IDENTITY` or
 `BRIG_VERIFY_ISSUER`, the check is yours, not Brig's. The first line then
 reads:
@@ -610,7 +643,7 @@ DID NOT VERIFY prompt.
 
 ```
 brig: refusing to boot: the boot assets in ~/.hull/store/assets are not the
-bundle that verified, ghcr.io/brig-sh/boot-assets:0.2.3-darwin-arm64
+bundle that verified, ghcr.io/brig-sh/boot-assets:0.2.7-darwin-arm64
 (sha256:e82a...): container-initrd is sha256:55d2..., not the sha256:05cb...
 it lists. Delete both files there and run again to fetch the bundle, or set
 BRIG_BOOT_ASSETS to that directory if they are your own build
@@ -889,40 +922,29 @@ BRIG_HYPERVISOR=hvi brig plan claude
 
 The plan has no `REFUSED` row.
 
-### Policy refused on Linux
+## The nerdctl runtime was removed
 
-On Linux, hull and nerdctl enforce an egress policy, and docker cannot. With
-docker, the refusal says to use nerdctl or to detach the policy.
-
-On nerdctl, when Brig cannot put the rules in place, the refusal reads
-`whether nerdctl on <shim> enforces the egress policy is unknown`. Then:
-
-1. Install `nftables` and the `nsenter` of util-linux.
-2. For a rootless install, make sure that rootless containerd runs:
-   `$XDG_RUNTIME_DIR/containerd-rootless/child_pid` exists.
-
-When the resolver did not start, the refusal quotes the start of its log,
-`~/.brig/egress/<sandbox>.log`.
-
-## docker does not carry annotations
-
-Linux only, for [the `hvi` profiles](profiles.md#the-hvi-profiles).
+Linux only. Any of these:
 
 ```
-brig: could not start the sandbox: this profile boots an unmodified image,
-which needs the kernel passed as an OCI annotation; docker does not carry
-annotations through to the runtime. Use nerdctl, or point BRIG_RUNTIME_BIN at
-it
+brig: runtime unavailable: BRIG_RUNTIME=nerdctl was removed in v0.8.0, and brig drives hull alone. Unset BRIG_RUNTIME. If you did not set it, your runtime bundle did: install the current one (https://github.com/brig-sh/brig/blob/main/docs/install.md#linux)
 ```
 
-**Cause:** Brig found Docker where it looks for nerdctl. Docker cannot give
-these profiles a kernel to boot, so Brig refuses before the boot.
-
-**Fix:** Install nerdctl, or point Brig at one that you have:
-
-```bash
-BRIG_RUNTIME_BIN=/path/to/nerdctl brig run claude
 ```
+brig: runtime unavailable: BRIG_CONTAINERD_RUNTIME was removed in v0.8.0 with the nerdctl runtime: hull boots every sandbox through io.containerd.urunc.v2. Unset it
+```
+
+```
+brig: the sandbox brig-ubuntu-x1 was booted on nerdctl, which brig no longer drives. If it still runs, remove it with nerdctl itself first. Then `brig rm <ref> --forget` forgets the session. It touches no sandbox, but the next run of the ref deletes a guest home that brig created
+```
+
+**Exit code:** `4` for either variable, `1` for a session booted on nerdctl.
+
+**Cause:** v0.8.0 removed the nerdctl runtime. Brig drives hull alone.
+
+**Fix:** Unset the variable the message names, and take it out of your shell
+profile. For a session booted on nerdctl, follow
+[After the upgrade](migration.md#after-the-upgrade).
 
 **Confirm:**
 
@@ -930,91 +952,30 @@ BRIG_RUNTIME_BIN=/path/to/nerdctl brig run claude
 brig doctor
 ```
 
-The `runtime` line names `nerdctl`.
-
-## Shim shares the host kernel
-
-Linux only.
-
-```
-brig: refusing BRIG_CONTAINERD_RUNTIME=runc: that shim gives the guest the
-host's own kernel, which is not the boundary brig provides. Unset
-BRIG_CONTAINERD_RUNTIME to use the default microVM shim io.containerd.urunc.v2.
-A sandbox already started on such a shim keeps it, and the next run would join
-it by name: stop it first with brig stop <ref>
-```
-
-**Exit code:** `1`
-
-**Cause:** `BRIG_CONTAINERD_RUNTIME` names `runc`, `crun`,
-`containerd-shim-runc-v1` or `-v2`, by name or by path. Those run the guest
-as a plain container on the host kernel. Brig allows a shim that it does not
-recognize, such as another microVM shim.
-
-**Fix:** Unset the variable. If an older Brig started this sandbox on such a
-shim, also stop the sandbox:
-
-```bash
-unset BRIG_CONTAINERD_RUNTIME
-brig stop claude
-```
-
-**Confirm:**
-
-```bash
-brig plan claude
-```
-
-The plan has no `REFUSED` row, and its `ISOLATION` row names
-`io.containerd.urunc.v2`.
-
-Brig allows a shim that it cannot place, such as another microVM shim, unless
-the run names `--isolation microvm`. See
-[A run that requires a microVM is refused](#a-run-that-requires-a-microvm-is-refused).
+The `runtime` line reads `ok` and names hull.
 
 ## A run that requires a microVM is refused
 
 ```
-brig: --isolation microvm: this run would stand on unknown (nerdctl over
-containerd, BRIG_CONTAINERD_RUNTIME=io.containerd.kata.v2: brig cannot tell
-whether that shim boots a kernel of its own), and brig will not boot a sandbox
-it cannot establish as a microVM. Change BRIG_CONTAINERD_RUNTIME to get one, or
-drop --isolation microvm
+brig: --isolation microvm: this run would stand on <ISOLATION row>, and brig
+will not boot a sandbox it cannot establish as a microVM
 ```
 
 **Exit code:** `7`
 
 **Cause:** The run named `--isolation microvm`, and its `ISOLATION` row does not
-say `microVM`. Three things put it there. A shim that shares the host kernel
-gives `container`. A shim that Brig cannot place gives `unknown`. docker also
-gives `unknown`, because Brig tells docker to use the shim and cannot see
-whether docker has it. The last sentence of the refusal names the setting: the
-shim variable, or the docker binary in use (`BRIG_RUNTIME_BIN`, a profile's
-`runtimeBin`, or the fallback taken when nerdctl is not on `PATH`).
+say `microVM`. hull boots every sandbox as a microVM, on macOS and on Linux, so
+its row says `microVM`.
 
-A run that finds its sandbox already up checks that sandbox as well. Brig reads
-the shim the sandbox was created with from the runtime, so a sandbox booted
-earlier on a shim that is not a microVM is refused even after you unset the
-variable that chose it. The refusal says `already up` and names the sandbox
-instead of a setting. If Brig cannot read what the sandbox stands on, it refuses
-that too.
-
-**Fix:** Change the setting the refusal names. For the shim, unset the
-variable. For docker, install nerdctl, or point `BRIG_RUNTIME_BIN` at it. For a
-sandbox that is already up, remove it with `brig rm <ref>`, and the next run
-boots a new one on the shim you have now.
+**Fix:** Read the `ISOLATION` row. It names the runtime and what establishes
+the boundary:
 
 ```bash
-unset BRIG_CONTAINERD_RUNTIME
 brig plan --isolation microvm claude
 ```
 
 **Confirm:** The plan has no `REFUSED` row, and its `ISOLATION` row says
 `microVM`.
-
-If the shim is a microVM that Brig has no way to recognise, there is no way
-to satisfy the flag today. Run without it, and the `ISOLATION` row still says
-what Brig can and cannot tell.
 
 The flag stands before the profile, or before the first word that is the
 agent's. A line such as `brig run claude -p hi --isolation microvm` exits `2`

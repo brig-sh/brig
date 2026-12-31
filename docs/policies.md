@@ -26,7 +26,7 @@ spec:
   <img alt="The locked-down policy on hull's hvi backend. Every connection from the sandbox goes through its network gateway, which enforces the policy. api.anthropic.com and 10.0.0.0/8 are allowed. A name the policy does not allow does not resolve, and a connection to an address it does not allow does not open." src="../assets/egress-policy.svg" width="820">
 </p>
 
-Brig enforces a policy on Linux with hull or nerdctl, and on macOS with the
+Brig enforces a policy on Linux with hull, and on macOS with the
 `hvi` backend. It refuses a policy-bound run anywhere else. See
 [Where a policy is enforced](#where-a-policy-is-enforced-and-where-it-is-not).
 
@@ -44,11 +44,11 @@ checks and writes that document instead and opens no editor.
 `brig policy check` names each policy bound to the profile, and says where
 Brig can enforce it. On a host where a run of the profile cannot enforce the
 egress rules, check refuses them with exit status `7`, as the run does. On
-Linux with nerdctl, or on macOS on `hvi`, the default backend, it prints:
+Linux, or on macOS on `hvi`, the default backend, it prints:
 
 ```
 locked-down
-note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
+note: enforced on the hvi backend and on Linux with hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
 ```
 
 Then run the agent as usual, with `brig run claude`. A sandbox that is
@@ -67,7 +67,7 @@ Every sandbox runs under one of three postures:
 | posture | what it permits |
 | --- | --- |
 | `shared` | one network for every sandbox using this posture on the host. Opt-in, except for the `vz` profiles and retained older sessions |
-| `isolated` | a network of this sandbox's own. The default for new `hvi` and nerdctl sandboxes |
+| `isolated` | a network of this sandbox's own. The default for new `hvi` and hull on Linux sandboxes |
 | `offline` | no route out. The agent runs, the guest home is mounted, nothing leaves |
 
 ```bash
@@ -104,14 +104,14 @@ brig: BRIG_NETWORK "bogus" is not a posture: use shared, isolated or offline
 
 ### Posture by backend and profile
 
-On macOS, `isolated` needs the `hvi` backend. On Linux, nerdctl and hull both provide it. hull gives the sandbox a network gateway of its own, as `hvi` does, and needs the `hvi` monitor for it.
+On macOS, `isolated` needs the `hvi` backend. On Linux, hull provides it. hull gives the sandbox a network gateway of its own, as `hvi` does, and needs the `hvi` monitor for it.
 
 | Case | Posture |
 | --- | --- |
-| A new sandbox on `hvi`, or on Linux with nerdctl or hull | `isolated` |
+| A new sandbox on `hvi`, or on Linux | `isolated` |
 | [The `hvi` profiles](profiles.md#the-hvi-profiles) | `isolated`. Each profile names that posture |
 | `claude-desktop` | `shared`. The profile names that posture, because its GUI requires `vz`, where Brig cannot give a sandbox its own network |
-| The unpublished `cursor` profile | The profile names no posture. It gets `isolated` on nerdctl, `hvi` and hull on Linux, and the `shared` fallback on `vz` and `qemu` |
+| The unpublished `cursor` profile | The profile names no posture. It gets `isolated` on `hvi` and hull on Linux, and the `shared` fallback on `vz` and `qemu` |
 | A custom profile with no `network:` field, on `vz` or `qemu` | `shared`, only when no flag, environment setting or retained posture names a network. The `NETWORK` row in `brig info` names that backend fallback |
 | An explicit `isolated`, such as `--network isolated`, on `vz` or `qemu` | Refused |
 | One of the `hvi` profiles overridden to `vz` or `qemu` | Needs `--network shared` or `BRIG_NETWORK=shared`, because the profile asks for isolation |
@@ -291,10 +291,9 @@ credential.
 [broker.md](broker.md) describes how the broker handles each request.
 
 > [!NOTE]
-> A guest on `hvi`, or on Linux with nerdctl or hull, reaches a route at
+> A guest on `hvi`, or on Linux, reaches a route at
 > `https://brig.internal`, with the brig CA (see
-> [Transports](broker.md#transports)). On hull on `vz` or `qemu`, and on
-> docker, Brig refuses a run bound to a policy with routes before anything
+> [Transports](broker.md#transports)). On hull on `vz` or `qemu`, Brig refuses a run bound to a policy with routes before anything
 > boots, with exit `7`:
 >
 > ```
@@ -332,8 +331,9 @@ A policy needs `spec.egress`, `spec.routes`, or both.
 | `mode` | no | `endpoint`, the default: the tool is pointed at the route URL. `host`: the guest reaches the route at `https://<route>.brig.internal`, so `name` is at most 63 characters and does not end with a dash. This build of Brig refuses a route in any other mode before boot. See [Route modes](broker.md#route-modes) |
 | `passthrough` | no | `true` for a route that holds no credential: the guest sends its own, and the broker forwards it after the request rules. It takes no `credential`, no `inject` but `inject.headers.allow`, no `guest.git`, no `{session.token}` in `guest.env`, and only the `anthropic-api-key` and `claude-code` presets, or none. See [Passthrough routes](#passthrough-routes) |
 | `upstream` | unless a preset sets it | A bare `https://` origin in canonical form, such as `https://api.example.com:8443`. Brig refuses a path (a lone `/` too), a query, a fragment, a user name, upper case, a wildcard, an IPv6 zone, a trailing dot, a host that is not a DNS name or an IP address, and a port outside 1-65535 |
-| `credential.secretRef.name` | yes, unless the route is certificate-only or passthrough | A secret in Brig's store. It is never delivered to the guest. On an `aws` route the guest gets temporary keys made from it. See [The aws preset](#the-aws-preset). A route is certificate-only when `inject` sets `tls.clientCertificate` and neither `headers.set` nor `basicAuth` |
+| `credential.secretRef.name` | yes, unless the route is certificate-only or passthrough, or sets `credential.grant` | A secret in Brig's store. It is never delivered to the guest. On an `aws` route the guest gets temporary keys made from it. See [The aws preset](#the-aws-preset). A route is certificate-only when `inject` sets `tls.clientCertificate` and neither `headers.set` nor `basicAuth` |
 | `credential.field` | no | For a document-shaped secret, the field that is injected |
+| `credential.grant` | no | `required`, the only value: the credential is placed with the broker while the sandbox runs, and no secret is named or read. It is refused beside `secretRef`, `field` and `lifecycle`. See [Granted credentials](#granted-credentials) |
 | `inject.headers.set` | unless a preset sets it, `basicAuth` is set, or the route is certificate-only | `{name, value}` pairs. Each replaces a guest header of the same name. A value holds `{value}` at most once, and at least one value holds it. A value never holds `{route.url}` or `{session.token}` |
 | `inject.headers.remove` | no | Guest headers dropped before the request goes upstream, and before `set` applies. `Authorization` is always in the list, because the guest's own `Authorization` carries a session token |
 | `inject.headers.allow` | no | `{name, values}` pairs. Brig keeps only the listed values of that guest header, and drops the rest |
@@ -345,6 +345,7 @@ A policy needs `spec.egress`, `spec.routes`, or both.
 | `guest.git.insteadOf` | no | URL prefixes that git in the guest rewrites to the route |
 | `request.allow.methods` | no | HTTP methods, in upper case |
 | `request.allow.paths` | no | Globs on the path after the route prefix, or on the whole path on a `host` route. Each starts with `/` |
+| `request.allow.rules` | no | A list of `{methods, paths}`, each with at least one of the two. A request must match one rule. It replaces `methods` and `paths`, and Brig refuses it beside either. See [Rules](#rules) |
 | `request.allow.repos` | no | `owner/name` globs, matched without ASCII case, as GitHub matches names. The glob is lowered too, so `[A-Z]` reads as `[a-z]`. Only the `github-token` preset takes them, and the `github-api` preset refuses them |
 | `request.allow.graphql.queries` | no | Top-level fields a GraphQL query may select, such as `repository`. `*` allows any. Only the `github-api` preset takes `graphql` |
 | `request.allow.graphql.mutations` | no | Mutations a GraphQL request may call, such as `addComment`. `*` allows any |
@@ -362,6 +363,28 @@ Brig refuses one on the route itself.
 
 Each `request.allow` list that is set must match. Brig refuses an empty
 list, such as `repos: []`. Leave the key out to allow any.
+
+#### Rules
+
+`methods` applies to every path of `paths`. To give paths their own
+methods, list `rules` instead. A request must match the `methods` and
+`paths` of one rule, and every other list of `request.allow`, such as
+`repos`, as before:
+
+```yaml
+request:
+  allow:
+    rules:
+      - methods: [GET]
+        paths: [/v1/items, /v1/items/*]
+      - methods: [POST]
+        paths: [/v1/items]
+```
+
+This allows `GET` on an item and `POST` to `/v1/items`, and refuses
+`POST /v1/items/1`. A request that matches no rule gets a 403 with the
+check `request.allow.rules`. Brig refuses a rule with neither list, which
+would match every request.
 
 `inject` sets one of `headers.set` and `basicAuth`, unless
 `tls.clientCertificate` stands alone. `tls` can also sit beside one of them.
@@ -559,6 +582,109 @@ its key.
 
 A route names one secret for `clientCertificate`, and every sandbox of the
 user presents that certificate. Brig does not choose between certificates.
+
+### Granted credentials
+
+A route or an MCP server with `credential.grant: required` names no secret.
+Its credential is a grant: a value that a process on the host places with
+the broker on its control socket, for that one route or server of one
+registered sandbox. The broker keeps it in memory only, uses it in place of a
+secret of the store, and drops it on demand, at its expiry, and when the
+sandbox goes. It is for a host where something other than you, such as a
+control plane that starts sandboxes, hands out a credential for the life of
+one sandbox.
+
+```yaml
+apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata:
+  name: inventory-granted
+spec:
+  routes:
+    - name: inventory
+      upstream: https://inventory.example.com
+      credential:
+        grant: required
+      inject:
+        headers:
+          set:
+            - name: X-Api-Key
+              value: "{value}"
+      guest:
+        env:
+          INVENTORY_URL: "{route.url}"
+          INVENTORY_TOKEN: "{session.token}"
+  mcp:
+    - name: nofire
+      preset: nofire
+      credential:
+        grant: required
+      tools:
+        allow: [nofire_search_entities]
+```
+
+`required` is the only value. Until a grant is placed, and after it ends,
+the broker refuses every request of the route with a 403, and every call of
+the server, with `check=grant.missing`. It reads no secret for the target,
+then or ever. [Grants](broker.md#grants) describes the control calls, what
+ends a grant, and `brig broker grant`, which places one from a terminal.
+[Granted credentials](security.md#granted-credentials) says who can place
+one, and what that changes.
+
+A grant is one value, sent as it is in the header that `inject` names. So
+`credential.grant` is allowed where the broker sends a whole secret as one
+static value, and Brig refuses it elsewhere when the policy is loaded:
+
+| where | why Brig refuses it |
+| --- | --- |
+| beside `credential.secretRef`, `credential.field` or `credential.lifecycle` | a grant names no secret, has no fields, and is not refreshed by the broker |
+| on the `claude-code` preset | the preset keeps its credential fresh from a document in the store |
+| on the `aws` preset | the route vends keys that the host's `aws` CLI makes from a pointer document in the store |
+| on a route with `inject.tls` | the certificate and the CA are secrets of the store, and a route with a granted credential reads none |
+| on a passthrough route | the guest sends its own credential, and the broker holds none |
+
+The `anthropic-api-key`, `github-token`, `github-api` and `gcp` presets take
+it, and so does a route with no preset that sets `inject.headers.set` or
+`inject.basicAuth`. On a `gcp` route the grant is the access token itself.
+The broker mints nothing for a granted route, and it refuses a grant whose
+value is a JSON document, such as a gcloud pointer.
+
+No profile binding hands a granted credential to the guest. A binding names
+a secret of the store, and a grant is in no store, so there is nothing for
+an `env` or `files` binding to name.
+
+`brig policy show` prints a granted credential with no `secretRef`, under a
+comment that says where it comes from:
+
+```console
+$ brig policy show inventory-granted
+...
+  routes:
+  - credential:
+      # grant: the credential is granted at run time on the broker's control socket; no secret is named, and none is read
+      grant: required
+...
+```
+
+`brig policy check` prints a `credential` row under such a route, and says
+the same of an MCP server in place of the name of a secret:
+
+```console
+$ brig policy check claude-code
+inventory-granted
+  route inventory  preset (none)  mode endpoint
+    credential  granted at run time on the broker's control socket; no secret is read
+    ...
+  mcp nofire  https://mcp.nofire.ai/mcp  credential granted at run time  tools: nofire_search_entities
+```
+
+Neither row names a secret, because there is none to look for in the store.
+`brig plan` writes `with a credential granted at
+run time, and no secret of yours` where a `BROKER` row would name a secret,
+and its first `BROKER` row lists the targets after `credential granted at
+run time, with no secret of yours:`. An approval that a Brigfile asks for
+shows the same words, and a target that starts or stops taking a granted
+credential asks again.
 
 ### Placeholders
 
@@ -852,21 +978,26 @@ the list does not name gets a 403. The broker refuses a method override
 `request.allow` matches methods and paths, and `*` also matches a `:verb`
 suffix. A service that allows `POST` has to list paths that name their verb
 exactly, such as `/v2/entries:list`. `methods: [GET, POST]` with
-`/v1/projects/*` also allows `POST /v1/projects/x:setIamPolicy`. See
+`/v1/projects/*` also allows `POST /v1/projects/x:setIamPolicy`; give `POST`
+its own [rule](#rules) instead. See
 [The gcp route](security.md#the-gcp-route).
 
 Brig refuses a second route with `services` across the policies bound to a
 run.
 
 The guest gets `BRIG_GCP_URL`, `BRIG_GCP_TOKEN`, one
-`CLOUDSDK_API_ENDPOINT_OVERRIDES_<SERVICE>` for each service, and, on the
-`brig.internal` transport, `CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE`. Brig
-refuses a `guest.env` entry on any bound route that names one of these, or
-any other `CLOUDSDK_API_ENDPOINT_OVERRIDES_` variable. gcloud takes the
-session token as its access token from a file. The guest writes
-`$BRIG_GCP_TOKEN` to a file and sets `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` to its
-path. The guest sets it, not the profile: a run whose profile sets it is
-refused, as below.
+`CLOUDSDK_API_ENDPOINT_OVERRIDES_<SERVICE>` for each service,
+`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`, and, on the `brig.internal` transport,
+`CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE`. Brig refuses a `guest.env` entry on any
+bound route that names one of these, or any other
+`CLOUDSDK_API_ENDPOINT_OVERRIDES_` variable. gcloud reads its access token
+from a file, not from a variable. Brig writes the session token to
+`/brig/gcp/token`, owned by the guest user (root when the guest has no
+account of that name) and mode `0600`, and sets
+`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` to that path, so gcloud in the guest works
+with no setup. Tools that read the token themselves still get
+`BRIG_GCP_TOKEN`. A run whose profile or `BRIG_FORWARD_ENV` sets
+`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` is refused, as below.
 
 A run is refused when the profile or `BRIG_FORWARD_ENV` hands the guest a
 variable that picks another Google identity, such as
@@ -908,10 +1039,73 @@ rule that allows any of them covers every object in the bucket.
 
 `gcloud storage` reads a bucket's `/storage/v1/b/<bucket>/storageLayout`
 before it reads an object, and fails with a 404 when the list does not
-allow it. `gcloud storage cp` and `cat` do not download through the route
-yet: gcloud downloads from the object's `mediaLink`, on a path without the
-route prefix. A client that builds the download URL from the endpoint, as
-`/download/storage/v1/b/<bucket>/o/<object>?alt=media`, works.
+allow it.
+
+gcloud sends a download and an upload to `brig.internal` without the route
+prefix. It downloads from the path of the object's `mediaLink`, starts an
+upload at a path of its own, and sends each part of a resumable upload to
+the path the upload's `Location` names, each time on the host of the
+endpoint override. The broker serves these paths on bare `brig.internal`,
+for the sandbox whose divert socket the request arrived on, or, on the
+[address listener](broker.md#the-address-listener), for the sandbox that
+registered the request's IP, on its route with `services`, and with that
+route's session token:
+
+| Method | Path that gcloud sends | Matched as |
+| --- | --- | --- |
+| `GET`, `HEAD` | `/download/storage/v1/…` | `storage` `/download/storage/v1/…` |
+| `POST`, `PUT` | `/upload/storage/v1/…` | `storage` `/upload/storage/v1/…` |
+| `POST`, `PUT` | `/resumable/upload/storage/v1/…` | `storage` `/resumable/upload/storage/v1/…` |
+
+Each is checked as the same path with the prefix, under the `storage`
+service's `request.allow`. Any other path without the prefix, or another
+method on one of these, is a 404, as before.
+
+`gcloud storage cat` and `gcloud storage cp` download with this list:
+
+```yaml
+- name: storage
+  request:
+    allow:
+      methods: [GET]
+      paths: [/storage/v1/b/my-bucket/storageLayout,
+              /storage/v1/b/my-bucket/o/*,
+              /download/storage/v1/b/my-bucket/o/*]
+```
+
+To let `gcloud storage cp` upload too, add the listing, and give `POST`
+and `PUT` the upload paths alone in their own [rule](#rules):
+
+```yaml
+- name: storage
+  request:
+    allow:
+      rules:
+        - methods: [GET]
+          paths: [/storage/v1/b/my-bucket/storageLayout,
+                  /storage/v1/b/my-bucket/o, /storage/v1/b/my-bucket/o/*,
+                  /download/storage/v1/b/my-bucket/o/*]
+        - methods: [POST, PUT]
+          paths: [/upload/storage/v1/b/my-bucket/o,
+                  /resumable/upload/storage/v1/b/my-bucket/o]
+```
+
+This refuses `PUT` on `/storage/v1/b/my-bucket/o/*`, the object update,
+which can change an object's ACL, and on `/storage/v1/b/my-bucket`, the
+bucket update. One `methods: [GET, POST, PUT]` list with the same paths
+would allow the object update. Do not list the bucket's own path,
+`/storage/v1/b/my-bucket`, beside `PUT`: there it allows the bucket
+update, which can change the bucket's ACLs, lifecycle rules and retention.
+`gcloud storage cp` does not need it. It reads the bucket only before it
+retries a resumable upload, and before a parallel composite upload, and
+goes on without it after a 403.
+
+The upload rule doesn't stop an upload from setting the new object's ACL,
+either with the `predefinedAcl` query parameter or with an `acl` field in a
+multipart request body. It also doesn't stop an upload from replacing an
+existing object that has the same name. To block ACL changes, enable
+uniform bucket-level access on the bucket. To block replacements, grant
+the credential `storage.objects.create` without `storage.objects.delete`.
 
 The broker takes an escaped slash only in an object name of the JSON API,
 and refuses a name with a `.`, `..` or empty piece, such as `a/../b` or
@@ -971,14 +1165,15 @@ github-brig-sh
   route github  preset github-token  mode endpoint
     ...
 posture: isolated
-note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
+note: enforced on the hvi backend and on Linux with hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
 ```
 
 A run with a route needs the `isolated` posture. The `posture:` line is that
 plan.
 
 A route with `request.allow` has a row for its rules: `allow` with its
-`methods`, `paths` and `repos`, and `allow graphql` with its `queries`,
+`methods`, `paths` and `repos`, `allow rule` for each of its `rules`, and
+`allow graphql` with its `queries`,
 `mutations` and `repos`. A GraphQL list that is left out allows nothing and
 prints as `(none)`. A route with `services` has a row for each service with
 rules:
@@ -987,6 +1182,9 @@ rules:
   route github-api  preset github-api  mode host
     allow graphql  queries repository  mutations addComment  repos brig-sh/brig
 ```
+
+A route with `credential.grant` has a `credential` row that names no secret.
+See [Granted credentials](#granted-credentials).
 
 A route with `inject.tls` has a `tls` row that names the secrets the route
 uses:
@@ -1023,6 +1221,17 @@ is isolated as a run with a route is. On hull on Linux that is the `hvi`
 monitor: Brig refuses the run before boot on another. `brig policy check`
 refuses the same runs, with the same words, before a run is tried.
 
+In Brig Enterprise, the organization of an enrolled host can add one MCP
+server to your runs through the host lease: the `nofire` preset, with the
+tools the lease lists. A server from a lease differs from one of yours in
+three ways. It names no secret, because its credential is your `brig login`.
+It takes the place of a `nofire` server of your own, and leaves your other
+servers and your routes as they are. A run of another profile starts without
+it, where a server of your own refuses that run. See
+[What Brig takes from a lease policy](cli-enterprise.md#what-brig-takes-from-a-lease-policy)
+and, for what it means for your credentials,
+[The host lease](security.md#the-host-lease).
+
 ```yaml
 apiVersion: brig.sh/v1alpha1
 kind: Policy
@@ -1054,15 +1263,27 @@ see [The nofire MCP server](cli-enterprise.md#the-nofire-mcp-server). The [NOFir
 its tools, all read-only. The example names all nine. Name only the ones
 the agent needs.
 
+### The nofire preset
+
+The `nofire` preset sends the server two things from the host: the
+credential, as `Authorization: Bearer {value}`, and the name of the sandbox
+that makes the call, as `Brig-Sandbox`, such as `Brig-Sandbox: brig-7f3a`.
+The name is the one in the `SANDBOX` column of `brig ls`. It lets NOFire AI
+tell which sandbox made each call. No other server gets `Brig-Sandbox`, and
+no policy field turns it on: the preset fixes it, as it fixes the url. The
+broker never forwards a `Brig-Sandbox` that the guest sends. The name is one
+the host states, not proof. See [MCP servers](security.md#mcp-servers).
+
 ### MCP server fields
 
 | field | required | what it is |
 | --- | --- | --- |
 | `name` | yes | The name of the server. It is the last segment of the guest's URL, and unique across the policies bound to a run. `brig-memory` is reserved |
-| `preset` | no | `nofire`. Sets `transport`, `url` and `inject`. The preset fixes where the credential goes, so a server with a `preset` may not set `url` or `inject` |
+| `preset` | no | `nofire`. Sets `transport`, `url` and `inject`. The preset fixes where the credential goes, so a server with a `preset` may not set `url` or `inject`. The `nofire` preset also sends the sandbox's name in a `Brig-Sandbox` header. See [The nofire preset](#the-nofire-preset) |
 | `transport` | with no preset | `http`, the only value. `stdio` is refused |
 | `url` | with no preset | The upstream, `https://`, with no userinfo and no query string, as the upstream of a route |
-| `credential.secretRef.name` | with a preset, unless the build supplies the credential, or when `inject` uses `{value}` | The secret in your store that the broker sends. The whole secret: `credential.field` is refused, and so is a secret that is a JSON document, as on a route without `credential.field`, since it would send every token in it. Brig refuses a header that holds `{value}` when the server names no credential |
+| `credential.secretRef.name` | with a preset, unless the build supplies the credential or the server sets `credential.grant`, or when `inject` uses `{value}` | The secret in your store that the broker sends. The whole secret: `credential.field` is refused, and so is a secret that is a JSON document, as on a route without `credential.field`, since it would send every token in it. Brig refuses a header that holds `{value}` when the server names no credential |
+| `credential.grant` | no | `required`, the only value: the credential is placed with the broker while the sandbox runs, and no secret is named or read. It is refused beside `secretRef`. A server that sets it never takes a credential the build supplies. See [Granted credentials](#granted-credentials) |
 | `inject.headers` | with no preset | The headers to set, with `{value}` standing for the secret, as for a [route](#route-fields). `inject.headers` is the only part of `inject` an MCP server accepts |
 | `tools.allow` | yes | The tools the agent may call, at least one. A preset never sets it. `"*"` allows every tool and is the only wildcard |
 
@@ -1123,7 +1344,9 @@ nofire
 `brig plan` has one row for each server in its `BROKER` rows, in the form
 `mcp nofire to https://mcp.nofire.ai/mcp with your secret nofire-mcp, tools
 nofire_search_entities, from nofire`. It prints the name of the secret and
-never its value.
+never its value. A server with `credential.grant` prints `credential granted
+at run time` in place of the secret in both. See
+[Granted credentials](#granted-credentials).
 
 ### Schema for editors
 
@@ -1219,10 +1442,10 @@ They do not change the policy or the profile.
 ```console
 $ brig policy attach locked-down claude-code
 attached locked-down to claude-code
-note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
+note: enforced on the hvi backend and on Linux with hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
 $ brig policy attach locked-down claude-code -n refactor
 attached locked-down to claude-code -n refactor
-note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
+note: enforced on the hvi backend and on Linux with hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
 $ brig policy attach locked-down ubuntu
 brig: cannot attach locked-down to ubuntu: ubuntu is kind: shell, which has no agent to hook an egress rule into. Nothing was written
 ```
@@ -1246,13 +1469,13 @@ bindings.
 
 `check` lists every policy that applies to one profile or, with `-n`, to one
 of its sessions. It covers inline, profile-level and session-level bindings.
-It also runs the same refusal as `attach`. On Linux with hull or nerdctl, or on
-macOS on `hvi`, the default backend:
+It also runs the same refusal as `attach`. On Linux, or on macOS on `hvi`,
+the default backend:
 
 ```console
 $ brig policy check claude-code
 locked-down
-note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
+note: enforced on the hvi backend and on Linux with hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
 $ brig policy check ubuntu
 no policy applies to ubuntu
 brig: cannot enforce any policy on ubuntu: ubuntu is kind: shell, which has no agent to hook an egress rule into
@@ -1268,7 +1491,7 @@ brig: cannot enforce any policy on ubuntu: ubuntu is kind: shell, which has no a
 4. Does the merged egress refuse the upstream of every passthrough route?
    See [Passthrough routes](#passthrough-routes).
 5. Can a run of the profile on this host enforce the egress rules? Where it
-   cannot, on `vz`, `qemu` or docker, `check` refuses them
+   cannot, on `vz` or `qemu`, `check` refuses them
    with exit status `7`, as the run does. An offline run passes, and with no
    runtime on the host this check is skipped.
 
@@ -1604,7 +1827,7 @@ brig: no-net is recorded under "My Work", which no run reaches
   ↳ a session named "My Work" starts "my-work"
   → to remove it:  brig policy detach no-net claude-code -n "My Work"
 no-net
-note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
+note: enforced on the hvi backend and on Linux with hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
 ```
 
 One gap remains. `attach -n` refuses a name that any reserved profile ends
@@ -1705,7 +1928,7 @@ removed /home/you/.config/brig/policies/locked-down.yaml
 | `route x: … names Host, which the broker sets itself` | a header list names a header that the broker owns |
 | `route x: preset claude-code keeps its credential fresh (anthropic-oauth) …` | a route changes the `upstream` or `credential.field` of a preset with a lifecycle |
 | `guest.git.insteadOf PREFIX is rewritten by route x of a and by route y of b; …` | two bound routes rewrite the same git prefix |
-| `policy x (route y) declares a route in mode endpoint, which the guest reaches at brig.internal: …` | a run, `sh` or plan of a profile bound to a policy with routes, on hull on `vz` or `qemu`, on docker, or on a hull whose gateway takes no `--divert`. It exits `7` |
+| `policy x (route y) declares a route in mode endpoint, which the guest reaches at brig.internal: …` | a run, `sh` or plan of a profile bound to a policy with routes, on hull on `vz` or `qemu`, or on a hull whose gateway takes no `--divert`. It exits `7` |
 | `policy x (route y) declares a route in mode endpoint, and brig refuses the run before boot: …` | `check` on a profile bound to such a route |
 | `policy x (route y) declares routes, and this run has no network (BRIG_NETWORK=none) to reach them on; …` | a run with routes and `--offline` |
 | `could not register the routes of brig-x with the credential broker: …` | `brig-broker` is not installed, did not start, or refused the routes. `broker.log` in `~/.brig/host/broker` says why |
@@ -1714,6 +1937,12 @@ removed /home/you/.config/brig/policies/locked-down.yaml
 | `… another process holds the credential broker's port, 127.0.0.1:N, so brig refuses the run. …` | another process listens on the broker's port. See [The port](broker.md#the-port) |
 | `route x: inject takes headers.set or basicAuth, not both` | a route, or a route and its preset, set both |
 | `route x: credential.lifecycle is set by a preset, and a policy does not name it` | a policy names `credential.lifecycle` |
+| `route x: credential.grant "y" is not "required", its only value` | `credential.grant` with any other value. An MCP server says `mcp x:` in place of `route x:` |
+| `route x: credential.grant cannot be set beside credential.secretRef: …` | a credential names a secret and a grant. `credential.field` and `credential.lifecycle` are refused beside a grant the same way |
+| `route x: credential.grant cannot be set on preset claude-code: the preset keeps its credential fresh (anthropic-oauth) …` | a grant on a preset with a credential lifecycle |
+| `route x: credential.grant cannot be set on the aws preset: …` | a grant on a route that vends keys |
+| `route x: credential.grant cannot be set on a route with inject.tls: …` | a grant on a route with a client certificate or a CA. A certificate-only route says `on a route that presents only a client certificate` |
+| `route x: credential.grant cannot be set on a passthrough route: …` | a grant on a route that holds no credential |
 | `route x is declared by both a and b; …` | two bound policies declare a route of the same name |
 | `guest.env NAME is set by route x of a and by route y of b; …` | two bound routes set the same `guest.env` name, or a route sets a gcloud variable that Brig writes for a route with `services` |
 | `guest.env NAME is set by route x of a; brig writes the gcloud endpoint overrides for route y of b` | a route sets a `CLOUDSDK_API_ENDPOINT_OVERRIDES_` variable while a route with `services` is bound |
@@ -1729,15 +1958,7 @@ removed /home/you/.config/brig/policies/locked-down.yaml
 | `x is already declared inline in y's policy: list, which binds every run already. Nothing was written` | `attach` naming a policy the profile's own `policy:` list already declares |
 | `x is declared inline in y's policy: list, not attached; edit the profile directly to remove it` | `detach` naming a policy the profile's own `policy:` list declares, without `-n` |
 | `x is bound to y. Detach it first, or pass --force to remove it anyway` | `rm` on a policy attached to a profile or a session (a policy declared only inline says "edit the profile's policy: list" instead) |
-| `a policy applies to this sandbox, and hull on vz cannot enforce the egress policy: …` | a policy on a run path whose answer is `cannot enforce`: hull's `vz` or `qemu` backend, or docker. See [Where a policy is enforced](#where-a-policy-is-enforced-and-where-it-is-not) |
-| `a policy applies to this sandbox, and whether nerdctl on <shim> enforces the egress policy is unknown: brig cannot find the network namespace of the container network: …` | rootless containerd is not running, `XDG_RUNTIME_DIR` is not set, or `nsenter` is not installed |
-| `… is unknown: brig puts the sandbox's rules in place with nftables: nft is not installed` | `nft` is not installed |
-| ``… is unknown: the probe `<nsenter …> /usr/sbin/nft list tables` failed: …`` | nft ran in the namespace and failed, for instance on a kernel without nftables |
-| `… is unknown: brig could not start the egress resolver: …` | the resolver cannot install the table or bind the bridge address. The error quotes its log |
-| `… is unknown: the sandbox's bridge is not where brig put the rules: …` | `BRIG_RUNTIME_BIN` reaches a containerd other than the rootless one Brig found. Brig removes the container |
-| `a policy applies to this sandbox, and whether nerdctl on <shim> enforces the route mode endpoint is unknown: …` | a run with routes and no egress policy, whose [brig.internal routing](#routing-briginternal) Brig could not put in place. The reasons are those of the egress policy rows above |
-| `<sandbox> is already running, so brig leaves its egress rules alone` | another `brig` booted the sandbox between this one's check and its boot. Run the command again |
-| `a policy applies to this sandbox, and nerdctl on <shim> cannot enforce the egress policy: its rules need a network of its own, and the run asks for the shared network` | a run reached nerdctl with a policy and the `shared` posture, which a policy normally narrows to `isolated`. Run it with `--network isolated`. It exits `7` |
+| `a policy applies to this sandbox, and hull on vz cannot enforce the egress policy: …` | a policy on a run path whose answer is `cannot enforce`: hull's `vz` or `qemu` backend. See [Where a policy is enforced](#where-a-policy-is-enforced-and-where-it-is-not) |
 | `a policy applies to this sandbox, and hull on hvi cannot enforce the egress policy: the network-gateway of <bin> has no --egress-default. Upgrade the runtime, or detach the policy` | hull is too old to enforce a policy. Upgrade it |
 | ``a policy applies to this sandbox, and whether hull on hvi enforces the egress policy is unknown: the probe `<bin> network-gateway --help` failed: …`` | the probe of the runtime did not run, exited non-zero, or gave no answer within 30 seconds |
 | `a policy applies to this sandbox, and whether hull on krun enforces the egress policy is unknown: brig holds no answer for this run path. Run it on hull's hvi backend (BRIG_HYPERVISOR=hvi), or detach the policy` | `BRIG_HYPERVISOR` names a backend brig holds no record for, such as `krun` |
@@ -1760,37 +1981,32 @@ Two defaults are easy to confuse:
 ## Where a policy is enforced, and where it is not
 
 Brig holds one answer for each run path, which is a runtime with one
-backend. The answer is `enforced`, `cannot enforce` or `unknown`. On `hvi`
-and on nerdctl, a check at boot confirms the answer or overturns it.
+backend. The answer is `enforced`, `cannot enforce` or `unknown`. On `hvi`,
+a check at boot confirms the answer or overturns it.
 [Egress policy answers](runtimes.md#egress-policy-answers) lists each check.
 
 | Run path | Egress policy | Why | What the host needs |
 |---|---|---|---|
 | hull on `hvi` (macOS) | `enforced` | the rules apply at the network gateway of the sandbox, its only way out | macOS 15 or newer, and a hull recent enough to enforce a policy |
-| nerdctl (Linux), on any shim | `enforced` | Brig applies the rules on the sandbox's own network, and answers its DNS | `nft` (the nftables package) and `nsenter` (util-linux) |
 | hull on `vz` | `cannot enforce` | Brig does not filter the network of `vz` | |
 | hull on `qemu` | `cannot enforce` | Brig does not filter the network of `qemu` | |
 | hull on Linux, on `hvi` (its default) | `enforced` | the rules apply at the network gateway of the sandbox, its only way out. A run on 2026-11-18 refused `github.com` and `one.one.one.one` and served `example.com` and `www.example.com` ([measured](manual-tests/egress-policy-hull-linux.md)) | a hull whose gateway passes the same probe as on `hvi` |
 | hull on Linux, on another monitor | `cannot enforce` | urunc joins only `hvi` to a network gateway, so Brig refuses a networked run there with exit 7 | |
-| docker, on any shim | `cannot enforce` | Brig does not filter docker's network | |
 | hull on any other backend | `unknown` | Brig holds no answer for it | |
-
-Enforcement on nerdctl is measured on rootless nerdctl. Brig treats nerdctl
-as rootful when Brig runs as root, and that case is not measured yet.
 
 What Brig does with a run:
 
 | Run | Result |
 | --- | --- |
 | A policy, on an `enforced` run path | Brig boots the sandbox |
-| A policy, on a `cannot enforce` or `unknown` run path | Brig refuses the boot with exit code `7`. The refusal names the property, the runtime and the backend. `vz`, `qemu` and docker also name the backend that does enforce |
+| A policy, on a `cannot enforce` or `unknown` run path | Brig refuses the boot with exit code `7`. The refusal names the property, the runtime and the backend. `vz` and `qemu` also name the backend that does enforce |
 | A policy, with `--network offline`, on any run path | Brig does not refuse the run. A sandbox with no route out reaches no network, so it satisfies every rule set |
 | No policy | Brig asks nothing of the run path |
 
 Brig checks for the refusal before anything starts, and again when it finds
 the sandbox already running.
 
-Every runtime that Brig ships refuses a policy that it cannot enforce. See
+The runtime that Brig ships refuses a policy that it cannot enforce. See
 [Network egress](security.md#network-egress).
 
 ### How hull enforces a policy
@@ -1802,92 +2018,13 @@ refuses a hull that is too old to enforce the rules:
 ```console
 $ brig policy attach locked-down claude-code
 attached locked-down to claude-code
-note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
+note: enforced on the hvi backend and on Linux with hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
 $ brig run claude
 brig: a policy applies to this sandbox, and hull on hvi cannot enforce the egress policy: the network-gateway of /opt/homebrew/bin/hull has no --egress-default. Upgrade the runtime, or detach the policy. brig will not boot a sandbox under a policy nothing enforces
 ```
 
 If Brig cannot check the hull binary, the answer is `unknown` and Brig
 refuses the boot. The refusal names the binary and the error.
-
-### How nerdctl enforces a policy
-
-On nerdctl, Brig enforces a policy itself. A sandbox under a policy always
-has its own network. Before it boots, Brig puts an nftables table and a
-DNS resolver on the bridge of that network. If `nft` or `nsenter` is missing or fails, Brig
-refuses the boot with exit code `7`.
-
-| Policy default | What the resolver does |
-| --- | --- |
-| `default: deny` | It answers only names that an `allow` glob covers. The guest can connect to an address that it resolved there for two minutes |
-| `default: allow` | It answers every name. The guest cannot connect to the addresses of a name that a `deny` glob covers |
-
-The table limits what leaves the sandbox:
-
-- It refuses a connection to an address that no rule allows. TCP gets a
-  reset, and anything else is dropped.
-- It carries TCP, UDP and ping, and refuses every other protocol.
-- It refuses IPv6 and `169.254.0.0/16`. On a run with a route that vends,
-  port 80 of `169.254.170.2` goes to the broker, and the rest of that range
-  stays refused. See [Routing brig.internal](#routing-briginternal).
-- DNS for any server other than Brig's resolver is ordinary traffic under
-  the policy, as it is on `hvi`.
-
-| nerdctl | Host addresses |
-| --- | --- |
-| rootless | the rules treat them like any other address |
-| rootful | every address of the host is refused under either default |
-
-#### Differences from `hvi`
-
-A rule means the same on nerdctl and on `hvi`. Ping differs. On nerdctl, it
-reaches an address that the rules allow and no other. On `hvi`, the gateway
-answers every ping itself. On nerdctl, a refused connection is not logged,
-and a refused name is.
-
-#### While the sandbox runs
-
-`brig stop` and `brig rm` remove the rules only after the sandbox is
-confirmed stopped. A stop that failed leaves them in place. A connection
-left from an earlier boot is judged again under the new rules.
-
-| Failure | Result |
-| --- | --- |
-| Something removes the table, such as a `flush ruleset` on a rootful host | The sandbox is not filtered for up to 5 seconds, until the resolver installs the table again. Under `default: deny`, the addresses that the guest looked up before are refused until it asks for them again |
-| The resolver dies | Within 15 seconds, every new connection is refused under either default. Connections that are already open stay open. The next `brig run` or `brig sh` reboots the sandbox |
-| The resolver and the table are both gone | The sandbox is not filtered until the next `brig run` or `brig sh` reboots it |
-
-#### Resolver log
-
-The resolver logs to `~/.brig/egress/<sandbox>.log`, or under
-`BRIG_GATEWAY_DIR` when that is set. The log starts afresh at each boot, and
-`brig stop` removes it. It logs a refused name at most once every 30
-seconds, at most 20 such lines every 30 seconds, and at most 4 MiB of them
-in all.
-
-#### Routing brig.internal
-
-A guest of nerdctl reaches its routes at `brig.internal` (see
-[Transports](broker.md#transports)). The run needs the `isolated` posture. A
-sandbox with routes and no policy gets the same resolver and table, which
-then filter nothing else.
-
-The resolver answers `brig.internal`, and each host route's
-`<route>.brig.internal`, with the bridge address, under any policy.
-The table sends a connection to port 443 of that address to a
-relay of the resolver, which passes it to the broker. On a run with a route
-that vends, it also sends a connection to port 80 of `169.254.170.2` to the
-relay. Under a policy with a default, every other address and port of
-`169.254.0.0/16` stays refused.
-The table refuses every other port of the bridge address, except DNS.
-The relay passes the bytes on unchanged, and never logs them.
-
-| Failure | Result |
-| --- | --- |
-| The run is not `isolated`, or it runs on docker | Brig refuses the run |
-| The broker is not running, or refuses the connection | The guest's connection is reset |
-| 256 connections are already open | The new connection is reset |
-| The resolver dies | The guest's connection is refused |
 
 ### Properties of a bound policy
 
@@ -1915,7 +2052,7 @@ guest reach its upstream.
 
 **Brig's merge applies no priority.** It concatenates the `allow` and `deny`
 lists from every bound policy. On `hvi` and on hull on Linux, the gateway
-orders deny, allow and default. On nerdctl, Brig's table does.
+orders deny, allow and default.
 
 **The manual tests cover these cases:**
 
@@ -1928,6 +2065,8 @@ orders deny, allow and default. On nerdctl, Brig's table does.
 | [Egress conformance on nerdctl, bundle v0.1.0-rc21, rootless](manual-tests/egress-conformance-nerdctl-v0.1.0-rc21-rootless.md) | a urunc guest on rootless nerdctl, from the runtime bundle | the network conformance suite run by `script/egress-conformance.sh`, every case against a guest with no policy | a rootful nerdctl, an arm64 host |
 | [Egress conformance on `hvi`, hull v0.2.0](manual-tests/egress-conformance-hvi-v0.2.0.md) | a real guest on `hvi`, probes under `brig sh` | the network conformance suite under both defaults, including a `deny` rule that overrides an `allow` rule | the `vz` and `qemu` backends |
 | [Egress conformance on hull on Linux, bundle v0.1.0-rc23, rootless](manual-tests/egress-conformance-hull-linux-v0.1.0-rc23-rootless.md) | a urunc guest on hull on Linux, on hvi, from the runtime bundle, probes under `brig sh` | the network conformance suite under both defaults, including a `deny` rule that overrides an `allow` rule | a rootful runtime bundle, an arm64 host |
+| [Egress conformance on hull on Linux, bundle v0.1.0-rc26, rootless](manual-tests/egress-conformance-hull-linux-v0.1.0-rc26-rootless.md) | a urunc guest on hull on Linux, on hvi, from the runtime bundle, probes under `brig sh` | the network conformance suite under both defaults, including a `deny` rule that overrides an `allow` rule | a rootful runtime bundle, an arm64 host |
+| [Egress conformance on hull on Linux, bundle v0.1.0-rc27, rootless](manual-tests/egress-conformance-hull-linux-v0.1.0-rc27-rootless.md) | a urunc guest on hull on Linux, on hvi, from the runtime bundle, probes under `brig sh` | the network conformance suite under both defaults, including a `deny` rule that overrides an `allow` rule | a rootful runtime bundle, an arm64 host |
 
 `script/egress-conformance.sh -backend hull-linux` runs the same suite on
 hull on Linux, with the hull the runtime bundle ships. Its record is

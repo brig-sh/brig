@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,8 +40,10 @@ func setup(t *testing.T, terminal bool, recs ...hostlease.HostRecord) {
 			t.Fatal(err)
 		}
 	}
-	oo, ot, og, ol, on := openStore, stdoutIsTerminal, getenv, openLeases, now
-	t.Cleanup(func() { openStore, stdoutIsTerminal, getenv, openLeases, now = oo, ot, og, ol, on })
+	oo, ot, og, ol, on, otpm := openStore, stdoutIsTerminal, getenv, openLeases, now, hostTPM
+	t.Cleanup(func() { openStore, stdoutIsTerminal, getenv, openLeases, now, hostTPM = oo, ot, og, ol, on, otpm })
+	// No test opens the real TPM; one that needs a TPM puts a fake here.
+	hostTPM = nil
 	leases := hostlease.NewLeaseStore(t.TempDir())
 	openLeases = func() (*hostlease.LeaseStore, error) { return leases, nil }
 	now = func() time.Time { return leaseNow }
@@ -73,6 +76,17 @@ func noReportKey(dep string) hostlease.HostRecord {
 	return r
 }
 
+// withTeams is rec as a login that kept the team list writes it. Team holds
+// what the server sent as the one team, which the list supersedes.
+func withTeams(dep string, teams ...string) hostlease.HostRecord {
+	r := rec(dep, true, "")
+	if len(teams) != 0 {
+		r.Team = teams[0]
+	}
+	r.Teams = teams
+	return r
+}
+
 func canon(t *testing.T, raw string) string {
 	t.Helper()
 	d, err := nofireauth.ParseDeployment(raw)
@@ -84,6 +98,10 @@ func canon(t *testing.T, raw string) string {
 
 func TestStatus(t *testing.T) {
 	def, oth := canon(t, signedIn), canon(t, other)
+	accepted := rec(def, true, "sre")
+	accepted.Contain = hostlease.ContainAccepted
+	declined := rec(def, true, "sre")
+	declined.Contain = hostlease.ContainDeclined
 	tests := []struct {
 		name    string
 		recs    []hostlease.HostRecord
@@ -96,11 +114,25 @@ func TestStatus(t *testing.T) {
 		{"no reporting key", []hostlease.HostRecord{noReportKey(def)}, []string{"status"},
 			[]string{"Reporting key:    none; run brig login to mint one"}, nil},
 		{"no team", []hostlease.HostRecord{rec(def, true, "")}, []string{"status"},
-			[]string{"Team:             none"}, nil},
+			[]string{"Teams:            none"}, []string{"Team:"}},
+		{"two teams", []hostlease.HostRecord{withTeams(def, "sre", "payments")}, []string{"status"},
+			[]string{"Teams:            sre, payments"}, nil},
+		{"one team", []hostlease.HostRecord{withTeams(def, "sre")}, []string{"status"},
+			[]string{"Teams:            sre\n"}, nil},
+		{"no teams in the list", []hostlease.HostRecord{withTeams(def)}, []string{"status"},
+			[]string{"Teams:            none"}, nil},
+		{"an old record with only a team", []hostlease.HostRecord{rec(def, true, "sre")}, []string{"status"},
+			[]string{"Teams:            sre\n"}, []string{"Team:"}},
+		{"a team slug with a control character", []hostlease.HostRecord{withTeams(def, "sre\x1b[2J", "ops")}, []string{"status"},
+			[]string{"Teams:            sre", ", ops"}, []string{"\x1b"}},
 		{"enrolled before the composite key", []hostlease.HostRecord{ed25519Rec(def)}, []string{"status"},
 			[]string{"Signing key:      k-7 (ed25519)"}, nil},
 		{"not report only", []hostlease.HostRecord{rec(def, false, "sre")}, []string{"status"},
 			[]string{"not limited to reporting"}, []string{"can report and nothing else"}},
+		{"containment accepted", []hostlease.HostRecord{accepted}, []string{"status"},
+			[]string{"report-only; takes a signed kill or credential revoke"}, []string{"can report and nothing else"}},
+		{"containment declined", []hostlease.HostRecord{declined}, []string{"status"},
+			[]string{"can report and nothing else"}, []string{"takes a signed kill"}},
 		{"named deployment differs", []hostlease.HostRecord{rec(def, true, "sre"), rec(oth, true, "ops")}, []string{"status", other},
 			[]string{oth, "ops"}, []string{"sre"}},
 		{"not enrolled", nil, []string{"status"},
@@ -200,6 +232,41 @@ func TestStatusShowsTheLastCommand(t *testing.T) {
 	}
 }
 
+// Status shows no last command when the command journal cannot be read, as a
+// line past the failure may be the last one. It says that the journal could
+// not be read and why, and still shows the rest.
+func TestStatusShowsNoLastCommandWhenTheJournalCannotBeRead(t *testing.T) {
+	def := canon(t, signedIn)
+	r := rec(def, true, "sre")
+	r.Contain = hostlease.ContainAccepted
+	setup(t, true, r)
+	ls, err := openLeases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A directory in the journal's place cannot be read, for root either.
+	if err := os.MkdirAll(filepath.Join(filepath.Dir(ls.Dir()), "host", hostagent.CommandsJournalName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got := hostStatus(t)
+	for _, w := range []string{"Containment:      accepted", "Last command:     not known: the host command journal could not be read: ", "Lease state:"} {
+		if !strings.Contains(got, w) {
+			t.Errorf("status lacks %q:\n%s", w, got)
+		}
+	}
+	var out bytes.Buffer
+	if err := hostCmd(&out, []string{"status", "--json"}); err != nil {
+		t.Fatal(err)
+	}
+	var doc statusDocument
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Data.LastCommand != nil || doc.Data.LastCommandUnread == "" {
+		t.Errorf("status --json shows %+v, unread %q; want no command and the reason", doc.Data.LastCommand, doc.Data.LastCommandUnread)
+	}
+}
+
 // A command taken before this enrollment is not shown: the deployment at the
 // same URL may be another one since the host last logged in, with its own
 // commands.
@@ -275,6 +342,38 @@ func TestStatusJSON(t *testing.T) {
 		}
 		if l, _ := d["lease"].(map[string]any); l["state"] != "none" || l["expiry"] != "none" || l["policy_scope"] != "none" || l["policy_revision"] != "none" {
 			t.Errorf("lease = %v", d["lease"])
+		}
+	}
+	// The team list, and the one team of a record from before the list.
+	for _, tc := range []struct {
+		name string
+		rec  hostlease.HostRecord
+		team any
+		want []any
+	}{
+		{"two teams", withTeams(def, "sre", "payments"), "sre", []any{"sre", "payments"}},
+		{"an old record with only a team", rec(def, true, "sre"), "sre", []any{"sre"}},
+		{"no team", rec(def, true, ""), nil, nil},
+	} {
+		setup(t, false, tc.rec)
+		var out bytes.Buffer
+		if err := hostCmd(&out, []string{"status", "--json"}); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		var doc struct{ Data map[string]any }
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		got, has := doc.Data["teams"]
+		if tc.want == nil {
+			if has {
+				t.Errorf("%s: teams = %v, want it omitted", tc.name, got)
+			}
+		} else if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+			t.Errorf("%s: teams = %v, want %v", tc.name, got, tc.want)
+		}
+		if doc.Data["team"] != tc.team {
+			t.Errorf("%s: team = %v, want %v", tc.name, doc.Data["team"], tc.team)
 		}
 	}
 	// Not enrolled, in JSON.
@@ -373,7 +472,7 @@ func TestHostHelp(t *testing.T) {
 			t.Errorf("%s: err %v, out %q", flag, err, out.String())
 		}
 	}
-	for _, sub := range []string{"status", "env", "verify"} {
+	for _, sub := range []string{"status", "env", "verify", "enroll", "serve", "leave"} {
 		if !strings.Contains(c.Usage, "brig host "+sub) || !strings.Contains(c.Synopsis, "brig host "+sub) {
 			t.Errorf("help does not list %s", sub)
 		}
@@ -382,8 +481,16 @@ func TestHostHelp(t *testing.T) {
 			t.Errorf("%s --help: err %v", sub, err)
 		}
 	}
-	if got := c.Complete(nil, ""); len(got) != 4 || got[0] != "status" || got[1] != "env" || got[2] != "verify" || got[3] != "introspection" {
+	if got := c.Complete(nil, ""); len(got) != 7 || got[0] != "status" || got[1] != "env" || got[2] != "verify" || got[3] != "introspection" || got[4] != "enroll" || got[5] != "serve" || got[6] != "leave" {
 		t.Errorf("completion = %v", got)
+	}
+	if got := c.Complete([]string{"leave"}, "-"); len(got) != 1 || got[0] != "--unreadable" {
+		t.Errorf("leave completion = %v", got)
+	}
+	for _, w := range []string{"--unreadable deletes such a record and\nnothing else: if it was a laptop's, that throws away the policy its runs\nobeyed and the signing key it pinned", "sends nothing to the deployment"} {
+		if !strings.Contains(c.Usage, w) {
+			t.Errorf("help lacks %q", w)
+		}
 	}
 }
 
@@ -425,7 +532,7 @@ func signedLease(t *testing.T, r hostlease.HostRecord, key compsigtest.Key, issu
 
 func keep(t *testing.T, r hostlease.HostRecord, sg hostlease.Signed) {
 	t.Helper()
-	l, err := hostlease.VerifyLease(r, sg.Statement, sg.Signature, sg.KeyID, leaseNow, nil)
+	l, err := hostlease.VerifyLease(r, sg.Statement, sg.Signature, sg.KeyID, leaseNow, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

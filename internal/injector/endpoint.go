@@ -47,6 +47,25 @@ const GuestCAPath = "/brig/ca/brig.pem"
 // brig CA, for a client that takes one file in place of its roots.
 const GuestCABundlePath = "/brig/ca/bundle.pem"
 
+// GuestGCPTokenPath is where a guest with a gcp route finds the route's
+// session token, for gcloud, which reads its access token from a file and
+// never from BRIG_GCP_TOKEN. The guest is handed GCPTokenFileVar naming it.
+const GuestGCPTokenPath = "/brig/gcp/token"
+
+// GCloudRoute returns the name of the route whose session token gcloud is
+// handed in GuestGCPTokenPath: the route with services that the guest
+// reaches at a route URL. policy.Routes allows one route with services per
+// run. GuestEnv names the file for this route and wrap writes this route's
+// token to it, so both ask here and cannot disagree.
+func GCloudRoute(routes []v1alpha1.Route) (string, bool) {
+	for _, r := range routes {
+		if len(r.Services) > 0 && r.Mode.AtBrigInternal() {
+			return r.Name, true
+		}
+	}
+	return "", false
+}
+
 // HostEndpoint is where the guests of one runtime reach the broker, and what
 // a guest is handed to use a route.
 type HostEndpoint struct {
@@ -252,6 +271,12 @@ func (e HostEndpoint) GuestEnv(sandbox string, routes []v1alpha1.Route, tokens m
 			[2]string{"credential." + prefix + ".helper", ""},
 			[2]string{"credential." + prefix + ".helper", "!f() { test \"$1\" = get || exit 0; " +
 				"printf '%s\\n' " + shellQuote("username="+user) + " \"password=$" + tokenVar + "\"; }; f"})
+	}
+	// gcloud takes its access token from a file alone. wrap writes the
+	// session token there; the variable is a path and holds no secret. It
+	// does not depend on the transport, as the CA variable below does.
+	if _, ok := GCloudRoute(routes); ok {
+		vars = append(vars, runtime.Var{Name: v1alpha1.GCPTokenFileVar, Value: GuestGCPTokenPath})
 	}
 	if len(git) > 0 {
 		base, err := gitConfigCount(forwarded)

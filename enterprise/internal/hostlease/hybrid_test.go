@@ -138,7 +138,7 @@ func TestEnrollCompositePinRefusesOtherKeys(t *testing.T) {
 func TestVerifyLeaseHybrid(t *testing.T) {
 	s := newSigner(t)
 	sg := s.signMap(t, statementMap(policyMap("team", 5, docYAML)))
-	if _, err := VerifyLease(s.record(), sg.Statement, sg.Signature, sg.KeyID, testNow, nil); err != nil {
+	if _, err := VerifyLease(s.record(), sg.Statement, sg.Signature, sg.KeyID, testNow, nil, nil); err != nil {
 		t.Fatalf("a hybrid lease did not verify: %v", err)
 	}
 	flip := func(i int) []byte {
@@ -154,7 +154,7 @@ func TestVerifyLeaseHybrid(t *testing.T) {
 		"the ML-DSA half alone":              sg.Signature[:compsig.MinSignatureSize-8],
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := VerifyLease(s.record(), sg.Statement, sig, sg.KeyID, testNow, nil); !errors.Is(err, ErrSignature) {
+			if _, err := VerifyLease(s.record(), sg.Statement, sig, sg.KeyID, testNow, nil, nil); !errors.Is(err, ErrSignature) {
 				t.Errorf("err = %v, want ErrSignature", err)
 			}
 		})
@@ -185,7 +185,7 @@ func TestVerifyLeaseRefusesEd25519(t *testing.T) {
 		"relabeled ed25519 key":    {relabeled, ErrSignature},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := VerifyLease(c.rec, stmt, sig, testKeyID, testNow, nil)
+			_, err := VerifyLease(c.rec, stmt, sig, testKeyID, testNow, nil, nil)
 			if !errors.Is(err, c.want) || !errors.Is(err, ErrLeaseInvalid) {
 				t.Errorf("err = %v, want %v", err, c.want)
 			}
@@ -211,7 +211,7 @@ func TestOldRecordLoadsAsEd25519AndIsRefused(t *testing.T) {
 		t.Fatalf("algorithm = %q, Algorithm() = %q", got.SigningAlgorithm, got.Algorithm())
 	}
 	stmt, _ := json.Marshal(statementMap(nil))
-	_, err = VerifyLease(got, stmt, ed25519.Sign(priv, stmt), testKeyID, testNow, nil)
+	_, err = VerifyLease(got, stmt, ed25519.Sign(priv, stmt), testKeyID, testNow, nil, nil)
 	if !errors.Is(err, ErrLeaseInvalid) || !errors.Is(err, ErrSigningAlgorithm) {
 		t.Fatalf("err = %v, want ErrSigningAlgorithm", err)
 	}

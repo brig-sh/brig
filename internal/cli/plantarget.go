@@ -59,7 +59,7 @@ func checkTargetLine(verb string, args []string) error {
 	}
 	if verb == "plan" {
 		return usagef("unexpected argument %q; `brig plan --target` plans a target of the Brigfile, "+
-			"whose directory is the project, so it takes no profile and no project. "+
+			"which decides the project, so it takes no profile and no project. "+
 			"Drop --target to plan a profile", words[0])
 	}
 	return usagef("unexpected argument %q; `brig %s --target` %s a session of a target of the "+
@@ -71,15 +71,15 @@ func checkTargetLine(verb string, args []string) error {
 var lifecycleVerbs = map[string]string{"stop": "stops", "rm": "removes"}
 
 // refuseTarget refuses --target and --session on a verb that reaches a
-// session by its ref alone. Only the flags before the first bare word are
-// read: after the ref of sh they are the guest command's.
+// session by its ref alone: the network verbs. A target's published ports
+// are part of what its run is approved for, so they change only through a
+// run of it. Only the flags before the first bare word are read.
 func refuseTarget(verb string, args []string) error {
 	var advice string
 	switch verb {
-	case "info":
-		advice = "`brig plan --target <name>` shows what a run of a target gets"
-	case "sh", "exec", "network ls", "network publish", "network unpublish":
-		advice = "`brig stop --target` and `brig rm --target` reach a session of a target"
+	case "network ls", "network publish", "network unpublish":
+		advice = "A target's ports are part of the run you approve, so `brig run --target <name> " +
+			"--publish <port>` publishes one. `brig sh --target` and `brig info --target` reach a session of a target"
 	default:
 		return nil
 	}
@@ -122,7 +122,7 @@ func loadTarget(verb string, opts options, l *brigfile.Loaded) (*targetRun, erro
 			"brig's own, named after the project and the target")
 	case opts.load.NoProject:
 		return nil, usagef("--no-project and --target ask for different things: a target's project is " +
-			"the directory that holds its Brigfile")
+			"set by its Brigfile. To mount none, set projectDir: none on the target")
 	}
 	if l == nil {
 		var err error
@@ -175,6 +175,7 @@ func loadTarget(verb string, opts options, l *brigfile.Loaded) (*targetRun, erro
 		Args:          rt.Args,
 		Brigfile:      l.Path,
 		Root:          l.Root,
+		ProjectDir:    projectDirKey(rt.ProjectDir),
 		ProfileAlias:  rt.Profile.Alias,
 		ProfileSource: rt.Profile.Source.String(),
 		BuiltIn:       builtIn,
@@ -215,7 +216,15 @@ func loadTarget(verb string, opts options, l *brigfile.Loaded) (*targetRun, erro
 	sayFallback(runner)
 	o := opts.load
 	o.Name = ""
-	o.Project = l.Root
+	// The Brigfile decides the project: the directory that holds it, a
+	// directory below that, or none, which mounts nothing and starts the
+	// agent in /work in the sandbox.
+	if rt.MountsNoProject() {
+		o.Project = ""
+		o.ProjectOnGuest = true
+	} else if o.Project, err = targetProject(l.Root, rt.Name, rt.ProjectDir); err != nil {
+		return nil, err
+	}
 	o.Identity = &id
 	o.Policies = &set
 	o.Target = target
@@ -285,6 +294,7 @@ func applyOverrides(rt brigfile.ResolvedTarget) (profile.Profile, wrap.Origins) 
 	if o := rt.Overrides; o.CPUs != nil {
 		p.CPUs, base.CPUs = *o.CPUs, byTarget
 	}
+	p.Plugins = profile.MergePlugins(p.Plugins, rt.Overrides.Plugins)
 	return p, base
 }
 
@@ -339,9 +349,12 @@ func targetPolicies(rt brigfile.ResolvedTarget) (wrap.PolicySet, error) {
 		return wrap.PolicySet{}, err
 	}
 	for i, doc := range docs {
-		from := "attachment to " + name
+		// The two origins that say a policy is yours, read from your policy
+		// directory. Under a set a build supplies, wrap tells such a policy
+		// from the Brigfile's by them.
+		from := wrap.OriginAttachment + name
 		if slices.Contains(own, names[i]) {
-			from = "builtin profile " + name
+			from = wrap.OriginBuiltinProfile + name
 		}
 		set.Docs = append(set.Docs, doc)
 		set.Origins = append(set.Origins, from)

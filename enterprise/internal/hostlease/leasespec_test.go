@@ -32,7 +32,7 @@ func TestVerifyLeaseSpecAloneBindsTheNamedPolicy(t *testing.T) {
 	for name, stmt := range map[string]string{"spec alone": specAloneStatement, "envelope": envelopeStatement} {
 		t.Run(name, func(t *testing.T) {
 			sg := s.signBytes([]byte(stmt))
-			l, err := VerifyLease(rec, sg.Statement, sg.Signature, sg.KeyID, testNow, Floors{})
+			l, err := VerifyLease(rec, sg.Statement, sg.Signature, sg.KeyID, testNow, Floors{}, nil)
 			if err != nil {
 				t.Fatalf("VerifyLease: %v", err)
 			}
@@ -129,7 +129,7 @@ func TestVerifyLeaseSpecAloneRefusals(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			sg := s.signMap(t, statementMap(policyMap(tc.scope, 1, tc.doc)))
-			if _, err := VerifyLease(s.record(), sg.Statement, sg.Signature, sg.KeyID, testNow, Floors{}); !errors.Is(err, ErrPolicy) {
+			if _, err := VerifyLease(s.record(), sg.Statement, sg.Signature, sg.KeyID, testNow, Floors{}, nil); !errors.Is(err, ErrPolicy) {
 				t.Errorf("err = %v, want ErrPolicy", err)
 			}
 		})

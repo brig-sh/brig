@@ -26,7 +26,7 @@ const signedIn = "Signed in. You can close this page and return to the terminal.
 // Each stays within what docs/security.md promises: the agents get the
 // folders and credentials the user names, not "nothing else". They say
 // "sandbox", not "their own microVM": a run can join a sandbox that is
-// already up, and on the docker path the isolation is not known.
+// already up, which this page knows nothing about.
 var successVariants = [...]struct{ Heading, Body string }{
 	{"You're in.", "Your agents are boxed up in the sandbox, with only the folders and keys you hand them. Head back to the terminal and let them loose."},
 	{"All aboard.", "Brig has your sign-in. Your agents sail in the sandbox, and only the folders and keys you name come aboard. Back to the terminal, captain."},

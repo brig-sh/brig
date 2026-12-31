@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
+
+	"github.com/brig-sh/brig/internal/verify"
 )
 
 // BootAssetsRepo is where the published bundles live. The platform is in the
@@ -24,7 +26,7 @@ const BootAssetsRepo = "ghcr.io/brig-sh/boot-assets"
 // initrd and the runtime that boots it are two halves of one contract -- which
 // init runs first and what it expects to find -- so this names a release
 // rather than the moving <os>-<arch> tag, and moves with hull's BundleVersion.
-const bootAssetsVersion = "0.2.3"
+const bootAssetsVersion = "0.2.7"
 
 // bootAssetsRef is the bundle for this host.
 //
@@ -50,6 +52,13 @@ func bootAssetsRef() string {
 // The hull path needs to tell an override from the default, and bootAssetsRef
 // hides that by filling the default in.
 func bootAssetsRefOverride() string { return os.Getenv("BRIG_BOOT_ASSETS_REF") }
+
+// publishedBootAssets reports whether ref names a bundle in BootAssetsRepo, the
+// public repository brig publishes them to. The signature check asks the same
+// function, so the pull and the check agree on when to use no credentials.
+func publishedBootAssets(ref string) bool {
+	return verify.InRepo(ref, BootAssetsRepo)
+}
 
 // lookPath is a variable so a test can pretend a tool is or is not installed.
 // internal/verify does the same for cosign.
@@ -97,14 +106,37 @@ func orasPull(dir string, fetch BootFetch, notice, progress io.Writer) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create boot asset directory %s: %w", dir, err)
 	}
-	end := announce(notice, fetchNotice(fetch), "kernel and initrd downloaded")
 	cmd := exec.Command(bin, "pull", ref, "--output", dir)
+	// The bundles brig publishes are public, and oras reads the host's Docker
+	// config before it sends a request. A credsStore whose helper is gone, left
+	// by a Docker Desktop that was removed, failed the pull with the helper's
+	// exec error. So a published bundle is pulled with an empty config. A
+	// BRIG_BOOT_ASSETS_REF that names another registry keeps the host's, where
+	// the credentials for a private mirror live.
+	//
+	// A denial is not tried again with the host's config either. The package is
+	// public as a whole, and verify.BundleDigests reads its manifest with no
+	// credentials, so a login never made a private bundle there checkable.
+	public := publishedBootAssets(ref)
+	if public {
+		env, cleanup, err := verify.EmptyDockerConfig()
+		if err != nil {
+			return fmt.Errorf("oras pull %s: %w", ref, err)
+		}
+		defer cleanup()
+		cmd.Env = append(os.Environ(), env...)
+	}
+	end := announce(notice, fetchNotice(fetch), "kernel and initrd downloaded")
 	said := narrate(progress)
 	cmd.Stdout, cmd.Stderr = said, said
 	if err := cmd.Run(); err != nil {
 		end(false)
+		if public {
+			// No login is read for a published bundle, so do not suggest one.
+			return said.explain(fmt.Errorf("oras pull %s: %w", ref, err))
+		}
 		return said.explain(fmt.Errorf("oras pull %s: %w (if the package is private, run "+
-			"`oras login ghcr.io` with a read:packages token)", ref, err))
+			"`oras login` for its registry)", ref, err))
 	}
 	if err := writeFetchRecord(dir, ref); err != nil {
 		end(false)

@@ -9,8 +9,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 	"github.com/brig-sh/brig/internal/wrap"
@@ -24,16 +27,23 @@ const HostDirName = "host"
 // maxStateFile bounds a file read from the state directory.
 const maxStateFile = 4 << 20
 
-// LeaseStore keeps, per deployment, the last lease that was accepted and the
-// highest head_seq accepted for each policy scope. The files are non-secret:
+// LeaseStore keeps, per deployment, the last lease that was accepted, the
+// highest head_seq accepted for each policy scope, and the issued_at of the
+// newest lease accepted at that head_seq. The files are non-secret:
 // a lease on disk is re-verified against the host record when it is loaded, so
 // a planted or edited one is ignored, and a floor on disk can be lowered by
 // whoever can write the directory, which is the person who runs brig.
 //
 //	<state dir>/host/lease-<id>.json   the last accepted lease
-//	<state dir>/host/floor-<id>.json   the head_seq floors
+//	<state dir>/host/floor-<id>.json   the head_seq floors, and issued_at
+//	<state dir>/host/managed-lease-<id>.json
+//	                                   a managed host's last managed lease
 //
 // where <id> is the first 16 hex digits of the SHA-256 of the deployment URL.
+// The floor file is {"v":1,"deployment","floors":{scope:head_seq},
+// "issued_at":{scope:time}}. issued_at was added later and is optional: a
+// file without it, or a scope missing from it, reads as the zero time, which
+// refuses nothing.
 // A file that is missing or does not parse is no lease and no floor, never an
 // error. Writes go to a temporary file in the directory and are renamed over
 // the target. Files are 0600 in a 0700 directory.
@@ -87,6 +97,9 @@ type storedFloors struct {
 	V          int              `json:"v"`
 	Deployment string           `json:"deployment"`
 	Floors     map[string]int64 `json:"floors"`
+	// IssuedAt is the issued_at of the newest lease accepted at each scope's
+	// floor. Optional, so a file written before it was kept still loads.
+	IssuedAt map[string]time.Time `json:"issued_at,omitempty"`
 }
 
 // Load returns the stored lease of the deployment, unverified, and whether
@@ -107,27 +120,62 @@ func (s *LeaseStore) load(deployment string) (Signed, []byte) {
 	return Signed{Statement: f.Statement, Signature: f.Signature, KeyID: f.KeyID}, blob
 }
 
+// deployments returns the deployments that have a lease file, sorted. The
+// names are what the files say, unverified: whoever can write the directory
+// can plant one. A directory or a file that cannot be read adds none.
+func (s *LeaseStore) deployments() []string {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, e := range entries {
+		if !e.Type().IsRegular() || !strings.HasPrefix(e.Name(), "lease-") || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		var f storedLease
+		// The file is named by a hash of its deployment, so one deployment
+		// has one file and is returned once.
+		if path := filepath.Join(s.dir, e.Name()); readJSON(path, &f) && s.path("lease", f.Deployment) == path {
+			names = append(names, f.Deployment)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
 // Floors returns the head_seq floors of the deployment, empty when there are
 // none.
 func (s *LeaseStore) Floors(deployment string) Floors {
-	floors, _ := s.floors(deployment)
+	floors, _, _ := s.floors(deployment)
 	return floors
 }
 
-// floors is Floors with the file's bytes as read, for Verified to key on.
-func (s *LeaseStore) floors(deployment string) (Floors, []byte) {
+// FloorIssued returns the issued_at kept beside each head_seq floor of the
+// deployment, empty when there is none.
+func (s *LeaseStore) FloorIssued(deployment string) FloorIssued {
+	_, issued, _ := s.floors(deployment)
+	return issued
+}
+
+// floors is Floors and FloorIssued with the file's bytes as read, for
+// Verified to key on. An issued_at is kept only for a scope that has a floor.
+func (s *LeaseStore) floors(deployment string) (Floors, FloorIssued, []byte) {
 	blob := readFile(s.path("floor", deployment))
 	var f storedFloors
 	if blob == nil || json.Unmarshal(blob, &f) != nil || f.V != 1 || f.Deployment != deployment {
-		return Floors{}, blob
+		return Floors{}, FloorIssued{}, blob
 	}
-	out := Floors{}
+	out, issued := Floors{}, FloorIssued{}
 	for k, v := range f.Floors {
 		if v >= 0 {
 			out[k] = v
+			if t, ok := f.IssuedAt[k]; ok && !t.IsZero() {
+				issued[k] = t
+			}
 		}
 	}
-	return out, blob
+	return out, issued, blob
 }
 
 // Accept keeps l, a lease that VerifyLease accepted, as the last lease of the
@@ -141,7 +189,12 @@ func (s *LeaseStore) floors(deployment string) (Floors, []byte) {
 //
 // A lease whose head_seq is below the floor already on disk was overtaken by a
 // run that accepted a newer revision while this one was fetching. It is not
-// stored, so the last lease on disk is never older than the floor.
+// stored, so the last lease on disk is never older than the floor. Neither is
+// a lease at the floor that carries a relaxation and was issued before the
+// issued_at kept beside the floor, for the reason VerifyLease refuses it.
+//
+// The issued_at beside a floor is the newest of the leases accepted at it. A
+// higher head_seq sets it to that lease's issued_at.
 func (s *LeaseStore) Accept(deployment string, l Lease) error {
 	unlock, err := s.lock()
 	if err != nil {
@@ -149,9 +202,14 @@ func (s *LeaseStore) Accept(deployment string, l Lease) error {
 	}
 	defer unlock()
 	var floors Floors
+	var issued FloorIssued
 	if l.Policy != nil {
-		floors = s.Floors(deployment)
-		if cur, ok := floors[l.Policy.Scope]; ok && cur > l.Policy.HeadSeq {
+		floors, issued, _ = s.floors(deployment)
+		cur, ok := floors[l.Policy.Scope]
+		if ok && cur > l.Policy.HeadSeq {
+			return nil
+		}
+		if ok && cur == l.Policy.HeadSeq && l.Relaxation != nil && l.IssuedAt.Before(issued[l.Policy.Scope]) {
 			return nil
 		}
 	}
@@ -162,11 +220,54 @@ func (s *LeaseStore) Accept(deployment string, l Lease) error {
 	if l.Policy == nil {
 		return nil
 	}
-	if cur, ok := floors[l.Policy.Scope]; ok && cur >= l.Policy.HeadSeq {
+	scope := l.Policy.Scope
+	switch cur, ok := floors[scope]; {
+	case !ok || cur < l.Policy.HeadSeq:
+		floors[scope], issued[scope] = l.Policy.HeadSeq, l.IssuedAt
+	case l.IssuedAt.After(issued[scope]):
+		issued[scope] = l.IssuedAt
+	default:
 		return nil
 	}
-	floors[l.Policy.Scope] = l.Policy.HeadSeq
-	return s.write(s.path("floor", deployment), storedFloors{V: 1, Deployment: deployment, Floors: floors})
+	return s.write(s.path("floor", deployment), storedFloors{V: 1, Deployment: deployment, Floors: floors, IssuedAt: issued})
+}
+
+// AcceptManaged keeps l, a managed lease that VerifyManagedLease accepted, as
+// the last managed lease of the deployment, so an agent that restarts can go
+// on under it while it is unexpired. It is a file of its own: a managed lease
+// has no head_seq floor, and the laptop's lease file is read by brig host
+// status and by runs as a laptop lease.
+func (s *LeaseStore) AcceptManaged(deployment string, l ManagedLease) error {
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return s.write(s.path("managed-lease", deployment), storedLease{V: 1, Deployment: deployment,
+		Statement: l.Statement, Signature: l.Signature, KeyID: l.KeyID})
+}
+
+// VerifiedManaged returns the kept managed lease of rec's deployment, verified
+// against rec at now with VerifyManagedLease, or ErrNoLease when none is
+// kept. Expiry is the caller's question, as for Verified: a planted or edited
+// file does not verify, and an expired lease does.
+func (s *LeaseStore) VerifiedManaged(rec HostRecord, now time.Time) (ManagedLease, error) {
+	blob := readFile(s.path("managed-lease", rec.Deployment))
+	var f storedLease
+	if blob == nil || json.Unmarshal(blob, &f) != nil || f.V != 1 || f.Deployment != rec.Deployment ||
+		len(f.Statement) == 0 || len(f.Signature) == 0 || f.KeyID == "" {
+		return ManagedLease{}, ErrNoLease
+	}
+	return VerifyManagedLease(rec, f.Statement, f.Signature, f.KeyID, now)
+}
+
+// ForgetManaged deletes the kept managed lease of the deployment and leaves
+// its other files. A file that is not there is fine.
+func (s *LeaseStore) ForgetManaged(deployment string) error {
+	if err := os.Remove(s.path("managed-lease", deployment)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // lock takes an exclusive flock on the host directory itself, so no lock file
@@ -196,10 +297,11 @@ func ensureDir(dir string) error {
 	return os.Chmod(dir, 0o700)
 }
 
-// Forget deletes the lease and the floors of the deployment.
+// Forget deletes the lease, the floors and the managed lease of the
+// deployment.
 func (s *LeaseStore) Forget(deployment string) error {
 	var errs []error
-	for _, p := range []string{s.path("lease", deployment), s.path("floor", deployment)} {
+	for _, p := range []string{s.path("lease", deployment), s.path("floor", deployment), s.path("managed-lease", deployment)} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
 		}

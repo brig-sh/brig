@@ -8,8 +8,11 @@
 //
 // A guest holds a session token per route and no credential. A request names
 // its sandbox and route in the path, /<sandbox-id>/r/<route>/<rest>, and the
-// token proves both. The credential is resolved on the host through a
-// secret.Broker for every request that passes, and never reaches the guest.
+// token proves both. A request to a host route, and a Cloud Storage download
+// or upload that gcloud sends without the prefix, take the sandbox from where
+// the request arrived instead, and the token still proves the route. The
+// credential is resolved on the host through a secret.Broker for every
+// request that passes, and never reaches the guest.
 // docs/broker.md has the request pipeline, the error table, the token format
 // and the audit line.
 //
@@ -116,6 +119,10 @@ type Config struct {
 	// nothing. A malformed pointer still counts, so that it reaches the
 	// Minter and is refused there instead of being sent as a token.
 	MintDoc func(doc []byte) bool
+	// Grants is optional. It holds the credential of each route with
+	// credential.grant: required. Without it such a route is refused on every
+	// request, and the secret store is not read for it.
+	Grants Grants
 
 	// serviceUpstream returns the origin a service of a gcp route is
 	// forwarded to. It is nil outside tests, where every service goes to
@@ -172,6 +179,11 @@ type Route struct {
 	Policy string
 	// Route is the expanded route.
 	Route v1alpha1.Route
+	// End is when the route ends, or the zero value for a route with no end.
+	// It is not part of what the route is: the same route with another end
+	// is not a new registration, so it is left out of the JSON form that a
+	// host process compares registrations by.
+	End RouteEnd `json:"-"`
 }
 
 // Handler is the broker, an http.Handler for the paths of every sandbox it
@@ -191,11 +203,15 @@ type Handler struct {
 	vendDoc   func(doc []byte) bool
 	minter    Minter
 	mintDoc   func(doc []byte) bool
+	grants    Grants
 	// serviceUpstream is Config.serviceUpstream, defaulted.
 	serviceUpstream func(name string) string
 
 	mu        sync.RWMutex
 	sandboxes map[string]*sandbox
+	// registrations counts the registrations AddSandbox has taken, and
+	// numbers each: see sandbox.registration.
+	registrations uint64
 
 	renewMu sync.Mutex
 	// forced is when an upstream 401 last forced a renewal, per secret.
@@ -215,6 +231,19 @@ type sandbox struct {
 	profile string
 	key     []byte
 	routes  map[string]*route
+	// registration numbers this registration among all the Handler has
+	// taken, from 1. A registration that replaces this one, or follows its
+	// removal, has another number, so the number tells a request that was
+	// authorized here from one authorized under the registration after it. A
+	// request can outlive its registration: it keeps the sandbox and the
+	// route it looked up while the guest holds its body back. What is placed
+	// for one registration, such as a granted credential, is checked against
+	// the number before such a request may use it.
+	registration uint64
+	// services is the name of the sandbox's route with services, or "". A
+	// Cloud Storage request without the route prefix is served on it, so a
+	// sandbox has at most one.
+	services string
 
 	// placeholders counts the requests refused for a session token outside
 	// its carrier.
@@ -239,6 +268,10 @@ type route struct {
 	services map[string]*url.URL
 	// serviceNames are the keys of services, sorted, for a refusal to list.
 	serviceNames []string
+
+	// end is when the route ends. SetRouteEnd replaces it while requests are
+	// served.
+	end atomic.Pointer[RouteEnd]
 
 	// cur is the transport of a route with inject.tls, built on first use for
 	// this sandbox alone and replaced when the CA bundle or the certificate
@@ -283,6 +316,7 @@ func New(cfg Config) (*Handler, error) {
 		vendDoc:   cfg.VendDoc,
 		minter:    cfg.Minter,
 		mintDoc:   cfg.MintDoc,
+		grants:    cfg.Grants,
 		// The default names the host from a service brig wires, and
 		// AddSandbox refuses any other, so a route cannot name a host.
 		serviceUpstream: cfg.serviceUpstream,
@@ -372,6 +406,16 @@ func (h *Handler) AddSandbox(s Sandbox) error {
 			names    []string
 		)
 		if len(r.Route.Services) > 0 {
+			// policy.Routes already refuses a second route with services
+			// across the policies bound to a run, so this fires only for a
+			// caller that registers routes without it. It is checked here
+			// too because a request without the prefix names no route: with
+			// a second one, the broker would have to pick which one serves it.
+			if sb.services != "" {
+				return fmt.Errorf("sandbox %s has two routes with services, %s and %s; "+
+					"register only one route with services per sandbox", s.ID, sb.services, name)
+			}
+			sb.services = name
 			var err error
 			if services, names, err = h.serviceUpstreams(r.Route); err != nil {
 				return fmt.Errorf("sandbox %s: route %s: %w", s.ID, name, err)
@@ -389,14 +433,20 @@ func (h *Handler) AddSandbox(s Sandbox) error {
 				return fmt.Errorf("sandbox %s: route %s: upstream %q is not an https:// origin", s.ID, name, r.Route.Upstream)
 			}
 		}
-		sb.routes[name] = &route{policy: r.Policy, spec: *r.Route.DeepCopy(), upstream: u,
+		rt := &route{policy: r.Policy, spec: *r.Route.DeepCopy(), upstream: u,
 			services: services, serviceNames: names}
+		// Set before the sandbox is served, so no request of a route that
+		// has ended gets in between.
+		rt.end.Store(&r.End)
+		sb.routes[name] = rt
 	}
 	if err := checkDivertedRoutes(sb.routes); err != nil {
 		return fmt.Errorf("sandbox %s: %w", s.ID, err)
 	}
 	h.mu.Lock()
 	old := h.sandboxes[s.ID]
+	h.registrations++
+	sb.registration = h.registrations
 	h.sandboxes[s.ID] = sb
 	h.mu.Unlock()
 	if old != nil {
@@ -404,6 +454,21 @@ func (h *Handler) AddSandbox(s Sandbox) error {
 		h.pruneCerts()
 	}
 	return nil
+}
+
+// Registration returns the number of the registration that sandbox id is
+// served under now, or false when it is not registered. Every registration
+// AddSandbox takes has a number of its own, the same sandbox registered again
+// included, and none is zero. The owner of a grant records it when the grant
+// is placed, and Grants.Use is handed the one a request was authorized under.
+func (h *Handler) Registration(id string) (uint64, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	sb := h.sandboxes[id]
+	if sb == nil {
+		return 0, false
+	}
+	return sb.registration, true
 }
 
 // serviceUpstreams returns the origin of each service of r, and their names

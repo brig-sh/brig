@@ -10,9 +10,9 @@
 | `make all` | Runs vet, test and build, in that order. |
 
 `script/smoke.sh` runs the real binary against a stub runtime, so it needs
-no VM. It cannot catch a change to how Brig invokes the real runtime: `hull`
-on macOS, `nerdctl` on Linux. If your pull request touches the run, exec or
-credential path, boot a real sandbox before you open it.
+no VM. It cannot catch a change to how Brig invokes the real runtime, `hull`.
+If your pull request touches the run, exec or credential path, boot a real
+sandbox before you open it.
 
 On macOS, the tests of `internal/secret` use the real login keychain. They
 create and delete items under service names prefixed `sh.brig.secret.test.`
@@ -75,7 +75,7 @@ the `brig` built from the change. `script/hull-linux-boot.sh` holds the checks:
   denied name and a denied address both fail.
 - `brig rm` leaves no sandbox, hull instance or gateway behind.
 
-This job does not cover hull on macOS or nerdctl on Linux.
+This job does not cover hull on macOS.
 
 ## Brig Community and Brig Enterprise
 
@@ -104,7 +104,7 @@ as subprocesses and does not link them. That keeps the attack surface small
 for a tool that handles credentials. Do not add a dependency unless the pull
 request says why a subprocess or the standard library is not sufficient.
 
-The Brig Enterprise module requires three modules directly. `golang.org/x/sys` is
+The Brig Enterprise module requires four modules directly. `golang.org/x/sys` is
 one of the core's four, at the same version, and Brig Enterprise requires it
 directly for the session
 recorder's pseudo-terminal, terminal-mode and `select` calls. It adds no module
@@ -124,6 +124,16 @@ so a subprocess is not an option. Brig uses only its FIPS 204 package
 `enterprise/internal/compsig` uses it, so the move to `crypto/mldsa` changes
 that file only. It adds no other module to the
 build.
+The fourth is `github.com/google/go-tpm`, for the TPM 2.0 commands that keep
+the ECDSA half of a host's own signing key in the machine's TPM on Linux
+(`enterprise/internal/tpmkey`). The standard library has no TPM client, and
+the key signs every report batch, so a subprocess such as `tpm2-tools` would be
+a second program in the signing path and a package on every host. Brig uses
+only its `tpm2` package and opens `/dev/tpmrm0` itself. It links go-tpm's own
+packages and `golang.org/x/sys/unix`, which Brig Enterprise already requires,
+and adds no other module to the build. Its module graph also names
+`go-tpm-tools` and `go-cmp`, which no Brig binary links. Only the Linux build
+links go-tpm, and an architecture test fails if the macOS binary does.
 
 ## The two promises
 

@@ -39,11 +39,13 @@ func noteOf(t *testing.T) *bytes.Buffer {
 	return &buf
 }
 
-const notAppliedNote = "the policies you named are not applied: this build supplies the policy of the run"
+// ownedNote is what a run with the egress-only no-net policy is told when a
+// set from "the build" carries egress.
+const ownedNote = "the build decides the egress of this run. Not applied: the egress of no-net"
 
-// A PolicySource decides the set a run is bound to: nil changes nothing, a
-// set replaces the local policies and does not join them, and an error stops
-// the run.
+// A PolicySource decides what a run is bound to: nil changes nothing, a set
+// with egress owns the egress and the local rules do not join it, a set that
+// carries nothing owns nothing, and an error stops the run.
 func TestPolicySourceDecidesTheRunsPolicies(t *testing.T) {
 	supplied := &PolicySet{
 		Docs:    []policy.Policy{egressPolicy("supplied", "supplied.example")},
@@ -65,14 +67,14 @@ func TestPolicySourceDecidesTheRunsPolicies(t *testing.T) {
 			wantNames: []string{"no-net"}, wantHosts: []string{"api.anthropic.com"},
 		},
 		{
-			name:      "a set replaces the local policies",
+			name:      "a set with egress owns the egress",
 			source:    func(context.Context, PolicyRun) (*PolicySet, error) { return supplied, nil },
 			wantNames: []string{"supplied"}, wantHosts: []string{"supplied.example"}, wantNote: true,
 		},
 		{
-			name:      "an empty set binds nothing",
+			name:      "an empty set owns nothing",
 			source:    func(context.Context, PolicyRun) (*PolicySet, error) { return &PolicySet{}, nil },
-			wantNames: nil, wantHosts: nil, wantNote: true,
+			wantNames: []string{"no-net"}, wantHosts: []string{"api.anthropic.com"},
 		},
 		{
 			name: "an error stops the run",
@@ -113,15 +115,18 @@ func TestPolicySourceDecidesTheRunsPolicies(t *testing.T) {
 			if !slices.Equal(hosts, tc.wantHosts) {
 				t.Errorf("allowed hosts = %v, want %v: the local rules must not be merged in", hosts, tc.wantHosts)
 			}
-			if got := strings.Contains(buf.String(), notAppliedNote); got != tc.wantNote {
+			if got := strings.Contains(buf.String(), ownedNote); got != tc.wantNote {
 				t.Errorf("note printed = %v, want %v; output %q", got, tc.wantNote, buf.String())
+			}
+			if !tc.wantNote && buf.Len() != 0 {
+				t.Errorf("printed %q, want nothing", buf.String())
 			}
 		})
 	}
 }
 
-// With no policy of the user's to drop there is nothing to say, and -q says
-// nothing either.
+// With no policy of the user's there is nothing of theirs to speak of, and -q
+// says nothing either.
 func TestPolicySourceSaysNothingWhenNothingIsDropped(t *testing.T) {
 	supplied := func(context.Context, PolicyRun) (*PolicySet, error) {
 		return &PolicySet{Docs: []policy.Policy{egressPolicy("supplied", "supplied.example")}}, nil
@@ -151,8 +156,8 @@ func TestPolicySourceSaysNothingWhenNothingIsDropped(t *testing.T) {
 }
 
 // The source is asked once, with the run it is asked about, and a source set
-// on a run whose set the caller resolved (a Brigfile target) replaces that set
-// too.
+// on a run whose set the caller resolved (a Brigfile target) owns the egress
+// of that set too.
 func TestPolicySourceIsAskedOncePerLoadAboutThisRun(t *testing.T) {
 	p := localNoNet(t)
 	var runs []PolicyRun
@@ -183,8 +188,9 @@ func TestPolicySourceIsAskedOncePerLoadAboutThisRun(t *testing.T) {
 	if !slices.Equal(c.Policies, []string{"supplied"}) {
 		t.Errorf("policies = %v, want only the supplied one", c.Policies)
 	}
-	if !strings.Contains(buf.String(), notAppliedNote) {
-		t.Errorf("a Brigfile policy was dropped without a word: %q", buf.String())
+	want := "the policy source decides the egress of this run. Not applied: the egress of brigfile"
+	if !strings.Contains(buf.String(), want) {
+		t.Errorf("the egress of a Brigfile policy was not applied without a word: %q", buf.String())
 	}
 }
 

@@ -63,8 +63,9 @@ A target has these fields:
 | --- | --- | --- |
 | `profile` | yes | A profile alias |
 | `policies` | no | Policy aliases, each at most once |
-| `overrides` | no | `cpus`, `mem` (in MB) or `image`, in place of the profile's value |
+| `overrides` | no | `cpus`, `mem` (in MB) or `image`, in place of the profile's value, and `plugins`, added to the profile's |
 | `args` | no | The arguments the agent gets. Arguments after `--` on the run line replace them |
+| `projectDir` | no | The directory the target mounts as its project, below the directory that holds the Brigfile, or `none`. See [The project of a target](#the-project-of-a-target) |
 
 An alias or a target name uses lowercase letters, digits, `.`, `-` and `_`,
 and starts with a letter or a digit.
@@ -103,6 +104,23 @@ A profile document is the same format as your own profiles. See
 A value in a target's `overrides` replaces the profile's value. A field the
 target does not override comes from the profile. `brig config --target`
 shows the origin of each value.
+
+`plugins` is added to the profile's own list. A plugin with the name of one in
+the profile replaces it. This installs a plugin in an agent Brig ships,
+without a copy of its profile:
+
+```yaml
+targets:
+  dev:
+    profile: claude
+    overrides:
+      plugins:
+        - name: nofire
+          repo: NOFireAI/skills
+          ref: main
+```
+
+See [`plugins`](profiles.md#plugins) for the fields and what each agent gets.
 
 An `image` override on a `builtin:` profile keeps what that profile binds.
 The image the repository names then receives the credentials Brig binds for
@@ -211,8 +229,9 @@ brig run
 ```
 
 `brig run --target <name>` starts the sandbox of the target and runs its
-agent. The project is the directory that holds the Brigfile. Brig mounts it
-read-write at `/work/<name>`, and the agent starts there.
+agent. The project is the directory that holds the Brigfile, or the target's
+[`projectDir`](#the-project-of-a-target). Brig mounts it read-write at
+`/work/<name>`, and the agent starts there.
 
 - The agent gets the target's `args`.
 - Arguments after `--` replace the target's `args`, all of them.
@@ -230,6 +249,61 @@ of Brig's flags is a usage error. The line takes `--session`, `-f`,
 and `--no-project`.
 
 Before the run boots anything, it asks for your approval.
+
+## The project of a target
+
+The Brigfile decides what a target mounts as its project, with `projectDir`:
+
+```yaml
+targets:
+  dev:
+    profile: claude          # the directory that holds the Brigfile
+  web:
+    profile: claude
+    projectDir: web/app      # <Brigfile directory>/web/app at /work/app
+  scratch:
+    profile: claude
+    projectDir: none         # no project; the agent starts in an empty /work
+```
+
+- Without `projectDir`, or with `projectDir: .`, the project is the
+  directory that holds the Brigfile.
+- A path is relative to the directory that holds the Brigfile, not to the
+  directory you run from. It is the same with `-f` and from a
+  subdirectory.
+- The path stays inside the directory that holds the Brigfile. Brig refuses
+  an absolute path, a `..` component and a path that starts with `~`. It
+  takes one spelling of each path: no `./` and no trailing `/`.
+- Brig refuses a path with a symlink anywhere on it, and mounts nothing. The
+  error names the link and where it leads. Name the real directory, inside
+  the one that holds the Brigfile.
+- `none` is a word, not a path: Brig cannot mount a directory named `none`
+  as the project. Rename the directory, or mount its parent.
+
+With `projectDir: none` Brig mounts no host directory as the project. The
+agent starts in `/work`, a directory in the sandbox's root filesystem that
+starts empty, and `BRIG_PROJECT` is `/work`. Use it when the agent fetches
+what it works on itself, and no directory of yours should change.
+
+- `/work` lasts while the sandbox runs. A stop, a host reboot,
+  `--recreate`, `brig rm`, and any change that recreates the sandbox delete
+  it and what the agent put there.
+- The sandbox's root filesystem is still on your disk, in the runtime's own
+  storage, until Brig removes the sandbox.
+- Brig trusts `/work` for the agent, as it trusts a mounted project.
+  Claude Code can treat a directory below a trusted one as trusted, so it
+  can load the agent settings of a repository under `/work` without
+  asking. Check a repository's `.claude` directory before you start an
+  agent inside it.
+- `/work` starts empty in Brig's images. An image that ships files in
+  `/work` keeps them there.
+- The guest home is still a host directory, shared read-write. Code that
+  the agent runs can write there, and what it writes is still there in the
+  next session. Remove the session with `brig rm` before you reuse the
+  target for unrelated work.
+
+A change to `projectDir` changes what the guest reaches, so Brig asks for
+approval again and recreates the sandbox.
 
 ## The approval
 
@@ -282,6 +356,7 @@ needs that is not in your store.
 - the egress rules
 - each route: where it sends requests, which secrets in your store it uses,
   and whether it hands the guest cloud keys
+- each agent plugin, with the GitHub repository and the ref it comes from
 - the image reference, and whether a digest pins it
 - the memory and the vCPUs
 - the network that a flag or a setting asked for, and the network the
@@ -309,6 +384,8 @@ The approval holds names, paths and digests. It holds no secret value.
 - **The value of a secret.** The plan names each secret that a route or a
   binding uses, and where each route sends it. If the secret is in your
   store, the run uses it. Read the route rows before you approve.
+  Nor does it cover which store holds it: `BRIG_SECRET_STORE` and the
+  settings beside it are not part of the approval.
 - **What the agent does** once it runs.
 
 ### Where approvals are kept
@@ -396,8 +473,52 @@ Brigfile is deleted, and after the target is gone from it.
 - `brig rm --all` removes the sandboxes of targets too, with their guest
   homes.
 
-`brig info`, `brig sh` and `brig logs` take a ref only. They refuse
-`--target`.
+### Reach a running session
+
+```bash
+brig sh --target dev -- make test
+brig sh --target dev --session fix
+brig sh --target ci -f ci/Brigfile.ci -- sh -c 'echo hi'
+brig logs --target dev --follow
+brig info --target dev
+```
+
+`brig sh`, `brig info` and `brig logs` take the same `--target`,
+`--session` and `-f` as `stop` and `rm`. They find the session the same way
+and do not read the Brigfile, so they work after the Brigfile is deleted or
+the target is gone from it.
+
+- `brig sh --target` runs a command in a session that is running. The
+  command goes after `--`. With no command it opens a login shell. A word
+  before `--` that is not one of Brig's flags is a usage error. The exit code
+  and the output are the command's, as with `brig sh <ref>`.
+- `brig sh --target` starts nothing. Booting a target needs your approval,
+  and only `brig run --target` asks for it. A session that is stopped, or
+  that Brig has no record of, exits `3` and names `brig run --target`.
+- The command starts in the project. Brig hands it `BRIG_PROJECT` and the
+  `HOME` of the profile the run booted, and no credential: it reads no
+  binding from your host, and mints no route token and no MCP token. The
+  profile that names them is in the Brigfile, which `sh` does not read. A
+  session that an older Brig started has no `HOME` on record, so the
+  runtime sets it.
+- The sandbox keeps the environment that the run booted it with, which can
+  hold the values the run bound, such as `GH_TOKEN`. Where the runtime gives
+  that environment to every process in the sandbox, the command sees those
+  values, as `brig sh <ref>` does. It sees the value from the boot, not the
+  one in your shell now. Nothing
+  reaches the guest that the approved run did not give it.
+- `brig sh --target` refuses the flags that only shape a boot, such as
+  `--image`, `--mem`, `--network` and `--publish`.
+- `brig logs --target` reads the log of a session, running or stopped. It
+  refuses `--gateway`.
+- `brig info --target` prints the session's sandbox, whether it is running,
+  its runtime, its profile, its project, its guest home and the Brigfile it
+  was started from. `--json` prints `kind: TargetSession`. It does not show
+  what a run of the target gets: `brig plan --target` does.
+
+`brig network` takes a ref only and refuses `--target`. A target's published
+ports are part of the run you approve, so `brig run --target <name>
+--publish <port>` publishes one.
 
 ### What `brig ls` shows
 
@@ -437,9 +558,9 @@ removes the sandbox and boots a new one. The guest home stays.
 
 Brig keeps its record of the sessions of targets, and your approvals, in its
 state directory, `~/.brig`. The project of a target is mounted read-write in
-the guest. So `run`, `plan`, `stop` and `rm --target` refuse a project that
-holds the state directory, and a project inside it, before they ask
-anything. Set `BRIG_STATE_DIR` to a directory outside the project.
+the guest. So `run`, `plan`, `stop`, `rm`, `sh`, `info` and `logs --target`
+refuse a project that holds the state directory, and a project inside it,
+before they ask anything. Set `BRIG_STATE_DIR` to a directory outside the project.
 
 ## What a repository profile may not set
 

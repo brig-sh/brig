@@ -75,7 +75,8 @@ func (c *Config) checkRouteStore() routeStore {
 }
 
 // storeSecrets are the secrets the broker reads from the store: the ones
-// kept on the host, less those a credential source replaces.
+// kept on the host, less those a run never reads, such as one a credential
+// source replaces or one only an ended route names. See Config.unreadSecrets.
 func (c *Config) storeSecrets() []string {
 	var out []string
 	for _, name := range c.routeSkipped {

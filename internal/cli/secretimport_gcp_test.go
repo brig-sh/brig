@@ -520,3 +520,60 @@ func TestDefaultGCloudCLIDropsIdentityVariables(t *testing.T) {
 
 // realNewGCloudCLI is the default seam, kept before any test replaces it.
 var realNewGCloudCLI = newGCloudCLI
+
+// The gcloud flags, beside --from-command, would go nowhere just as the aws
+// ones would: the command's stdout is the value, not a pointer to a
+// configuration and a service account.
+func TestGCloudFlagsRefuseFromCommand(t *testing.T) {
+	gcloudProfiles(t)
+	store := newAnnotating(t)
+	useHost(t, nil)
+	log := fakeGCloud(t, gcpSA)
+	command, marker := fromCommandThatLeavesAMark(t)
+	for flag, value := range map[string]string{
+		"--gcloud-configuration":        "default",
+		"--impersonate-service-account": gcpSA,
+	} {
+		err := importSecrets(&bytes.Buffer{}, []string{"gcpbox", "gcp-creds", "--from-command", command, flag, value})
+		want := flag + " does not combine with --from-command"
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %q", flag, err, want)
+		}
+	}
+	if len(store.items) != 0 || len(store.calls) != 0 {
+		t.Errorf("stored %v (calls %v)", store.items, store.calls)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("the command ran for a refused import (stat: %v)", err)
+	}
+	if got := calls(t, log); got != "" {
+		t.Errorf("gcloud ran for a refused import: %q", got)
+	}
+}
+
+// --identity is both sources' flag, so it is refused beside --from-command on
+// a secret of either kind, in its own name rather than another family's.
+func TestIdentityRefusesFromCommand(t *testing.T) {
+	gcloudProfiles(t)
+	store := newAnnotating(t)
+	useHost(t, nil)
+	awsLog := fakeAWS(t, "eu-west-1")
+	gcpLog := fakeGCloud(t, gcpAccount)
+	command, marker := fromCommandThatLeavesAMark(t)
+	for _, name := range []string{"aws-creds", "gcp-creds"} {
+		err := importSecrets(&bytes.Buffer{}, []string{"cloudbox", name, "--from-command", command, "--identity", "self"})
+		want := "--identity does not combine with --from-command"
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %q", name, err, want)
+		}
+	}
+	if len(store.items) != 0 || len(store.calls) != 0 {
+		t.Errorf("stored %v (calls %v)", store.items, store.calls)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("the command ran for a refused import (stat: %v)", err)
+	}
+	if calls(t, awsLog) != "" || calls(t, gcpLog) != "" {
+		t.Error("a cloud CLI ran for a refused import")
+	}
+}

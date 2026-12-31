@@ -168,3 +168,39 @@ func TestAVendingRunAllowsAGuestHomeWhoseAWSIsAFile(t *testing.T) {
 		t.Errorf("a guest home whose .aws is a file was refused: %v", err)
 	}
 }
+
+// A profile or BRIG_FORWARD_ENV HOME other than the guest home is refused on
+// a run with a route that vends: it moves ~/.aws away from the guest home,
+// where the checks of the profile and of the workspace look, so an identity
+// under it would win over the route unchecked. A value from a ref is not known
+// before the run, so it is refused too. The guest home itself is not, and a
+// run with no route that vends is not refused for HOME.
+func TestAVendingRunThatMovesHOMEIsRefused(t *testing.T) {
+	t.Setenv("BRIG_HYPERVISOR", "hvi")
+	shortStateDir(t)
+	for _, b := range []profile.EnvBinding{
+		{Name: "HOME", Value: "/root/alt"},
+		{Name: "HOME"},
+		{Name: "HOME", Ref: "env.ALT_HOME"},
+		{Name: "HOME", Refs: []string{"env.ALT_HOME", "secrets.alt-home"}},
+	} {
+		cfg := routedConfig(t, awsEndpoint, &hullRecorder{})
+		cfg.Env = append(cfg.Env, b)
+		err := cfg.awsShadowRefusal()
+		if err == nil || !strings.Contains(err.Error(), "HOME must be the guest home") {
+			t.Errorf("%+v: awsShadowRefusal = %v, want the HOME refusal", b, err)
+		}
+	}
+
+	same := routedConfig(t, awsEndpoint, &hullRecorder{})
+	same.Env = append(same.Env, profile.EnvBinding{Name: "HOME", Value: same.Profile.GuestHome + "/"})
+	if err := same.awsShadowRefusal(); err != nil {
+		t.Errorf("a HOME set to the guest home was refused: %v", err)
+	}
+
+	plain := routedConfig(t, claudeEndpoint, &hullRecorder{})
+	plain.Env = append(plain.Env, profile.EnvBinding{Name: "HOME", Value: "/root/alt"})
+	if err := plain.awsShadowRefusal(); err != nil {
+		t.Errorf("a run with no route that vends was refused for HOME: %v", err)
+	}
+}

@@ -31,7 +31,11 @@ line or a log that names a sandbox the deployment cannot take, such as a name
 with a capital letter. For each sandbox the agent sends:
 
 - the sandbox's run journal line, which holds names, digests and times only;
-- the credential broker's refusals, with the path and cause of each redacted;
+- the credential broker's refusals, with secrets in the path, cause, method,
+  tool and server of each redacted. An MCP message from the guest that the
+  broker refused is one of them, also when the broker answered it with a
+  JSON-RPC error under status 200. A Control Room too old to read such a line
+  rejects it, and the agent then lets that line go and sends the rest;
 - the egress refusals in the logs of the gateways and, on Linux, the
   resolvers.
 
@@ -44,6 +48,11 @@ when it booted by digest, and the outcome and mode of the image signature
 check Brig made when it booted. These are the facts `brig --json ls` prints
 on the host. The ref is sent only when it is one the deployment can take; a
 sandbox whose ref it cannot take is listed without one.
+
+When the control plane asks for them, a sandbox report also carries a few
+facts of the machine: its size, its system, and the versions of the agent's
+binary and of the runtime. They name no user, path or address. See "The host
+facts in a report" in `docs/cli-enterprise.md`.
 
 When the agent skips lines of a log, as at its first start, it sends a notice
 that names the log, its sandbox and how much of it was skipped. A notice goes
@@ -65,9 +74,8 @@ run journal line that carries the boot time from Brig's boot record, as
 graphical runs as well as attached ones, and before the guest answers, so a
 sandbox whose guest never comes up is still this deployment's. On hull, a run
 that attaches to a sandbox it found up writes a line with no `booted_at`,
-because that run did not start the boot. On `nerdctl`, and for a `-d`,
-`--json` or graphical run on any runtime, a run that finds its sandbox up
-writes no line at all. The agent takes a sandbox as this deployment's only
+because that run did not start the boot. For a `-d`, `--json` or graphical
+run, a run that finds its sandbox up writes no line at all. The agent takes a sandbox as this deployment's only
 when all of these hold:
 
 - the latest journal line that names the sandbox is for this deployment;

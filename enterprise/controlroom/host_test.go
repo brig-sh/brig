@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -219,6 +220,142 @@ func TestNoServedRequestReachesTheRoom(t *testing.T) {
 	}
 }
 
+// The host agent picks a broker line by its status, its check and a refused
+// MCP verdict, so an error status the upstream sent goes out beside the
+// broker's refusals. Only
+// the check and the MCP verdict on the line tell them apart, so each line
+// must arrive as the broker wrote it.
+func TestBrokerLinesTheRoomReceives(t *testing.T) {
+	f, r, h := setupHost(t, true)
+	const at = "time=2026-12-04T10:00:00.000Z level=INFO msg=broker "
+	// Fields in the order writeAudit, auditToolUse, writeMCPRecord and
+	// writeMCPAudit write them.
+	route := at + "workload=w sandbox=brig-7f3a route=anthropic method=POST path=/v1/messages "
+	mcp := at + "sandbox=brig-7f3a path=brig-7f3a kind=mcp server=linear "
+	lines := []string{
+		route + "status=429 dur=1ms",                                               // upstream 429, no check
+		route + "status=500 dur=1ms",                                               // upstream 500, no check
+		route + "status=401 dur=1ms renew=failed",                                  // upstream 401 after a failed renewal
+		route + "status=403 dur=1ms check=body policy=p rule=r reason=x",           // request.body refusal
+		route + "status=401 dur=1ms check=expired",                                 // session token refusal
+		route + "status=502 dur=1ms check=upstream",                                // the broker could not reach the upstream
+		route + "check=tool_use reason=tool=Bash",                                  // a tool call rewritten in the answer, no status
+		mcp + "method=tools/call tool=t verdict=forwarded status=502 dur=1ms",      // MCP upstream 502
+		mcp + "method=tools/call tool=t verdict=refused:method status=405 dur=1ms", // MCP proxy refusal
+		mcp + "method=tools/call tool=t verdict=refused:tool status=200 dur=1ms",   // MCP proxy refusal as a JSON-RPC error
+		mcp + "status=401 check=token",                                             // MCP token refusal before the proxy
+	}
+	writeFile(t, h.audit(), strings.Join(lines, "\n")+"\n")
+	tick(r, 2)
+	all := f.all()
+	if len(all) != len(lines) {
+		t.Fatalf("sent %d events, want %d", len(all), len(lines))
+	}
+	for i, e := range all {
+		if e.Kind != KindBrokerDecision || e.Line != lines[i] {
+			t.Errorf("event %d = %s %q, want %s %q", i, e.Kind, e.Line, KindBrokerDecision, lines[i])
+		}
+	}
+}
+
+// A deployment may drop a line it does not keep and answer it counted as
+// nothing. When that line is the broker kind's probe, the kind must stay on:
+// a probe answered all rejected stops the kind, and the lines after it would
+// never be sent.
+func TestABrokerProbeCountedAsNothingKeepsTheKind(t *testing.T) {
+	f, r, h := setupHost(t, true)
+	const route = "time=2026-12-04T10:00:00.000Z level=INFO msg=broker workload=w sandbox=brig-7f3a " +
+		"route=anthropic method=POST path=/v1/messages "
+	forwarded, refusal := route+"status=429 dur=1ms", route+"status=403 dur=1ms check=body policy=p rule=r reason=x"
+	f.mu.Lock()
+	f.ignores = map[string]bool{forwarded: true}
+	f.mu.Unlock()
+	writeFile(t, h.audit(), forwarded+"\n"+refusal+"\n")
+	tick(r, 3)
+	f.mu.Lock()
+	batches := slices.Clone(f.events)
+	f.mu.Unlock()
+	if len(batches) < 2 || len(batches[0]) != 1 || batches[0][0].Line != forwarded {
+		t.Fatalf("batches = %v, want the forwarded line alone as the probe, then the refusal", batches)
+	}
+	if got := f.all(); len(got) != 2 || got[1].Line != refusal {
+		t.Fatalf("sent %v, want the forwarded line, then the refusal", got)
+	}
+	if s := r.Stats(); len(s.Refused) != 0 || s.Accepted != 1 || s.Rejected != 0 {
+		t.Fatalf("refused = %v, accepted = %d, rejected = %d; want none, 1, 0", s.Refused, s.Accepted, s.Rejected)
+	}
+	fi, _ := os.Stat(h.audit())
+	if off := r.offsets[KindBrokerDecision+":audit.log"]; off != fi.Size() {
+		t.Fatalf("offset = %d, want %d, past both lines", off, fi.Size())
+	}
+	// A refusal written later is sent too.
+	later := route + "status=401 dur=1ms check=expired"
+	appendLines(t, h.audit(), later+"\n")
+	tick(r, 2)
+	if got := f.all(); len(got) != 3 || got[2].Line != later {
+		t.Fatalf("sent %v, want the later refusal last", got)
+	}
+}
+
+// A deployment that reads a broker line by its status alone rejects an MCP
+// refusal answered with 200. That says nothing of whether it takes the kind:
+// were the kind stopped, the line would be sent again at each reprobe and
+// every refusal behind it would wait until the deployment learned the form.
+// The line is let go, and the next line is the probe.
+func TestAnMCPRefusalAnOlderRoomRejectsHoldsNothingBack(t *testing.T) {
+	f, r, h := setupHost(t, true)
+	const mcp = "time=2026-12-04T10:00:00.000Z level=INFO msg=broker sandbox=brig-7f3a path=brig-7f3a kind=mcp server=linear "
+	const route = "time=2026-12-04T10:00:00.000Z level=INFO msg=broker workload=w sandbox=brig-7f3a " +
+		"route=github method=DELETE path=/x "
+	newForm := mcp + "method=tools/call tool=t verdict=refused:tool status=200 dur=1ms"
+	refusal := route + "status=403 dur=1ms check=allow"
+	f.mu.Lock()
+	f.rejects = map[string]bool{newForm: true}
+	f.mu.Unlock()
+	writeFile(t, h.audit(), newForm+"\n"+refusal+"\n")
+	tick(r, 3)
+	f.mu.Lock()
+	batches := slices.Clone(f.events)
+	f.mu.Unlock()
+	if len(batches) != 2 || len(batches[0]) != 1 || batches[0][0].Line != newForm ||
+		len(batches[1]) != 1 || batches[1][0].Line != refusal {
+		t.Fatalf("batches = %v, want the MCP refusal alone, then the 403 alone as the next probe", batches)
+	}
+	if s := r.Stats(); len(s.Refused) != 0 || s.Accepted != 1 || s.Rejected != 1 {
+		t.Fatalf("refused = %v, accepted = %d, rejected = %d; want none, 1, 1", s.Refused, s.Accepted, s.Rejected)
+	}
+	// Once the kind is taken, a rejected MCP refusal is counted and passed.
+	later := route + "status=401 dur=1ms check=expired"
+	appendLines(t, h.audit(), newForm+"\n"+later+"\n")
+	tick(r, 2)
+	if got := f.all(); len(got) != 4 || got[3].Line != later {
+		t.Fatalf("sent %v, want the later lines too", got)
+	}
+	fi, _ := os.Stat(h.audit())
+	if off := r.offsets[KindBrokerDecision+":audit.log"]; off != fi.Size() {
+		t.Fatalf("offset = %d, want %d, past every line", off, fi.Size())
+	}
+}
+
+// A line of the form the kind always had keeps the probe's rule: when the
+// deployment rejects it, the kind stops and the line is kept for later.
+func TestARouteRefusalProbeRejectedStillStopsTheKind(t *testing.T) {
+	f, r, h := setupHost(t, true)
+	refusal := "time=2026-12-04T10:00:00.000Z level=INFO msg=broker workload=w sandbox=brig-7f3a " +
+		"route=github method=DELETE path=/x status=403 dur=1ms check=allow"
+	f.mu.Lock()
+	f.rejects = map[string]bool{refusal: true}
+	f.mu.Unlock()
+	writeFile(t, h.audit(), refusal+"\n")
+	tick(r, 2)
+	if s := r.Stats(); len(s.Refused) != 1 || s.Refused[0] != KindBrokerDecision {
+		t.Fatalf("refused = %v, want %s", s.Refused, KindBrokerDecision)
+	}
+	if off := r.offsets[KindBrokerDecision+":audit.log"]; off != 0 {
+		t.Fatalf("offset = %d, want 0: the line is kept", off)
+	}
+}
+
 func TestABrokerPathHoldingATokenIsRedacted(t *testing.T) {
 	f, r, h := setupHost(t, true)
 	token := "ghp_" + strings.Repeat("A1b2", 9)
@@ -265,6 +402,35 @@ func TestABrokerPathHoldingATokenIsRedacted(t *testing.T) {
 	}
 	if all[2].Line != lines[2] {
 		t.Fatalf("a line with nothing to redact changed: %s", all[2].Line)
+	}
+}
+
+// The guest writes the method and the tool of an MCP message, and the server
+// of one refused before the proxy, so each can hold a secret as a path can.
+// The broker cuts each to 64 bytes, which can leave a secret too short for
+// its pattern.
+func TestAnMCPRefusalHoldingATokenIsRedacted(t *testing.T) {
+	token := "ghp_" + strings.Repeat("A1b2", 9)
+	const at = "time=2026-12-04T10:00:00.000Z level=INFO msg=broker sandbox=brig-7f3a path=brig-7f3a kind=mcp "
+	const mcp = at + "server=linear "
+	pad := strings.Repeat("x", 39) + "/" // the pattern wants a token to start a word
+	cut := (pad + token)[:64]            // as the proxy cuts a tool, with no mark
+	for _, tc := range []struct{ line, want string }{
+		{mcp + "method=tools/call tool=" + token + " verdict=refused:tool status=200 dur=1ms",
+			mcp + "method=tools/call tool=[REDACTED:github-token] verdict=refused:tool status=200 dur=1ms redacted=true"},
+		{mcp + "method=" + token + " verdict=refused:method status=200 dur=1ms",
+			mcp + "method=[REDACTED:github-token] verdict=refused:method status=200 dur=1ms redacted=true"},
+		{mcp + "method=tools/call tool=" + cut + " verdict=refused:tool status=200 dur=1ms",
+			mcp + "method=tools/call tool=" + pad + "[REDACTED:github-token] verdict=refused:tool status=200 dur=1ms redacted=true"},
+		{at + "server=" + cut + "... status=404 check=server",
+			at + "server=" + pad + "[REDACTED:github-token]... status=404 check=server redacted=true"},
+		{at + "server=" + token + " status=404 check=server",
+			at + "server=[REDACTED:github-token] status=404 check=server redacted=true"},
+	} {
+		ev, ok := parseBroker(tc.line, "", "")
+		if !ok || ev.Line != tc.want || ev.Parsed["redacted"] != true {
+			t.Errorf("parseBroker = %+v, %v, want the line %q", ev, ok, tc.want)
+		}
 	}
 }
 

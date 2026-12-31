@@ -297,7 +297,7 @@ var exitOnPanic = os.Exit
 // this one. It runs `brig telemetry flush` and waits for it. That process
 // starts the uploader, `brig telemetry flush --now`, and exits at once, so
 // the uploader has no parent left that could fail to wait for it: not this
-// brig, and not the hull or nerdctl a handover execs into its place.
+// brig, and not the hull a handover execs into its place.
 func spawnUploader() {
 	exe, err := os.Executable()
 	if err != nil {

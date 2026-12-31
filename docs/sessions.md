@@ -143,7 +143,9 @@ survives every stop. `brig rm` deletes it when Brig created the guest home.
 | The sandbox is removed outside Brig, then `brig rm` | kept, and the next run of the ref deletes it if Brig created it | gone with the sandbox | already gone, and `rm` exits `3` | dropped |
 | A host reboot | kept, an ordinary host directory | gone, guest memory cannot survive a reboot | depends on the runtime | kept as host files |
 
-`brig stop` and `brig rm` do not touch a project.
+`brig stop` and `brig rm` do not touch a project. The `/work` of a target
+with [`projectDir: none`](brigfile.md#the-project-of-a-target) is not a host
+directory: it goes with the sandbox, at the first stop.
 
 A host reboot loses everything inside the sandbox, including a `claude-code`
 login held in memory. If the sandbox is gone after the reboot, the next

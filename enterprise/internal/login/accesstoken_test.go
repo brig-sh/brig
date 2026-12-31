@@ -4,18 +4,22 @@
 package login
 
 import (
+	"errors"
+	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+	"github.com/brig-sh/brig/internal/secret"
 	"github.com/brig-sh/brig/internal/secret/login"
 )
 
 // access is AccessToken with the run's bound, for the tests that do not
 // concern the bound.
 func access(d nofireauth.Deployment) (string, string) {
-	tok, v, _, _ := AccessToken(d, KeyringWait)
+	tok, v, _, _, _ := AccessToken(d, KeyringWait)
 	return tok, v
 }
 
@@ -104,7 +108,7 @@ func TestAccessTokenStopsWaitingForAKeychainThatDoesNotAnswer(t *testing.T) {
 	}
 	done := make(chan res, 1)
 	go func() {
-		tok, v, to, _ := AccessToken(a, 100*time.Millisecond)
+		tok, v, to, _, _ := AccessToken(a, 100*time.Millisecond)
 		done <- res{tok, v, to}
 	}()
 	var r res
@@ -125,17 +129,95 @@ func TestAccessTokenStopsWaitingForAKeychainThatDoesNotAnswer(t *testing.T) {
 	}
 }
 
-// A keychain that fails, or has no item, is not a timeout: the run goes on
-// unrecorded without a word, as with no login.
+// A keychain with no item, or a host with no keychain, is neither a timeout nor
+// an error: the run goes on unrecorded without a word, as with no login.
 func TestAccessTokenIsNotATimeoutWhenTheKeychainFails(t *testing.T) {
 	m := loginHost(t)
 	a := parseDeployment(t, "https://a.example")
-	if _, _, timedOut, _ := AccessToken(a, time.Second); timedOut {
-		t.Error("a missing item was a timeout")
+	if _, _, timedOut, _, err := AccessToken(a, time.Second); timedOut || err != nil {
+		t.Errorf("a missing item: timedOut %v, err %v; want no token and nothing else", timedOut, err)
 	}
 	openLoginStore = func() (login.Store, error) { return nil, login.ErrUnsupported }
-	if _, _, timedOut, _ := AccessToken(a, time.Second); timedOut {
-		t.Error("a host with no keychain was a timeout")
+	if _, _, timedOut, _, err := AccessToken(a, time.Second); timedOut || err != nil {
+		t.Errorf("a host with no keychain: timedOut %v, err %v; want no token and nothing else", timedOut, err)
 	}
 	_ = m
+}
+
+// failingStore is a login store whose every read fails with err.
+type failingStore struct{ err error }
+
+func (f failingStore) Save(login.Token) error { return f.err }
+func (f failingStore) Delete(string) error    { return f.err }
+func (f failingStore) Load(string) (login.Token, error) {
+	return login.Token{}, f.err
+}
+
+// A store that fails is not a person who never signed in. A remote store's
+// refusal, whether it comes when the store opens, as a setting error, or on
+// the read, is returned as the error, with no token and no timeout, so a
+// caller can say so instead of sending the person to brig login, which would
+// fail on the same refusal.
+func TestAccessTokenReturnsAFailingStoresError(t *testing.T) {
+	loginHost(t)
+	a := parseDeployment(t, "https://a.example")
+	refusal := "Secret Manager answered 403 PERMISSION_DENIED"
+	for name, open := range map[string]func() (login.Store, error){
+		"at the open": func() (login.Store, error) {
+			return nil, &secret.SettingError{Err: errors.New("BRIG_SECRET_STORE=gcp-secret-manager: " + refusal)}
+		},
+		"on the read": func() (login.Store, error) { return failingStore{errors.New(refusal)}, nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			openLoginStore = open
+			tok, v, timedOut, expired, err := AccessToken(a, time.Second)
+			if err == nil || !strings.Contains(err.Error(), refusal) {
+				t.Fatalf("AccessToken err = %v, want the store's refusal", err)
+			}
+			if tok != "" || v != "" || timedOut || expired {
+				t.Errorf("AccessToken = %q, %q, %v, %v beside the error; want nothing else", tok, v, timedOut, expired)
+			}
+		})
+	}
+}
+
+// A login that is not there is no token and no error, also in a store that
+// otherwise answers, so a person who never signed in is still told nothing.
+func TestAccessTokenOfALoginThatIsNotThereIsNoTokenAndNoError(t *testing.T) {
+	loginHost(t)
+	openLoginStore = func() (login.Store, error) { return failingStore{login.ErrNotFound}, nil }
+	tok, v, timedOut, expired, err := AccessToken(parseDeployment(t, "https://a.example"), time.Second)
+	if tok != "" || v != "" || timedOut || expired || err != nil {
+		t.Errorf("AccessToken = %q, %q, %v, %v, %v; want no token and nothing else", tok, v, timedOut, expired, err)
+	}
+}
+
+// A stored login that is there and cannot be used is no token and no error,
+// as it was before the store could fail: the store answered, and brig login
+// replaces the item, so the caller still offers the sign-in. A half-made item,
+// content that does not parse and an item for another deployment all match
+// login.ErrDamaged; the store's own tests prove each does.
+func TestAccessTokenOfADamagedLoginIsNoTokenAndNoError(t *testing.T) {
+	loginHost(t)
+	a := parseDeployment(t, "https://a.example")
+	for name, err := range map[string]error{
+		"half made":          login.ErrDamaged,
+		"does not parse":     fmt.Errorf("the stored login for %s is unreadable: %w", a, login.ErrDamaged),
+		"another deployment": fmt.Errorf("the stored login for %s names another deployment: %w", a, login.ErrDamaged),
+	} {
+		t.Run(name, func(t *testing.T) {
+			openLoginStore = func() (login.Store, error) { return failingStore{err}, nil }
+			tok, v, timedOut, expired, err := AccessToken(a, time.Second)
+			if tok != "" || v != "" || timedOut || expired || err != nil {
+				t.Errorf("AccessToken = %q, %q, %v, %v, %v; want no token and nothing else", tok, v, timedOut, expired, err)
+			}
+		})
+	}
+	// The memory store of these tests answers an item for another
+	// deployment as the keychain store does.
+	m := loginHost(t)
+	m.items[a.String()] = login.Token{URL: "https://evil.example", AccessToken: "planted", ExpiresAt: time.Now().Add(time.Hour)}
+	if tok, _, _, _, err := AccessToken(a, time.Second); tok != "" || err != nil {
+		t.Errorf("an item for another deployment: %q, %v; want no token and no error", tok, err)
+	}
 }

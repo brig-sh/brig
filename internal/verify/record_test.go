@@ -190,7 +190,7 @@ func TestBlobOutcomes(t *testing.T) {
 
 	var args []string
 	answer := func(out string, err error) {
-		run = func(_ string, a ...string) (string, error) { args = a; return out, err }
+		run = func(_ []string, _ string, a ...string) (string, error) { args = a; return out, err }
 	}
 	p := RuntimeBundlePolicy()
 

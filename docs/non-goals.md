@@ -260,6 +260,14 @@ run as a set of sandboxes
 
 Until remote operation ships, `ssh` to the host and run Brig there.
 
+A [granted credential](policies.md#granted-credentials) is not remote
+operation. A process on the host places it on the broker's control socket,
+which is a unix socket that only you and root can open. It adds no network
+listener and no account, and nothing on another machine can place one
+without an agent of its own on the host.
+[Granted credentials](security.md#granted-credentials) says what that agent
+can do.
+
 A rules language for policy is reopened too. A policy over a sequence of
 agent actions needs conditions that plain fields cannot express. Examples
 are an approval before a credential is delivered, and a limit on how often

@@ -32,12 +32,16 @@ import (
 
 	"github.com/brig-sh/brig/internal/brigsock"
 	"github.com/brig-sh/brig/internal/buildinfo"
-	"github.com/brig-sh/brig/internal/egress"
 	"github.com/brig-sh/brig/internal/exitcode"
 	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/telemetry"
 	"github.com/brig-sh/brig/internal/wrap"
+
+	// The gcp-secret-manager store that BRIG_SECRET_STORE can name, which
+	// registers itself with secret.Open. brigd resolves a run's secrets, so
+	// without it a host that chose that store could not start a run here.
+	_ "github.com/brig-sh/brig/internal/secret/remote/gcpsm"
 )
 
 // protocolVersion is the wire protocol brigd speaks. It rides every request and
@@ -152,14 +156,12 @@ type Session struct {
 	// carries the reason rather than a bare flag because that reason is the only
 	// account of what broke, and the daemon has no terminal to print it on.
 	RunningError string `json:"runningError,omitempty"`
+	// Paused is true only when the runtime reports the sandbox paused. Such a
+	// sandbox is Running too, and ensure refuses it.
+	Paused bool `json:"paused,omitempty"`
 }
 
 func main() {
-	// brigd boots sandboxes through the same runtime code as brig, and that
-	// code starts the egress resolver from the running executable.
-	if len(os.Args) > 1 && os.Args[1] == egress.Verb {
-		os.Exit(egress.Main(os.Args[2:], os.Stderr))
-	}
 	flagSocket := flag.String("socket", "",
 		"unix socket to listen on (default $XDG_RUNTIME_DIR/brigd.sock, or ~/.brig/brigd.sock)")
 	flag.Parse()
@@ -706,9 +708,10 @@ func (d *daemon) config(req Request) (*wrap.Config, *bytes.Buffer, error) {
 	said := &bytes.Buffer{}
 	cfg.Out = said
 	cfg.Err = said
-	// A docker taken because PATH had no nerdctl is something to act on, and
-	// the CLI prints it on stderr (#30). The daemon's stderr is nobody's
-	// terminal, so it goes back to the client with the other warnings.
+	// A runtime's note that it settled for a binary nobody asked for is
+	// something to act on, and the CLI prints it on stderr. The daemon's stderr
+	// is nobody's terminal, so it goes back to the client with the other
+	// warnings.
 	if f, ok := rt.(runtime.FallbackReporter); ok {
 		if note := f.Fallback(); note != "" {
 			fmt.Fprintln(said, note)
@@ -758,6 +761,11 @@ func (d *daemon) ensure(req Request) Response {
 	lock.Lock()
 	defer lock.Unlock()
 
+	// A paused sandbox is refused ahead of BuildEnv, which writes to the guest
+	// home. A pause read that fails is EnsureRunning's to refuse.
+	if err := wrap.KnownPaused(cfg.Runtime, cfg.VMName); err != nil {
+		return withWarnings(errResp(err), said)
+	}
 	// BuildEnv fails the whole request rather than booting a sandbox missing a
 	// binding it needs -- same rule as the CLI's own path. A run naming several
 	// absent secrets makes this Error multi-line, one fix per secret -- import
@@ -849,6 +857,7 @@ func (d *daemon) status() []Session {
 		if err != nil {
 			e.RunningError = err.Error()
 		}
+		e.Paused = errors.Is(wrap.KnownPaused(e.rt, vm), wrap.ErrSandboxPaused)
 		out = append(out, e.Session)
 	}
 	return out
@@ -859,9 +868,13 @@ func (d *daemon) status() []Session {
 // names the CLI happens to have loaded -- which is none of them, the two being
 // separate processes. A broken file is reported and skipped. A directory brig
 // no longer reads is refused, as the CLI refuses it, rather than replaced with
-// the built-ins in silence.
+// the built-ins in silence, and so is a setting of the runtime brig no longer
+// drives.
 func loadProfiles() error {
 	if err := profile.RemovedDirSetting(); err != nil {
+		return err
+	}
+	if err := runtime.RemovedSettings(); err != nil {
 		return err
 	}
 	if err := profile.Load(profile.Dir()); err != nil {

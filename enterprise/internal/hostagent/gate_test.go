@@ -5,6 +5,8 @@ package hostagent
 
 import (
 	"context"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,7 +22,7 @@ func TestGateOpensForAHealthyHost(t *testing.T) {
 	if !ok {
 		t.Fatalf("gate refused a healthy host: %s", reason)
 	}
-	if p.rec.HostKey != testHostKey || p.signKey == nil || p.signKey.KeyID() != e.rec.ReportingKeyID {
+	if p.rec.HostKey != testHostKey || p.signer == nil || p.signer.KeyID() != e.rec.ReportingKeyID {
 		t.Fatalf("gate returned the wrong pass: %+v", p)
 	}
 }
@@ -34,6 +36,12 @@ func TestGateRefuses(t *testing.T) {
 	}{
 		{"not enrolled", func(t *testing.T, e *env, g *gate) {
 			g.OpenStore = func(context.Context) (hostlease.Store, error) { return hostlease.NewMemoryStore(), nil }
+		}},
+		{"managed record", func(t *testing.T, e *env, g *gate) {
+			// A managed record does not replace a laptop's.
+			_ = e.store.Delete(e.rec.Deployment)
+			e.rec.Managed = true
+			e.save(t)
 		}},
 		{"revoked record", func(t *testing.T, e *env, g *gate) {
 			e.rec.Revoked = true
@@ -166,5 +174,31 @@ func TestGateWithProductionDefaultsDoesNotPanic(t *testing.T) {
 	}()
 	if _, ok, reason := g.check(); !ok {
 		t.Fatalf("gate refused a healthy host with no Getenv: %s", reason)
+	}
+}
+
+// The agent does not start for a managed host's record, says why in its log,
+// and sends nothing: brig host serve serves it.
+func TestTheAgentDoesNotStartForAManagedHost(t *testing.T) {
+	e, room, srv := startAgentRoom(t)
+	defer srv.Close()
+	// A managed record does not replace a laptop's.
+	_ = e.store.Delete(e.rec.Deployment)
+	e.rec.Managed = true
+	e.save(t)
+	cfg := e.config(srv, func() map[string]bool { return map[string]bool{"brig-a": true} })
+	done := make(chan struct{})
+	go func() { cfg.run(context.Background()); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the agent ran for a managed host")
+	}
+	log, _ := os.ReadFile(hostlease.ReportFilesFor(e.stateDir, e.deployment).Log)
+	if !strings.Contains(string(log), "not reporting: the host record is a managed host's") {
+		t.Errorf("the log does not say why:\n%s", log)
+	}
+	if paths, _, _ := room.snapshot(); len(paths) != 0 {
+		t.Errorf("the agent sent %v for a managed host", paths)
 	}
 }

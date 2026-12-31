@@ -57,7 +57,11 @@ const containQuestion = "Your organization can stop sandboxes on this host, revo
 // sign-in to learn them. It never fails the login: every outcome is one line on
 // out, and the sign-in stays whatever the server answers, so a server without
 // the route does not break brig login. No line holds the token or the host key.
-func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, token string, trust map[string]string) {
+// It reports whether this login enrolled the host. A record kept from before
+// is not counted: after a refused sign-in, a lost answer or a failed save, the
+// deployment may already hold a key that record does not, and a run with it
+// is refused.
+func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, token string, trust map[string]string) bool {
 	// The reason is a whole message, not one server string: a server string in
 	// it was cut on its own already, and the cap of one would cut Brig's own
 	// words, such as the advice to revoke a connector that holds the host name.
@@ -67,29 +71,57 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 	store, err := openHostStore()
 	if err != nil {
 		skip("the host record needs a keychain: " + err.Error())
-		return
+		return false
+	}
+	// brig host enroll made a managed host's record with a one-time token.
+	// An enrollment over it would turn the host into a laptop that nobody
+	// asked for, so it is left alone, before any request.
+	keptManaged := func() {
+		skip(fmt.Sprintf("this host is enrolled with %s as a managed host, and brig login does not replace that record. brig host status %s shows it, and brig host leave %s removes it", d, d, d))
+	}
+	switch managed, err := managedRecord(store, d); {
+	case err != nil:
+		// A record that cannot be read may be a managed host's. The save
+		// would refuse it after the request anyway, so none is sent.
+		skip(fmt.Sprintf("cannot read the host record for %s, so brig login did not enroll this host: %s", d, err))
+		return false
+	case managed:
+		keptManaged()
+		return false
 	}
 	rec, err := hostlease.Enroll(ctx, hostDeps(), d, token)
 	switch {
 	case errors.Is(err, hostlease.ErrRevoked):
 		// A revoked enrollment leaves a marker, not a gap: with no record the
-		// next run would start as if this host were not enrolled.
-		if merr := hostlease.MarkRevoked(store, d.String(), time.Now()); merr != nil {
+		// next run would start as if this host were not enrolled. A managed
+		// record saved while the request was out is not this sign-in's to mark.
+		merr := hostlease.MarkSignInRevoked(store, d.String(), time.Now())
+		var kerr *hostlease.KindError
+		switch {
+		case errors.As(merr, &kerr):
+			keptManaged()
+			return false
+		case merr != nil:
 			fmt.Fprintf(out, "Cannot record the revocation for %s: %s\n", d, nofireauth.CleanLine(merr.Error()))
 		}
 		fmt.Fprintf(out, "%s revoked this machine's enrollment, so this host does not report to it. You are still signed in, but a run on this host will not start until it is restored. Ask an administrator of %s to restore it.\n", d, d)
-		return
+		return false
 	case errors.Is(err, hostlease.ErrContained):
 		// No marker: a release lifts the containment, and the deployment
 		// renewed the host key while refusing, so a new login is the way back.
 		fmt.Fprintf(out, "%s contained this host, so it was not enrolled. You are still signed in. An administrator of %s can release it; then run brig login %s again.\n", d, d, d)
-		return
+		return false
+	case errors.Is(err, hostlease.ErrKeyOff):
+		// No marker: nothing is revoked, and after a reinstate the next login
+		// enrolls the host with the new signing key it mints.
+		fmt.Fprintf(out, "%s turned this host's key off, so it was not enrolled. You are still signed in. Ask an owner or an administrator of %s to reinstate this host, then run brig login %s again.\n", d, d, d)
+		return false
 	case errors.Is(err, hostlease.ErrSignInInvalid):
 		skip(d.String() + " did not accept the new sign-in for host enrollment")
-		return
+		return false
 	case err != nil:
 		skip(err.Error())
-		return
+		return false
 	}
 	// The trust store the person accepted is kept with the record, so the agent
 	// can refuse to report when the environment's trust store is not this one.
@@ -105,12 +137,20 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 		rec.Contain = askContain(out, d)
 	}
 	if err := store.Save(rec); err != nil {
+		// brig host enroll saved a managed record since the check above.
+		var kerr *hostlease.KindError
+		if errors.As(err, &kerr) {
+			keptManaged()
+			return false
+		}
 		if errors.Is(err, hostlease.ErrSigningKeyChanged) {
+			// The record that stays pins the old key, so no new lease verifies
+			// against it and a run would be refused.
 			fmt.Fprintf(out, "The server's signing key changed, so the host record for %s was kept as it was. To trust the new key, run brig logout %s, then brig login %s.\n", d, d, d)
-			return
+			return false
 		}
 		skip("cannot keep the host record: " + err.Error())
-		return
+		return false
 	}
 	// An agent still running with the host key this enrollment replaced would
 	// be refused with it and write the stop marker after this login cleared
@@ -133,6 +173,7 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 		}
 	}
 	fmt.Fprintf(out, "Host %s now reports to %s.\n", nofireauth.CleanLine(rec.Host), d)
+	return true
 }
 
 // offersContain reports whether the enrollment answer offered contain or
@@ -170,20 +211,35 @@ func firstLease(ctx context.Context, rec hostlease.HostRecord, token string) (ho
 		return hostlease.Lease{}, false
 	}
 	var floors hostlease.Floors
+	var issued hostlease.FloorIssued
 	if dir, err := hostStateDir(); err == nil {
-		floors = hostlease.NewLeaseStore(dir).Floors(rec.Deployment)
+		ls := hostlease.NewLeaseStore(dir)
+		floors, issued = ls.Floors(rec.Deployment), ls.FloorIssued(rec.Deployment)
 	}
 	now := time.Now()
-	l, err = hostlease.VerifyLease(rec, l.Statement, l.Signature, l.KeyID, now, floors)
+	l, err = hostlease.VerifyLease(rec, l.Statement, l.Signature, l.KeyID, now, floors, issued)
 	if err != nil || l.Expired(now) {
 		return hostlease.Lease{}, false
 	}
 	return l, true
 }
 
-// agentStopWait is how long brig logout waits for a running reporting agent to
-// let go of its lock after the stop marker is written.
-const agentStopWait = 5 * time.Second
+// stopLoggedOut is the reason of the stop marker brig logout writes.
+const stopLoggedOut = "logged out"
+
+// clearLoggedOut removes a stop marker that brig logout wrote. It writes one
+// when it cannot read the host record, and a record that then turns out to be
+// a managed host's is not stopped by a logout. A marker with another reason
+// stays.
+func clearLoggedOut(d nofireauth.Deployment) {
+	dir, err := hostStateDir()
+	if err != nil {
+		return
+	}
+	if reason, stopped := hostlease.ReadStopMarker(dir, d.String()); stopped && reason == stopLoggedOut {
+		_ = hostlease.RemoveStopMarker(dir, d.String())
+	}
+}
 
 // stopAgent ends a running reporting agent for d: it writes the stop marker, so
 // no run starts one, and waits briefly for the lock to free. A marker that
@@ -194,11 +250,16 @@ func stopAgent(out io.Writer, d nofireauth.Deployment) {
 	if err != nil {
 		return
 	}
-	if err := hostlease.WriteStopMarker(dir, d.String(), "logged out", time.Now()); err != nil {
+	stopping, err := hostlease.StopAgent(dir, d.String(), stopLoggedOut)
+	reportStop(out, d, stopping, err)
+}
+
+// reportStop says what stopping the reporting agent for d left undone.
+func reportStop(out io.Writer, d nofireauth.Deployment, stopping bool, err error) {
+	switch {
+	case err != nil:
 		fmt.Fprintf(out, "Could not write the reporting stop marker for %s: %s\n", d, nofireauth.CleanLine(err.Error()))
-		return
-	}
-	if !hostlease.WaitForUnlock(dir, d.String(), agentStopWait) {
+	case stopping:
 		fmt.Fprintf(out, "The reporting agent for %s is still stopping; it will exit shortly.\n", d)
 	}
 }
@@ -212,21 +273,45 @@ func stopRunningAgent(d nofireauth.Deployment) {
 	if err != nil || !hostlease.LockHeld(dir, d.String()) {
 		return
 	}
-	if hostlease.WriteStopMarker(dir, d.String(), "enrolled again", time.Now()) == nil {
-		hostlease.WaitForUnlock(dir, d.String(), agentStopWait)
+	if hostlease.WriteStopMarker(dir, d.String(), hostlease.StopEnrolledAgain, time.Now()) == nil {
+		hostlease.WaitForUnlock(dir, d.String(), hostlease.AgentStopWait)
 	}
 }
 
-// forgetHost deletes the host record of d. A record that is not there is fine.
-func forgetHost(out io.Writer, d nofireauth.Deployment) {
-	if err := forgetLeases(d.String()); err != nil {
-		fmt.Fprintf(out, "Cannot remove the stored lease for %s: %s. Delete the files of its deployment from the host directory of brig's state directory yourself.\n", d, nofireauth.CleanLine(err.Error()))
-	}
-	store, err := openHostStore()
+// forgetHost stops the reporting agent of d, then deletes its stored lease and
+// its host record from store, the one the caller read the record from. A
+// record that is not there is fine. The store is not opened again: a remote
+// store can fail the second open, and that failure is not a record that is
+// gone.
+func forgetHost(out io.Writer, d nofireauth.Deployment, store hostlease.Store) {
+	dir, err := hostStateDir()
 	if err != nil {
-		return
+		dir = ""
 	}
-	if err := store.Delete(d.String()); err != nil && !errors.Is(err, hostlease.ErrNotFound) {
-		fmt.Fprintf(out, "Cannot remove the host record for %s from the keychain: %s. Delete the \"brig host\" item for it yourself.\n", d, nofireauth.CleanLine(err.Error()))
+	f := hostlease.Forget(dir, d.String(), stopLoggedOut, forgetLeases, func() error {
+		return store.Delete(d.String())
+	})
+	reportStop(out, d, f.Stopping, f.MarkerErr)
+	if f.LeasesErr != nil {
+		fmt.Fprintf(out, "Cannot remove the stored lease for %s: %s. Delete the files of its deployment from the host directory of brig's state directory yourself.\n", d, nofireauth.CleanLine(f.LeasesErr.Error()))
 	}
+	if f.RecordErr != nil {
+		fmt.Fprintf(out, "Cannot remove the host record for %s from the keychain: %s. Delete the \"brig host\" item for it yourself.\n", d, nofireauth.CleanLine(f.RecordErr.Error()))
+	}
+}
+
+// managedRecord reports whether store holds a managed host's record for d. A
+// record that is not there is not one. Any other error is returned, a damaged
+// record or a store that failed (see hostlease.StoreFailed): a record that
+// cannot be read may be a managed host's, and is not one to delete or enroll
+// over.
+func managedRecord(store hostlease.Store, d nofireauth.Deployment) (bool, error) {
+	rec, err := store.Load(d.String())
+	switch {
+	case errors.Is(err, hostlease.ErrNotFound):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	return rec.Managed, nil
 }

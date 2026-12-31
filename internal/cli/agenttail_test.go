@@ -103,8 +103,10 @@ func TestRunOnlyComesFromTheFlagTable(t *testing.T) {
 		if got, want := honorsRunLine("sh", f.long), !f.runOnly; got != want {
 			t.Errorf("honorsRunLine(sh, %s) = %v, but the row says runOnly=%v", f.long, got, f.runOnly)
 		}
-		if !honorsRunLine("run", f.long) {
-			t.Errorf("honorsRunLine(run, %s) = false; run reads every run-line flag", f.long)
+		// run reads every run-line flag but the ones marked shOnly, which
+		// it refuses by name.
+		if got, want := honorsRunLine("run", f.long), !f.shOnly; got != want {
+			t.Errorf("honorsRunLine(run, %s) = %v, but the row says shOnly=%v", f.long, got, f.shOnly)
 		}
 	}
 	if seen == 0 {

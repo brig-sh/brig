@@ -3,8 +3,8 @@
 #
 # script/smoke.sh drives brig against a stub runtime, and the stub runs on the
 # host. It shows what brig asked the runtime for. It cannot show what the
-# guest reaches, so these checks boot a real sandbox with hull or nerdctl and
-# ask from inside it.
+# guest reaches, so these checks boot a real sandbox with hull and ask from
+# inside it.
 #
 # Each check is one vm_check line at the bottom. A vm row in docs/claims.md
 # names the word after vm_check, and script/check-claims.sh resolves the row
@@ -680,7 +680,7 @@ STUB
 	ln -s "$(command -v dirname)" "$tmp/bin/dirname"
 	out="$(env -u BRIG_CLAIMS_VM PATH="$tmp/bin" "$BASH" script/claims-vm.sh 2>&1)"
 	status=$?
-	if [ "$status" = 0 ] && [ "$out" = "claims-vm: skipped, no runtime (hull or nerdctl) on PATH" ]; then
+	if [ "$status" = 0 ] && [ "$out" = "claims-vm: skipped, no runtime (hull) on PATH" ]; then
 		echo "self-test: ok   no runtime skips with exit 0"
 	else
 		echo "self-test: FAIL no runtime exited $status: $out"
@@ -709,7 +709,7 @@ if [ "${1:-}" = --self-test ]; then
 fi
 
 runtime=""
-for cand in hull nerdctl; do
+for cand in hull; do
 	if command -v "$cand" >/dev/null 2>&1; then
 		runtime="$cand"
 		break
@@ -717,10 +717,10 @@ for cand in hull nerdctl; do
 done
 if [ -z "$runtime" ]; then
 	if [ "${BRIG_CLAIMS_VM:-}" = require ]; then
-		echo "claims-vm: no runtime (hull or nerdctl) on PATH, and BRIG_CLAIMS_VM=require" >&2
+		echo "claims-vm: no runtime (hull) on PATH, and BRIG_CLAIMS_VM=require" >&2
 		exit 1
 	fi
-	echo "claims-vm: skipped, no runtime (hull or nerdctl) on PATH"
+	echo "claims-vm: skipped, no runtime (hull) on PATH"
 	exit 0
 fi
 

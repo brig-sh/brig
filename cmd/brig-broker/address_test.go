@@ -691,3 +691,79 @@ func TestAFailedDivertReleasesTheAddress(t *testing.T) {
 		t.Errorf("the address of a sandbox whose registration failed: %v", err)
 	}
 }
+
+// gcloud in a pod sends its Cloud Storage downloads and uploads to
+// https://brig.internal/download/storage/v1/…, without the route prefix, as it
+// does through a divert socket. On the address listener the broker serves
+// that path for the sandbox registered with the peer IP, on its gcp route and
+// with that route's token, and sends the real token upstream. The token of
+// another pod, or the request of another pod, reaches nothing.
+func TestNodeBrokerServesAnUnprefixedDownloadToTheRegisteredPod(t *testing.T) {
+	local := &net.TCPAddr{IP: net.ParseIP("127.0.0.2")}
+	probe, err := net.ListenTCP("tcp", local)
+	if err != nil {
+		t.Skipf("127.0.0.2 cannot be bound on this host: %v", err)
+	}
+	_ = probe.Close()
+	u := newUpstream(t)
+	cfg := nodeConfig(t, io.Discard)
+	cfg.secretDir = filesDir(t, map[string][]byte{"gcp": []byte(fakeGCPRaw)})
+	r := startBrokerWith(t, cfg, u)
+	addedA, err := r.client.Add(nodeSandbox("brig-a", "127.0.0.1", gcpBrokerRoute()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	addedB, err := r.client.Add(nodeSandbox("brig-b", "127.0.0.2", gcpBrokerRoute()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenA, tokenB := r.mint(t, "brig-a", "gcp"), r.mint(t, "brig-b", "gcp")
+	podA := nodeClient(listenAddr(r), caPool(t, addedA), nil)
+	podB := nodeClient(listenAddr(r), caPool(t, addedB), local)
+	get := func(c *http.Client, token string) int {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet,
+			"https://"+injector.BrigInternal+"/download/storage/v1/b/bkt/o/dir%2Ffile?alt=media", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := get(podA, tokenB); code != http.StatusUnauthorized {
+		t.Errorf("pod a with the token of b got %d, want 401", code)
+	}
+	if code := get(podB, tokenA); code != http.StatusUnauthorized {
+		t.Errorf("pod b with the token of a got %d, want 401", code)
+	}
+	if n := len(u.requests()); n != 0 {
+		t.Fatalf("the upstream saw %d requests before any was allowed", n)
+	}
+	if code := get(podA, tokenA); code != http.StatusOK {
+		t.Errorf("pod a with its own token got %d, want 200", code)
+	}
+	if code := get(podB, tokenB); code != http.StatusOK {
+		t.Errorf("pod b with its own token got %d, want 200", code)
+	}
+	for _, id := range []string{"brig-a", "brig-b"} {
+		if lines := auditWith(t, r.dir, "status=200", "sandbox="+id, "route=gcp",
+			"path=/storage/download/storage/v1/b/bkt/o/dir/file", "arrived="+id); len(lines) != 1 {
+			t.Errorf("%s: %d audit lines for its download, want 1", id, len(lines))
+		}
+	}
+	seen := u.requests()
+	if len(seen) != 2 {
+		t.Fatalf("the upstream saw %d requests, want 2", len(seen))
+	}
+	for _, h := range seen {
+		if got := h.Get("Authorization"); got != "Bearer "+fakeGCPRaw {
+			t.Errorf("upstream Authorization %q, want the real token", got)
+		}
+	}
+}

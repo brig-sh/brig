@@ -156,7 +156,9 @@ func (m *gcpMinter) report() []string {
 func (s *server) checkMints(ctx context.Context, sb broker.Sandbox) error {
 	wl := secret.Workload{Sandbox: sb.ID, Profile: sb.Profile}
 	for _, rt := range sb.Routes {
-		if len(rt.Route.Services) == 0 || rt.Route.Credential == nil {
+		// A granted credential is a token sent as it is, never a pointer, and
+		// there is no secret to read for it.
+		if len(rt.Route.Services) == 0 || rt.Route.Credential == nil || rt.Route.Credential.Granted() {
 			continue
 		}
 		name := rt.Route.Name

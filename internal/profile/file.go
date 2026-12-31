@@ -189,6 +189,12 @@ func (p Profile) Validate() error {
 	if err := p.validateBindings(); err != nil {
 		return err
 	}
+	if err := ValidatePlugins(p.Plugins); err != nil {
+		return fmt.Errorf("plugins: %w", err)
+	}
+	if len(p.Plugins) > 0 && p.PluginInstall == "" {
+		return fmt.Errorf("plugins needs pluginInstall")
+	}
 	if p.Mem <= 0 || p.CPUs <= 0 {
 		return fmt.Errorf("mem and cpus must be greater than zero")
 	}
@@ -230,7 +236,7 @@ func (p Profile) Validate() error {
 			return fmt.Errorf("kind: gui has no agent to hook an egress rule into, so it cannot list policy: %s", p.Policy[0])
 		}
 	}
-	return nil
+	return p.validateUlimits()
 }
 
 func safeName(s string) bool {

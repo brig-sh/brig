@@ -95,7 +95,7 @@ func (e *env) grantLease(t *testing.T, caps []string) {
 		t.Fatal(err)
 	}
 	sig := e.signer.Sign(b)
-	l, err := hostlease.VerifyLease(e.rec, b, sig, e.rec.SigningKeyID, testNow, nil)
+	l, err := hostlease.VerifyLease(e.rec, b, sig, e.rec.SigningKeyID, testNow, nil, nil)
 	if err != nil {
 		t.Fatalf("the test lease did not verify: %v", err)
 	}

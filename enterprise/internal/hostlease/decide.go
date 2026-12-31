@@ -43,8 +43,10 @@ type Input struct {
 	FetchErr error
 	// Stored is the last lease this host accepted from the deployment, or nil.
 	Stored *Signed
-	// Floors are the head_seq floors of the deployment.
-	Floors Floors
+	// Floors are the head_seq floors of the deployment, and FloorIssued the
+	// issued_at kept beside each.
+	Floors      Floors
+	FloorIssued FloorIssued
 	// CurrentMachineID is the machine id read now, or "" when it could not be
 	// read, in which case only the lease's own machine check applies.
 	CurrentMachineID string
@@ -71,6 +73,23 @@ type Decision struct {
 	Verbose string
 	// Refusal is the message for the person when Outcome is Refused.
 	Refusal string
+
+	// record is the host record the decision read, set by PolicySource with
+	// Deployment. A boot verifies the kept lease against it again before it
+	// swaps a relaxation in.
+	record *HostRecord
+}
+
+// Contain is the person's answer in the host record the decision read (see
+// HostRecord.Contain), or "" for a decision made from no record. The decision
+// carries it so that a caller after PolicySource does not read the keychain a
+// second time: a locked one can hold each read for KeychainWait, and a record
+// replaced in between would pair one enrollment's lease with another's consent.
+func (d Decision) Contain() string {
+	if d.record == nil {
+		return ""
+	}
+	return d.record.Contain
 }
 
 // Decide is the decision at the start of a run. It reads no clock, disk or
@@ -115,7 +134,7 @@ func Decide(in Input) Decision {
 
 	switch err := in.FetchErr; {
 	case err == nil:
-		l, verr := VerifyLease(rec, in.Fetched.Statement, in.Fetched.Signature, in.Fetched.KeyID, in.Now, in.Floors)
+		l, verr := VerifyLease(rec, in.Fetched.Statement, in.Fetched.Signature, in.Fetched.KeyID, in.Now, in.Floors, in.FloorIssued)
 		if verr != nil {
 			if errors.Is(verr, ErrOlderLease) {
 				return refuse("%s sent a lease older than one this host already accepted, so this run did not start. Ask an administrator of %s", rec.Deployment, rec.Deployment)
@@ -136,6 +155,10 @@ func Decide(in Input) Decision {
 		// Not the revoked text: a containment is lifted by a release, and the
 		// person should know whom to ask.
 		return refuse("%s contained this host, so this run did not start. An administrator of %s can release it", rec.Deployment, rec.Deployment)
+	case errors.Is(err, ErrKeyOff):
+		// Not the revoked text either: a revoke is final, while a host whose
+		// key is off comes back after a reinstate and a new login.
+		return refuse("%s turned this host's key off, so this run did not start. Ask an owner or an administrator of %s to reinstate this host, then run `brig login %s` again", rec.Deployment, rec.Deployment, rec.Deployment)
 	case errors.Is(err, ErrSignInInvalid):
 		return refuse("%s no longer accepts your sign-in, so this run did not start. Run `brig login %s` again", rec.Deployment, rec.Deployment)
 	case errors.Is(err, ErrPolicyRevoked):
@@ -151,7 +174,7 @@ func Decide(in Input) Decision {
 		why = "your sign-in could not be used (run `brig login`)"
 	}
 	if in.Stored != nil {
-		l, verr := VerifyLease(rec, in.Stored.Statement, in.Stored.Signature, in.Stored.KeyID, in.Now, in.Floors)
+		l, verr := VerifyLease(rec, in.Stored.Statement, in.Stored.Signature, in.Stored.KeyID, in.Now, in.Floors, in.FloorIssued)
 		if verr == nil {
 			if l.Expired(in.Now) {
 				return refuse("%s", expiredRefusal(rec.Deployment, l, in.FetchErr))

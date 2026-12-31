@@ -152,6 +152,43 @@ func TestAHiddenCommandIsRunButNotListed(t *testing.T) {
 	}
 }
 
+// A hidden command that stands in for a verb every build has may replace that
+// verb's help: brig <verb> --help, -h and brig help <verb> answer before the
+// command runs, so without it they print the core's text and never say what
+// the build added.
+func TestAHiddenCommandStandingInForACoreVerbReplacesItsHelp(t *testing.T) {
+	const text = "brig policy -- and what this build adds\n"
+	registerForTest(t, Options{Commands: []Command{{
+		Verb:   "policy",
+		Usage:  text,
+		Hidden: true,
+		Run:    func(io.Writer, []string) error { return nil },
+	}}})
+	for _, args := range [][]string{{"policy", "--help"}, {"policy", "-h"}, {"help", "policy"}} {
+		out, err := captureStdout(t, func() error { return run(args) })
+		if err != nil || out != text {
+			t.Errorf("brig %s: %q, %v, want the build's text", strings.Join(args, " "), out, err)
+		}
+	}
+}
+
+// A build that stands in for brig policy gets the core's completion of it to
+// offer, names only.
+func TestCompletePolicyIsTheCoresCompletion(t *testing.T) {
+	got := CompletePolicy(nil, "")
+	for _, want := range []string{"attach", "check", "create", "edit", "ls", "render-cilium", "rm", "show"} {
+		if !slices.Contains(got, want) {
+			t.Errorf("CompletePolicy(nil, \"\") = %v, want %s", got, want)
+		}
+	}
+	if got := CompletePolicy([]string{"show"}, "--"); !slices.Contains(got, "--json") {
+		t.Errorf("CompletePolicy(show, --) = %v, want --json", got)
+	}
+	if got := CompletePolicy([]string{"render-cilium"}, ""); got != nil {
+		t.Errorf("CompletePolicy(render-cilium, \"\") = %v, want nothing where the core completes a path", got)
+	}
+}
+
 // The added verbs' lines go above a line of usage, so that line must stay.
 func TestUsageHasTheAnchorForAddedVerbs(t *testing.T) {
 	if !strings.Contains(usage, "\n"+usageAnchor) {

@@ -384,9 +384,11 @@ func (k keychain) Read(name string) ([]byte, error) {
 			// Reachable for an item something other than brig put in the
 			// namespace. Without the name and the "brig's encoding" part,
 			// the caller gets a byte offset into a string they never
-			// supplied.
-			return nil, fmt.Errorf("the value stored for %q is not in brig's encoding, so brig did not write it: %w",
-				name, err)
+			// supplied. It is damaged, not a store that failed: the
+			// keychain answered, and replacing or deleting the item is how
+			// it is cleared.
+			return nil, fmt.Errorf("the value stored for %q is not in brig's encoding, so brig did not write it: %w: %v",
+				name, ErrDamaged, err)
 		}
 		return value, nil
 	}

@@ -1,12 +1,12 @@
 package wrap
 
 import (
-	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
+	"github.com/brig-sh/brig/internal/egress"
 	"github.com/brig-sh/brig/internal/injector"
 	"github.com/brig-sh/brig/internal/runtime"
 )
@@ -86,14 +86,19 @@ func (c *Config) runtimeEgress() runtime.Egress {
 // A link-local address gets none. Its divert names the address and learns
 // nothing from DNS, and an allow would cover every port of it, in the range
 // the cloud metadata service lives in.
+//
+// egress.DivertAllow derives each rule. These rules hold for the policy a
+// sandbox boots with. A swap does not carry them, and hull's gateway does not
+// add them (see runtime.EgressSwapper).
 func allowDiverted(allow []runtime.Rule, d runtime.Divert) []runtime.Rule {
 	for _, r := range d.Routes {
-		rule := runtime.Rule{Host: r.Host}
-		if a, err := netip.ParseAddr(r.Host); err == nil {
-			if a.IsLinkLocalUnicast() {
-				continue
-			}
-			rule = runtime.Rule{CIDR: netip.PrefixFrom(a, a.BitLen()).String()}
+		name, cidr, ok := egress.DivertAllow(r.Host)
+		if !ok {
+			continue
+		}
+		rule := runtime.Rule{Host: name}
+		if cidr.IsValid() {
+			rule = runtime.Rule{CIDR: cidr.String()}
 		}
 		if !slices.Contains(allow, rule) {
 			allow = append(allow, rule)

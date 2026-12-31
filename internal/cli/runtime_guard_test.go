@@ -10,7 +10,7 @@ import (
 )
 
 // emptyPath points PATH at a directory with no runtime in it, so LookPath finds
-// neither hull nor nerdctl and DetectFor returns the not-found sentinel. This
+// no hull and DetectFor returns the not-found sentinel. This
 // is the only detection failure info and ls are allowed to paper over.
 func emptyPath(t *testing.T) {
 	t.Helper()
@@ -30,7 +30,7 @@ func TestLsSurfacesUnknownRuntime(t *testing.T) {
 	if err == nil {
 		t.Fatal("brig ls with an unknown BRIG_RUNTIME was accepted")
 	}
-	if want := `unknown BRIG_RUNTIME "podman" (want hull or nerdctl)`; !strings.Contains(err.Error(), want) {
+	if want := `unknown BRIG_RUNTIME "podman" (want hull)`; !strings.Contains(err.Error(), want) {
 		t.Errorf("ls error = %v, want it to name the bad value: %q", err, want)
 	}
 }
@@ -102,7 +102,7 @@ func TestInfoSurfacesUnknownRuntime(t *testing.T) {
 	if err == nil {
 		t.Fatal("brig info with an unknown BRIG_RUNTIME was accepted")
 	}
-	if want := `unknown BRIG_RUNTIME "podman" (want hull or nerdctl)`; !strings.Contains(err.Error(), want) {
+	if want := `unknown BRIG_RUNTIME "podman" (want hull)`; !strings.Contains(err.Error(), want) {
 		t.Errorf("info error = %v, want it to name the bad value: %q", err, want)
 	}
 }

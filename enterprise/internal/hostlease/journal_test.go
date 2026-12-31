@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/brig-sh/brig/internal/wrap"
@@ -91,7 +92,8 @@ func TestAppendJournal(t *testing.T) {
 	if len(lines) != 3 || lines[0]["sandbox"] != "one" || lines[2]["sandbox"] != "three" {
 		t.Fatalf("lines = %v", lines)
 	}
-	// Every field of the format is on every line, in this order.
+	// Every field of the format is on every line, in this order, but
+	// relaxation_id, which only a run with a relaxation in force has.
 	blob, _ := os.ReadFile(filepath.Join(state, "host", "runs.jsonl"))
 	first := strings.SplitN(string(blob), "\n", 2)[0]
 	want := `{"v":1,"started_at":"2026-11-29T12:00:00Z","sandbox":"one","ref":"","image_digest":"","policy_scope":"","policy_revision":"","lease_state":"none","lease_expires_at":""}`
@@ -349,5 +351,59 @@ func TestScanLinesResumesAfterTheLastCompleteLine(t *testing.T) {
 	}
 	if _, err := ScanLines(path, 100, func([]byte) bool { return true }); !errors.Is(err, ErrJournalCut) {
 		t.Errorf("a scan past the end: %v, want ErrJournalCut", err)
+	}
+}
+
+// A read that fails partway is an error, with the lines before it passed on
+// and the offset after the last of them, so a caller can tell it from the end
+// of the journal and a later scan can go on from there.
+func TestScanReaderReturnsAReadErrorPartway(t *testing.T) {
+	broken := errors.New("input/output error")
+	for name, before := range map[string]string{"between lines": "a\nb\n", "inside a line": "a\nb\npart"} {
+		t.Run(name, func(t *testing.T) {
+			var got []string
+			next, err := ScanReader(io.MultiReader(strings.NewReader(before), iotest.ErrReader(broken)), 0,
+				func(l []byte) bool { got = append(got, string(l)); return true })
+			if !errors.Is(err, broken) || strings.Join(got, ",") != "a,b" || next != 4 {
+				t.Errorf("lines %q, next %d, err %v; want a,b and 4 with the read error", got, next, err)
+			}
+		})
+	}
+}
+
+// A line appended after one that was cut short is on a line of its own, so a
+// scan reads it, and what was there before it is untouched. An append to a
+// journal that is missing, empty or whole adds no blank line.
+func TestAppendLineAfterACutLine(t *testing.T) {
+	for name, tc := range map[string]struct {
+		before string
+		absent bool
+		want   string
+	}{
+		"missing":         {"", true, "{}\n"},
+		"empty":           {"", false, "{}\n"},
+		"whole":           {"a\n", false, "a\n{}\n"},
+		"cut short":       {"a\n{\"v\":", false, "a\n{\"v\":\n{}\n"},
+		"cut, first line": {"{", false, "{\n{}\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "j.jsonl")
+			if !tc.absent {
+				if err := os.WriteFile(path, []byte(tc.before), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			line := []byte("{}")
+			if err := AppendLine(path, line); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := os.ReadFile(path); string(got) != tc.want {
+				t.Errorf("journal = %q, want %q", got, tc.want)
+			}
+			last := ""
+			if _, err := ScanLines(path, 0, func(l []byte) bool { last = string(l); return true }); err != nil || last != "{}" {
+				t.Errorf("the last line reads as %q, %v; want {}", last, err)
+			}
+		})
 	}
 }

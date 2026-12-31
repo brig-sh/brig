@@ -134,6 +134,11 @@ func (r *Route) validate(expanded bool) error {
 			return fmt.Errorf("credential.secretRef.name is required")
 		}
 	} else {
+		// Ahead of the lifecycle check, so a grant beside a lifecycle is
+		// refused as a grant and the sentence names both fields.
+		if err := r.validateGrant(); err != nil {
+			return err
+		}
 		if r.Credential.Lifecycle != "" && !r.lifecycleFromPreset {
 			return fmt.Errorf("credential.lifecycle is set by a preset, and a policy does not name it")
 		}
@@ -203,6 +208,10 @@ func (r *Route) validatePassthrough() error {
 		return fmt.Errorf("passthrough takes preset %s or %s, or none, not %s",
 			PresetAnthropicAPIKey, PresetClaudeCode, r.Preset)
 	}
+	if r.Credential.Granted() {
+		return fmt.Errorf("credential.grant cannot be set on a passthrough route: the guest sends its own " +
+			"credential, and the broker holds none that a grant could stand for")
+	}
 	if r.Credential != nil {
 		return fmt.Errorf("a passthrough route takes no credential; the guest sends its own")
 	}
@@ -224,6 +233,39 @@ func (r *Route) validatePassthrough() error {
 		if r.Guest.Git != nil {
 			return fmt.Errorf("a passthrough route takes no guest.git; git would send a session token, not its own credential")
 		}
+	}
+	return nil
+}
+
+// validateGrant refuses credential.grant where a granted credential cannot
+// work. A grant is one value that the broker sends as it is, and it reads
+// nothing from the store for it. A route that vends makes keys from a pointer
+// document through the host's aws CLI. A route with inject.tls reads its
+// certificate or its CA from the store, and its upstream connections belong
+// to the certificate, not to the grant that would have to close them. A
+// preset with a credential lifecycle is refused where the preset is known,
+// in the expansion (internal/policy). What stands beside the grant on the
+// credential itself is refused first, so a grant beside a lifecycle is
+// refused as a grant, and not as a lifecycle that a policy named.
+func (r *Route) validateGrant() error {
+	if !r.Credential.Granted() {
+		return nil
+	}
+	if err := r.Credential.validateGrant(); err != nil {
+		return err
+	}
+	switch {
+	case r.Vends():
+		return fmt.Errorf("credential.grant cannot be set on the %s preset: the route vends keys that the "+
+			"host's aws CLI makes from a pointer document in the store, and a granted credential is one value "+
+			"sent as it is", r.Preset)
+	case r.Inject != nil && r.Inject.TLS != nil && r.Inject.CertificateOnly():
+		return fmt.Errorf("credential.grant cannot be set on a route that presents only a client certificate: " +
+			"inject.tls.clientCertificate is the route's identity, and no header or basicAuth carries a " +
+			"granted credential")
+	case r.Inject != nil && r.Inject.TLS != nil:
+		return fmt.Errorf("credential.grant cannot be set on a route with inject.tls: the certificate and the " +
+			"CA are secrets of the store, and a route with a granted credential reads none")
 	}
 	return nil
 }
@@ -314,6 +356,9 @@ func checkOrigin(origin string) error {
 }
 
 func (c *CredentialRef) validate() error {
+	if c.Grant != "" {
+		return c.validateGrant()
+	}
 	if c.SecretRef.Name == "" {
 		return fmt.Errorf("credential.secretRef.name is required")
 	}
@@ -327,6 +372,27 @@ func (c *CredentialRef) validate() error {
 	case "", LifecycleAnthropicOAuth:
 	default:
 		return fmt.Errorf("credential.lifecycle %q is not %q", c.Lifecycle, LifecycleAnthropicOAuth)
+	}
+	return nil
+}
+
+// validateGrant checks a credential that is granted at run time. It names no
+// secret, so nothing that reads one stands beside it: a field is read from a
+// document in the store, and a lifecycle refreshes a pair and writes it back
+// there. Each refusal names credential.grant and the field beside it.
+func (c *CredentialRef) validateGrant() error {
+	switch {
+	case c.Grant != GrantRequired:
+		return fmt.Errorf("credential.grant %q is not %q, its only value", c.Grant, GrantRequired)
+	case c.SecretRef.Name != "":
+		return fmt.Errorf("credential.grant cannot be set beside credential.secretRef: a granted credential " +
+			"is placed with the broker at run time and names no secret; remove one of the two")
+	case c.Field != "":
+		return fmt.Errorf("credential.grant cannot be set beside credential.field: a granted credential is " +
+			"one value sent as it is, not a document with fields")
+	case c.Lifecycle != "":
+		return fmt.Errorf("credential.grant cannot be set beside credential.lifecycle: the broker refreshes " +
+			"nothing it was granted, and whoever placed the grant replaces it")
 	}
 	return nil
 }
@@ -514,6 +580,11 @@ func (g *Guest) validate(complete bool, preset Preset, mode RouteMode) error {
 		if preset == PresetGCP && name == GCPCACertsVar {
 			return fmt.Errorf("guest.env %s: brig writes the gcloud CA variable itself", name)
 		}
+		// And the token file variable, beside the file it names. One written
+		// here would point gcloud at a file brig did not write.
+		if preset == PresetGCP && name == GCPTokenFileVar {
+			return fmt.Errorf("guest.env %s: brig writes the gcloud token file variable itself", name)
+		}
 		switch value {
 		case PlaceholderRouteURL, PlaceholderSessionToken:
 		case PlaceholderRouteRegion:
@@ -556,17 +627,37 @@ func (a *RequestAllow) validate(preset Preset) error {
 			return fmt.Errorf("request.allow.%s is empty; list at least one, or leave the key out", l.field)
 		}
 	}
-	if len(a.Methods) == 0 && len(a.Paths) == 0 && len(a.Repos) == 0 && a.GraphQL == nil {
+	if a.Rules != nil && len(a.Rules) == 0 {
+		return fmt.Errorf("request.allow.rules is empty; list at least one, or leave the key out")
+	}
+	if len(a.Methods) == 0 && len(a.Paths) == 0 && len(a.Rules) == 0 && len(a.Repos) == 0 && a.GraphQL == nil {
 		return fmt.Errorf("request.allow lists nothing; leave it out to allow every request")
 	}
-	for _, m := range a.Methods {
-		if m == "" || strings.ToUpper(m) != m || !isToken(m) {
-			return fmt.Errorf("request.allow.methods %q is not an HTTP method in upper case", m)
-		}
+	// Methods beside rules would read as a default for each rule to one
+	// reader and as a further list every request must match to another.
+	if len(a.Rules) > 0 && (a.Methods != nil || a.Paths != nil) {
+		return fmt.Errorf("request.allow sets rules and methods or paths; move methods and paths into the rules")
 	}
-	for _, p := range a.Paths {
-		if !strings.HasPrefix(p, "/") || strings.IndexFunc(p, unicode.IsSpace) >= 0 {
-			return fmt.Errorf("request.allow.paths %q does not start with / or holds a space", p)
+	if err := validateMethodsPaths("request.allow", a.Methods, a.Paths); err != nil {
+		return err
+	}
+	for i, rule := range a.Rules {
+		field := fmt.Sprintf("request.allow.rules[%d]", i)
+		for _, l := range []struct {
+			field string
+			list  []string
+		}{{"methods", rule.Methods}, {"paths", rule.Paths}} {
+			if l.list != nil && len(l.list) == 0 {
+				return fmt.Errorf("%s.%s is empty; list at least one, or leave the key out", field, l.field)
+			}
+		}
+		// A rule with no list would match every request, and so open every
+		// other rule's paths to every method.
+		if len(rule.Methods) == 0 && len(rule.Paths) == 0 {
+			return fmt.Errorf("%s lists no methods and no paths; list at least one", field)
+		}
+		if err := validateMethodsPaths(field, rule.Methods, rule.Paths); err != nil {
+			return err
 		}
 	}
 	if len(a.Repos) > 0 && preset != PresetGitHubToken {
@@ -615,6 +706,22 @@ func (a *RequestAllow) validate(preset Preset) error {
 					return fmt.Errorf("request.allow.graphql.queries %q bypasses repos; with repos, list only repository and rateLimit", f)
 				}
 			}
+		}
+	}
+	return nil
+}
+
+// validateMethodsPaths checks the methods and paths of field, a request.allow
+// or one of its rules.
+func validateMethodsPaths(field string, methods, paths []string) error {
+	for _, m := range methods {
+		if m == "" || strings.ToUpper(m) != m || !isToken(m) {
+			return fmt.Errorf("%s.methods %q is not an HTTP method in upper case", field, m)
+		}
+	}
+	for _, p := range paths {
+		if !strings.HasPrefix(p, "/") || strings.IndexFunc(p, unicode.IsSpace) >= 0 {
+			return fmt.Errorf("%s.paths %q does not start with / or holds a space", field, p)
 		}
 	}
 	return nil

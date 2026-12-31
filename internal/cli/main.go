@@ -2,12 +2,11 @@
 // cmd/brig is only a main that calls Main, so that another build of brig can
 // link the same command line.
 //
-// The sandbox is a microVM on macOS and a container on Linux, and brig is
-// neither: it resolves your credentials on the host, forwards them in per
-// exec, mounts a workspace as the agent's home, verifies the guest image, and
-// delegates every mechanical operation to hull or nerdctl underneath. The
-// product logic lives in internal/wrap and is shared by both, so the two
-// operating systems cannot drift apart.
+// The sandbox is a microVM, and brig is not: it resolves your credentials on
+// the host, forwards them in per exec, mounts a workspace as the agent's home,
+// verifies the guest image, and delegates every mechanical operation to hull
+// underneath, on macOS and on Linux. The product logic lives in internal/wrap
+// and is shared by both, so the two operating systems cannot drift apart.
 package cli
 
 import (
@@ -19,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -26,7 +26,6 @@ import (
 	"syscall"
 
 	"github.com/brig-sh/brig/internal/creds"
-	"github.com/brig-sh/brig/internal/egress"
 	"github.com/brig-sh/brig/internal/notice"
 	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/runtime"
@@ -91,6 +90,9 @@ usage:
   brig broker revoke|reinstate <sandbox>         revoke a sandbox's broker
                                                  access until it is reinstated
   brig broker revoked                            list the revoked sandboxes
+  brig broker grant|ungrant <sandbox>            place a credential with the
+                                                 broker for one route or MCP
+                                                 server, or revoke it
   brig telemetry status|on|off                   report what is counted, or
                                                  turn the counting on or off
   brig target ls [-f PATH]                       the targets of this repository's
@@ -142,6 +144,15 @@ flags (before the agent's own arguments; -- ends brig's parsing):
       --network MODE     shared, isolated or offline (or BRIG_NETWORK)
       --offline          shorthand for --network offline: the agent runs, the
                          workspace is there, nothing leaves
+      --tty              run the command on a guest terminal, even when brig's
+                         stdin or stdout is a pipe
+      --no-tty           run the command on plain pipes, even at a terminal:
+                         stdout and stderr stay apart and bytes are unchanged
+      --user USER        with sh: run the command as this guest user, a name
+                         or a number, optionally USER:GROUP
+      --workdir DIR      with sh: run the command in this guest directory
+      --pass-env NAME    with sh: give the command this variable of brig's own
+                         environment; repeatable. A name, never NAME=value
       --isolation MODE   microvm: refuse the run unless brig can show the guest
                          gets a kernel of its own. No variable sets it, so
                          none can weaken it
@@ -184,10 +195,7 @@ settings (BRIG_<AGENT>_<KEY> wins over BRIG_<KEY>; docs/cli.md has them all):
   BRIG_GIT_CONFIG      1 to write the guest git-over-HTTPS files
   BRIG_VERIFY          warn (default) | require | off: guest image signature
   BRIG_PROFILE_DIR     where your own profiles live
-  BRIG_RUNTIME         hull | nerdctl
-  BRIG_CONTAINERD_RUNTIME
-                       Linux: the containerd shim, io.containerd.urunc.v2
-                       (default). Another shim can give up the microVM
+  BRIG_RUNTIME         hull
 `
 
 // Options are what one build of brig adds to the command line every build
@@ -207,14 +215,13 @@ type Options struct {
 	// function may return ErrRelayDeclined before it runs anything.
 	// Brig Community sets none.
 	Attach func(AttachedRun) func(argv, env []string) (int, error)
-	// PolicySource, when set, supplies the policies of each run that starts
-	// a sandbox: brig run and brig sh, with a profile or with --target. It
-	// is called once per run, before the sandbox boots or is reused, and
-	// the set it returns replaces the policies the profile, the attachments
-	// and the Brigfile name; the two are never merged. A nil set leaves
-	// them as they are, and an error stops the run. See wrap.PolicySource.
-	// brig plan, info and the other verbs do not call it. Brig Community
-	// sets none.
+	// PolicySource, when set, supplies policies for each run that starts a
+	// sandbox: brig run, brig sh and brig exec, with a profile or with
+	// --target. It is called once per run, before the sandbox boots or is
+	// reused. wrap.PolicySource says what the set it returns owns and what
+	// of the run's own policies stays. A nil set leaves them as they are,
+	// and an error stops the run. brig plan, info and the other verbs do
+	// not call it. Brig Community sets none.
 	PolicySource wrap.PolicySource
 	// MCPCredential, when set, supplies the credential of a run's preset MCP
 	// servers. brig run, sh and exec, with a profile or with --target, call
@@ -253,7 +260,11 @@ type Command struct {
 	Uncounted bool
 	// Hidden keeps the command out of brig help and completion, and gives it
 	// no brig help <verb> text; dispatch still runs it. It is for a command
-	// that another program runs, which a person has no reason to type.
+	// that another program runs, which a person has no reason to type. A
+	// hidden command whose verb is one every build has, which a build adds
+	// to stand in for that verb, may set Usage to replace the verb's text:
+	// without it, brig <verb> --help and brig help <verb> answer with the
+	// core's text before the command runs, and never say what it added.
 	Hidden bool
 }
 
@@ -304,6 +315,9 @@ func register(o Options) {
 	for _, c := range o.Commands {
 		commands[c.Verb] = c
 		if c.Hidden {
+			if _, core := verbUsages[c.Verb]; core && c.Usage != "" {
+				verbUsages[c.Verb] = c.Usage
+			}
 			continue
 		}
 		verbs = append(verbs, c.Verb)
@@ -331,12 +345,6 @@ func enterpriseOnlyf(verb string) error {
 // Main runs brig on os.Args with what o adds, and exits the process.
 func Main(o Options) {
 	register(o)
-	// The egress resolver brig starts for a sandbox under a policy on Linux.
-	// It reads no profile and no state, and runs inside a network namespace
-	// brig entered for it, so it is handled before anything else.
-	if len(os.Args) > 1 && os.Args[1] == egress.Verb {
-		os.Exit(egress.Main(os.Args[2:], os.Stderr))
-	}
 	defer func() {
 		if r := recover(); r != nil {
 			handlePanic(r)
@@ -489,6 +497,14 @@ func dispatch(args []string) error {
 	// from: a directory brig no longer reads is refused rather than replaced
 	// with the built-ins in silence.
 	if err := profile.RemovedDirSetting(); err != nil {
+		return err
+	}
+	// A setting of the runtime brig no longer drives is refused the same way,
+	// before anything boots, rather than left unread.
+	if err := runtime.RemovedSettings(); err != nil {
+		// A --json run or sh still ends in a Run object, as one refused for
+		// BRIG_RUNTIME does.
+		startJSONRun(verb, rest)
 		return err
 	}
 	// Profiles are read before anything looks a name up, so a file can stand
@@ -662,11 +678,7 @@ func dispatch(args []string) error {
 	// with the resolved ref once parse has one. Without this a typo in the ref
 	// left stdout empty under --json, and a script's rule that the last line
 	// of stdout is brig's held for every refusal but that one.
-	if verb == "run" || verb == "sh" {
-		if wantJSON, operand := peekRunLine(rest); globalJSON || wantJSON {
-			jsonRun = &jsonRunContext{ref: operand}
-		}
-	}
+	startJSONRun(verb, rest)
 	// plan, stop and rm --target name a target with the flag, so a bare word
 	// on the line is a second answer to the same question. Refused before
 	// parse, which would read the word as a ref and refuse it as one.
@@ -715,6 +727,9 @@ func dispatch(args []string) error {
 	if opts.all && verb != "network unpublish" {
 		return usagef("--all goes with `brig network unpublish`, not `brig %s`", verb)
 	}
+	if err := refuseExecFlags(verb, opts); err != nil {
+		return err
+	}
 	// --no-project is run's, like the positional it answers, and plan's, which
 	// previews that run. Elsewhere it is a flag that does nothing, which is
 	// worse than one that is refused.
@@ -751,8 +766,13 @@ func dispatch(args []string) error {
 		return runTarget(opts, tail, wantJSON)
 	}
 	if opts.targetGiven {
-		if verb == "plan" {
+		switch verb {
+		case "plan":
 			return planTarget(opts, wantJSON)
+		case "sh", "exec":
+			return shTarget(verb, opts, tail, wantJSON)
+		case "info":
+			return infoTarget(opts, wantJSON)
 		}
 		return projectLifecycle(verb, opts, rmDryRun, rmForget)
 	}
@@ -762,11 +782,30 @@ func dispatch(args []string) error {
 			return fmt.Errorf("%s needs a profile, for example `brig %s claude`. "+
 				"`brig agent ls` lists them", verb, verb)
 		}
+		// rm reaches a sandbox whose profile is not loaded through the
+		// session that recorded it. See removeUnloaded and forgetUnloaded.
+		if verb == "rm" {
+			label := session.Slug(opts.load.Name)
+			ref := session.Ref{Agent: profileName, Label: label}.String()
+			unloaded := removeUnloaded
+			if rmForget {
+				unloaded = forgetUnloaded
+			}
+			if handled, err := unloaded(ref, rmDryRun); handled {
+				return err
+			}
+		}
 		return notFoundf("unknown profile %q. `brig agent ls` lists them", profileName)
 	}
 	telemetry.SetAgent(t.Name, profile.Embedded(t.Name))
 	if verb == "run" && !wantJSON {
 		brigfileHint(opts.load.Project)
+	}
+	// A graphical profile hands the console to its app, and brig runs no
+	// command of the reader's there, so the terminal flags decide nothing.
+	if verb == "run" && t.IsGUI() && opts.ttyMode != wrap.TTYAuto {
+		return usagef("%s decides the terminal of a command, and %s runs in its own window: drop the flag",
+			ttyFlagName(opts.ttyMode), t.Name)
 	}
 	// sh, and run on a shell profile, hand their words to the login shell.
 	// Read them before anything boots, so a -c missing its script is a usage
@@ -793,7 +832,8 @@ func dispatch(args []string) error {
 		// person most likely to run it is the one whose runtime is not on PATH.
 		// So it carries on without one, and the report marks that single line
 		// unavailable. plan is a preview of the same kind and answers the same
-		// way.
+		// way. rm --forget touches no runtime, and a host whose runtime is
+		// gone is the one it is for; forgetSession decides what it forgets.
 		// Every other verb needs the runtime to do its work, so they
 		// still fail here, naming what is missing.
 		//
@@ -803,7 +843,7 @@ func dispatch(args []string) error {
 		// surface here as they do for run, naming the real cause. Match the
 		// sentinel, not any error, or a future error type silently rejoins the
 		// swallow.
-		reports := verb == "info" || verb == "plan"
+		reports := verb == "info" || verb == "plan" || (verb == "rm" && rmForget)
 		if !reports || !errors.Is(err, runtime.ErrNoRuntime) {
 			return err
 		}
@@ -826,6 +866,14 @@ func dispatch(args []string) error {
 	if err != nil {
 		return err
 	}
+	cfg.TTY = opts.ttyMode
+	cfg.ExecUser, cfg.ExecCwd = opts.user, opts.cwd
+	// Before the store is opened and before anything boots: a line whose
+	// --pass-env is refused runs nothing.
+	cfg.ExecEnv = opts.env
+	if err := cfg.ExecEnvRefusal(); err != nil {
+		return err
+	}
 	// Every verb reads the store `brig secret ls` lists, through the same
 	// seam, so a run looks for a route's secret where the import put it.
 	cfg.OpenStore = func() (creds.SecretReader, error) { return openStore() }
@@ -843,6 +891,14 @@ func dispatch(args []string) error {
 		jsonRun.sandbox = cfg.VMName
 		// A program reads a --json run, so it gets no progress line.
 		cfg.NoSpinner = true
+	}
+	// Ahead of the .git look, which is recorded, and of BuildEnv, which writes
+	// to the guest home: a paused sandbox is left exactly as it is. A pause read
+	// that fails is EnsureRunning's to refuse, after the run's hints.
+	if verb == "run" || verb == "sh" || verb == "exec" {
+		if err := wrap.KnownPaused(cfg.Runtime, cfg.VMName); err != nil {
+			return err
+		}
 	}
 	// Before the verb does anything, so a change the guest made to the
 	// project's .git is named ahead of the stop or rm a user is likely to
@@ -891,6 +947,11 @@ func dispatch(args []string) error {
 
 	set, err := cfg.BuildEnv()
 	if err != nil {
+		return err
+	}
+	// A --pass-env name the resolved set already carries is refused here, before
+	// EnsureRunning starts a stopped sandbox for a line that then runs nothing.
+	if err := cfg.ExecEnvSetRefusal(set); err != nil {
 		return err
 	}
 
@@ -946,20 +1007,20 @@ func dispatch(args []string) error {
 		// Under --json, down the child path so brig survives the shell and reports
 		// its exit status on a Run line, the same handover an agent gets.
 		if jsonRun != nil {
-			code, err := cfg.ShellAttached(set, tail)
+			code, err := cfg.ShellAttached(set, tail, shellTTY(cfg, tail))
 			if err != nil {
 				return err
 			}
 			return emitAgentRun(code)
 		}
 		if relayRun(cfg, t) {
-			code, err := cfg.ShellAttached(set, tail)
+			code, err := cfg.ShellAttached(set, tail, shellTTY(cfg, tail))
 			if err != nil {
 				return err
 			}
 			return &agentExit{code: code}
 		}
-		return cfg.Shell(set, tail)
+		return cfg.Shell(set, tail, shellTTY(cfg, tail))
 	case "exec":
 		if len(tail) == 0 {
 			return errors.New("exec needs a command, for example `brig exec claude -- ls`")
@@ -973,13 +1034,13 @@ func dispatch(args []string) error {
 		// network, so an exec driven over a pipe, by a script or as another
 		// tool's transport, is handed over exactly as before.
 		if relayRun(cfg, t) {
-			code, err := cfg.ExecAttached(set, tail, isTerminal())
+			code, err := cfg.ExecAttached(set, tail, execTTY(cfg))
 			if err != nil {
 				return err
 			}
 			return &agentExit{code: code}
 		}
-		return cfg.Exec(set, tail, isTerminal())
+		return cfg.Exec(set, tail, execTTY(cfg))
 	}
 	return runAgent(cfg, set, t, tail, opts.detach, jsonRun != nil)
 }
@@ -1018,7 +1079,7 @@ func runAgent(cfg *wrap.Config, set creds.Set, t profile.Profile, tail []string,
 		return fmt.Errorf("%s is a graphical agent, so it takes no arguments "+
 			"(use `brig sh %s` or `brig stop %s`)", t.Name, t.Name, t.Name)
 	}
-	if err := cfg.EnsureRunning(set); err != nil {
+	if err := cfg.EnsureAgent(set); err != nil {
 		return err
 	}
 	return handOver(cfg, set, t, tail, detach, wantJSON)
@@ -1054,37 +1115,37 @@ func handOver(cfg *wrap.Config, set creds.Set, t profile.Profile, tail []string,
 		// The "agent" is the guest shell itself, so a bare run is a login
 		// shell and trailing words are one command.
 		if wantJSON {
-			code, err := cfg.ShellAttached(set, tail)
+			code, err := cfg.ShellAttached(set, tail, shellTTY(cfg, tail))
 			if err != nil {
 				return err
 			}
 			return emitAgentRun(code)
 		}
 		if relayRun(cfg, t) {
-			code, err := cfg.ShellAttached(set, tail)
+			code, err := cfg.ShellAttached(set, tail, shellTTY(cfg, tail))
 			if err != nil {
 				return err
 			}
 			return &agentExit{code: code}
 		}
-		return cfg.Shell(set, tail)
+		return cfg.Shell(set, tail, shellTTY(cfg, tail))
 	}
 	argv := append([]string{t.Binary}, agentArgs(cfg, t, tail)...)
 	if wantJSON {
-		code, err := cfg.ExecAttached(set, argv, isTerminal())
+		code, err := cfg.ExecAttached(set, argv, commandTTY(cfg))
 		if err != nil {
 			return err
 		}
 		return emitAgentRun(code)
 	}
 	if relayRun(cfg, t) {
-		code, err := cfg.ExecAttached(set, argv, isTerminal())
+		code, err := cfg.ExecAttached(set, argv, commandTTY(cfg))
 		if err != nil {
 			return err
 		}
 		return &agentExit{code: code}
 	}
-	return cfg.Exec(set, argv, isTerminal())
+	return cfg.Exec(set, argv, commandTTY(cfg))
 }
 
 // agentArgs adds the agent's own session-name flag, so the name you typed
@@ -1129,7 +1190,18 @@ type options struct {
 	nameGiven bool
 	detach    bool
 	offline   bool
-	json      bool
+	// tty and noTTY are --tty and --no-tty. parse refuses the two together
+	// and leaves the answer in ttyMode.
+	tty, noTTY bool
+	ttyMode    wrap.TTYMode
+	// user and cwd are --user and --workdir; the Given pair says the flag was on
+	// the line, so an empty value is refused and not read as "not set".
+	user, cwd           string
+	userGiven, cwdGiven bool
+	// env is --pass-env, once per variable: names read from brig's environment
+	// for the one command `brig sh` runs.
+	env  []string
+	json bool
 	// all is `brig network unpublish --all`, which withdraws every port this
 	// sandbox offers.
 	all bool
@@ -1241,6 +1313,13 @@ var brigFlags = []struct {
 	// marks a flag that only `brig run --target` reads, and plan, stop and rm
 	// do not offer it.
 	runOnly bool
+	// commandOnly marks a run-line flag about the command a verb runs in the
+	// guest. run, sh and exec read it. A verb that runs no command refuses it;
+	// see refuseExecFlags.
+	commandOnly bool
+	// shOnly marks a run-line flag that only sh and exec read, and that run
+	// refuses with the rest.
+	shOnly bool
 }{
 	{long: "image", value: true, position: posRun},
 	// --home is the guest home. The home and the project are two directories
@@ -1261,6 +1340,30 @@ var brigFlags = []struct {
 	{long: "skills", position: posRun},
 	{long: "network", value: true, position: posRun},
 	{long: "offline", position: posRun},
+	// --tty and --no-tty override what brig reads from its own stdin and
+	// stdout; see wrap.GuestTTY. Read on every verb that runs something in the
+	// guest, and refused on a verb that runs nothing there.
+	//
+	// Neither has a short form. -t was the short of --image and is refused by
+	// name, and brig does not give a retired letter a second meaning. -i means
+	// "keep stdin open" in docker and kubectl, which brig does on
+	// every exec.
+	{long: "tty", position: posRun, commandOnly: true},
+	{long: "no-tty", position: posRun, commandOnly: true},
+	// --user and --workdir are the guest user and the guest directory of the one
+	// command `brig sh` runs. They take a value, and split has to know it, or
+	// `brig sh --user nobody claude ls` reads nobody as the ref. Only sh and
+	// exec act on them; every other verb refuses them by name, see
+	// refuseExecFlags. No short forms: -u and -w are the agents' to use. The
+	// directory is --workdir and not --cwd, which pi has as a flag of its own:
+	// brig reads its flags first, so `brig run pi --cwd x` would stop reaching pi.
+	{long: "user", value: true, position: posRun, shOnly: true},
+	{long: "workdir", value: true, position: posRun, shOnly: true},
+	// --pass-env names a variable of brig's own environment for that
+	// command. It takes a name and never a value, so the value is on no
+	// command line; see wrap.ExecEnvRefusal for what it refuses. It is not
+	// --env, which pi has as a flag of its own, as with --workdir above.
+	{long: "pass-env", value: true, position: posRun, shOnly: true},
 	// --isolation microvm requires a boundary brig can establish, and refuses
 	// the run when the ISOLATION row would say less. It is read on every verb
 	// that boots or joins a sandbox, as --network is, and nowhere else, so it
@@ -1410,6 +1513,71 @@ func runTargetLine(args []string) bool {
 		}
 	}
 	return true
+}
+
+// reachesTarget reports whether verb reads --target, --session and -f when
+// --target stands before its first bare word: sh and exec, which run a
+// command in a running session of a target, and info, which reports one.
+// None of them reads the Brigfile. See findProjectSession.
+func reachesTarget(verb string) bool { return verb == "sh" || verb == "exec" || verb == "info" }
+
+// namesTarget reports whether --target stands before the first bare word or
+// --. It walks the line as runTargetLine does. Unlike a run line, a line of
+// sh with neither a ref nor --target names no target: there is no default
+// session of a target to open a shell in. And a --target after the ref is
+// the guest command's, so `brig sh claude --target x` still hands it on.
+func namesTarget(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" || !strings.HasPrefix(a, "-") {
+			return false
+		}
+		name, _, inline := strings.Cut(a, "=")
+		if name == "--target" {
+			return true
+		}
+		mine, takesValue := ours(a, posRun)
+		if !mine {
+			mine, takesValue = ours(a, posTarget)
+		}
+		if mine && takesValue && !inline {
+			i++
+		}
+	}
+	return false
+}
+
+// ShReachesTarget reports whether a line of sh, the words after the verb,
+// reaches a session of a target, which never boots. An edition that speaks
+// about a boot before the verb runs asks here, so it reads the line with the
+// same flag table and cannot fall behind it.
+func ShReachesTarget(args []string) bool { return namesTarget(args) }
+
+// targetWordf refuses a bare word on a line that names a target. The target
+// and the session say which sandbox, and the Brigfile's directory is the
+// project, so a word there is a second answer to one of them, or a command
+// that was meant to follow --.
+func targetWordf(verb, word string) error {
+	switch verb {
+	case "run":
+		return usagef("unexpected argument %q; `brig run --target` runs a target of the Brigfile, which "+
+			"decides the project, so it takes no profile and no project. The agent's arguments go "+
+			"after --, or drop --target to run a profile", word)
+	case "info":
+		return usagef("unexpected argument %q; `brig info --target` reports a session of a target of the "+
+			"Brigfile, so it takes no profile. Drop --target to report on a profile", word)
+	}
+	return usagef("unexpected argument %q; `brig %s --target` runs a command in a session of a target of "+
+		"the Brigfile, so it takes no profile. The command goes after --, as in `brig %s --target <name> "+
+		"-- make test`, or drop --target to reach a profile's session", word, verb, verb)
+}
+
+// tailNoun is what follows -- on a line that names a target.
+func tailNoun(verb string) string {
+	if verb == "run" {
+		return "the agent's arguments"
+	}
+	return "the command's words"
 }
 
 // oursAt is ours with the position the match was found in, which only matters
@@ -1597,8 +1765,9 @@ func split(verb string, args []string) (mine []string, ref session.Ref, word str
 	}
 	passed := false
 	// A run line that names a target has no ref, no project and no tail
-	// before --. See runTargetLine.
-	target := verb == "run" && runTargetLine(args)
+	// before --. See runTargetLine. Nor has a line of sh, exec or info that
+	// names one: see namesTarget.
+	target := (verb == "run" && runTargetLine(args)) || (reachesTarget(verb) && namesTarget(args))
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
@@ -1615,9 +1784,7 @@ func split(verb string, args []string) (mine []string, ref session.Ref, word str
 			return mine, ref, word, append(tail, args[i+1:]...), nil
 		case !strings.HasPrefix(a, "-"):
 			if target {
-				return nil, session.Ref{}, "", nil, usagef("unexpected argument %q; `brig run --target` runs a "+
-					"target of the Brigfile, whose directory is the project, so it takes no profile and no "+
-					"project. The agent's arguments go after --, or drop --target to run a profile", a)
+				return nil, session.Ref{}, "", nil, targetWordf(verb, a)
 			}
 			if !passed {
 				if ref, err = session.ParseRef(a); err != nil {
@@ -1663,12 +1830,18 @@ func split(verb string, args []string) (mine []string, ref session.Ref, word str
 				}
 			}
 			isOurs, takesValue := oursFor(verb, a, at)
-			if !isOurs && target {
+			// Before the ref of sh, exec or info, --session and -f are read
+			// even with no --target, so the line is refused as one that left
+			// --target off rather than as one with an unknown flag.
+			if !isOurs && (target || (reachesTarget(verb) && !passed)) {
 				isOurs, takesValue = ours(a, posTarget)
 			}
 			if !isOurs && target {
-				return nil, session.Ref{}, "", nil, usagef("unknown flag %q; `brig run --target` reads brig's "+
-					"own flags, and the agent's arguments go after --", a)
+				if verb == "info" {
+					return nil, session.Ref{}, "", nil, usagef("unknown flag %q for `brig info --target`", a)
+				}
+				return nil, session.Ref{}, "", nil, usagef("unknown flag %q; `brig %s --target` reads brig's "+
+					"own flags, and %s go after --", a, verb, tailNoun(verb))
 			}
 			if !isOurs {
 				// An unknown flag once the ref is named is the agent's:
@@ -1927,6 +2100,20 @@ func tailAdvice(verb, arg string) (where string, readable bool) {
 // read in no run-line position on them. The table is the one source: a flag
 // that only run acts on says so on its row, the way its position does.
 func honorsRunLine(verb, long string) bool {
+	// --user and --workdir are sh's, and --tty and --no-tty belong to the verbs
+	// that run a command. Asked first: run reads every other run-line flag,
+	// and it refuses the first pair.
+	for _, f := range brigFlags {
+		if f.long != long || f.position != posRun {
+			continue
+		}
+		switch {
+		case f.shOnly:
+			return verb == "sh" || verb == "exec"
+		case f.commandOnly:
+			return runsACommand(verb)
+		}
+	}
 	if verb == "run" {
 		return true
 	}
@@ -2024,6 +2211,11 @@ func parse(verb string, args []string) (o options, profileName string, tail []st
 		// Sugar for --network offline, which is the word the request is usually
 		// phrased in.
 		{"offline", "", func(n string) { fs.BoolVar(&o.offline, n, false, "") }},
+		{"tty", "", func(n string) { fs.BoolVar(&o.tty, n, false, "") }},
+		{"no-tty", "", func(n string) { fs.BoolVar(&o.noTTY, n, false, "") }},
+		{"user", "", func(n string) { fs.StringVar(&o.user, n, "", "") }},
+		{"workdir", "", func(n string) { fs.StringVar(&o.cwd, n, "", "") }},
+		{"pass-env", "", func(n string) { fs.Var(repeated{&o.env}, n, "") }},
 		// The run-line spelling of --json. info answers it; every other run-line
 		// verb refuses it by name -- see the run() dispatch. Its being brig's own
 		// token here rather than the agent's is what makes that refusal possible.
@@ -2062,6 +2254,10 @@ func parse(verb string, args []string) (o options, profileName string, tail []st
 	}
 	o.targetGiven, o.fileGiven = seen(fs, "target"), seen(fs, "file", "f")
 	o.sessionGiven = seen(fs, "session")
+	o.userGiven, o.cwdGiven = seen(fs, "user"), seen(fs, "workdir")
+	if err := checkExecFlags(o); err != nil {
+		return options{}, "", nil, err
+	}
 	o.approveGiven = seen(fs, "approve")
 	if verb == "run" && runTargetLine(args) {
 		o.targetLine, o.argsGiven = true, hasArgsMarker(args)
@@ -2108,6 +2304,17 @@ func parse(verb string, args []string) (o options, profileName string, tail []st
 				o.load.Network)
 		}
 		o.load.Network = "offline"
+	}
+	// A line with both has no reading: one asks for a guest terminal and the
+	// other refuses it. The last one winning would give a script whichever its
+	// wrapper happened to append.
+	switch {
+	case o.tty && o.noTTY:
+		return options{}, "", nil, usagef("--tty and --no-tty ask for opposite things; give one")
+	case o.tty:
+		o.ttyMode = wrap.TTYAlways
+	case o.noTTY:
+		o.ttyMode = wrap.TTYNever
 	}
 	// The label is the session, and it lands in the session name, the one
 	// path everything downstream reads -- the slug, the workspace, the sandbox
@@ -2268,8 +2475,14 @@ func listSandboxes(args []string, quiet, jsonOut bool) error {
 		// that -- an empty list, the runtime marked unavailable -- and exits 0, the
 		// same answer the text form gives without the prose a parser would have to
 		// skip.
+		//
+		// But the sessions the index records are still listed, as ls lists the
+		// sessions of another runtime: a host whose runtime is gone is the one
+		// where a reader needs to find a session to forget. Nothing is pruned,
+		// since there is no listing to prune against.
+		rows := recordedRows()
 		if jsonOut {
-			return writeJSONDocument(os.Stdout, "SandboxList", sandboxListData(nil, nil))
+			return writeJSONDocument(os.Stdout, "SandboxList", sandboxListData(rows, nil))
 		}
 		// No runtime on PATH means nothing is running and nothing is holding a
 		// name: there is nothing to list. Answer the question that was asked --
@@ -2286,9 +2499,20 @@ func listSandboxes(args []string, quiet, jsonOut bool) error {
 		if quiet {
 			return nil
 		}
-		printSandboxes(os.Stdout, nil)
-		fmt.Println("(none -- no runtime found on PATH, so there are no sandboxes)")
+		if len(rows) == 0 {
+			printSandboxes(os.Stdout, nil)
+			fmt.Println("(none -- no runtime found on PATH, so there are no sandboxes)")
+			fmt.Printf("  %s\n", strings.TrimPrefix(err.Error(), "no runtime found on PATH: "))
+			return nil
+		}
+		// Rows follow, so "there are no sandboxes" would not be true.
+		fmt.Println("(none -- no runtime found on PATH, so brig lists no sandbox, only the sessions it records)")
 		fmt.Printf("  %s\n", strings.TrimPrefix(err.Error(), "no runtime found on PATH: "))
+		if slices.ContainsFunc(rows, func(r sandboxRow) bool { return !r.projectSandbox }) {
+			fmt.Println()
+			printSandboxes(os.Stdout, rows)
+		}
+		printProjects(os.Stdout, rows)
 		return nil
 	}
 	// ls -q is read by a script and does not lower verbosity, so it is
@@ -2361,6 +2585,8 @@ func sandboxRows(list []runtime.Instance, rt runtime.Runtime) []sandboxRow {
 	for _, ps := range wrap.ProjectSessions() {
 		projects[ps.Sandbox] = ps
 	}
+	// One read of the session index for the whole listing, not one for each row.
+	recorded := wrap.RefsBySandbox()
 	for _, inst := range list {
 		if !strings.HasPrefix(inst.Name, sandboxPrefix) {
 			continue
@@ -2375,7 +2601,7 @@ func sandboxRows(list []runtime.Instance, rt runtime.Runtime) []sandboxRow {
 			continue
 		}
 		rows = append(rows, sandboxRow{
-			ref:       refOf(inst.Name),
+			ref:       refFrom(inst.Name, recorded[inst.Name]),
 			name:      inst.Name,
 			state:     inst.State,
 			workspace: workspaceOf(inst.Name, rt),
@@ -2411,6 +2637,29 @@ func sandboxRows(list []runtime.Instance, rt runtime.Runtime) []sandboxRow {
 	}
 	sort.Slice(unlisted, func(i, j int) bool { return unlisted[i].name < unlisted[j].name })
 	return append(rows, unlisted...)
+}
+
+// recordedRows is the listing with no runtime: every session the index
+// records, each as a session of another runtime, the rows sandboxRows makes
+// for them when a runtime is found. A target's session carries what the
+// project index records about it.
+func recordedRows() []sandboxRow {
+	projects := map[string]wrap.ProjectSession{}
+	for _, ps := range wrap.ProjectSessions() {
+		projects[ps.Sandbox] = ps
+	}
+	var rows []sandboxRow
+	for _, s := range wrap.OtherRuntimeSessions("") {
+		row := sandboxRow{ref: s.Ref, name: s.Sandbox, state: stateOtherRuntime, workspace: s.Home, runtime: s.Runtime}
+		if wrap.IsProjectSandbox(s.Sandbox) {
+			row.projectSandbox = true
+			if ps, ok := projects[s.Sandbox]; ok {
+				row.project, row.workspace = &ps, ps.Home
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows
 }
 
 // stateUnlisted is the state of a session of a target that the project index
@@ -2520,13 +2769,21 @@ type sandboxRuntimeJSON struct {
 // project is set only for the sandbox of a Brigfile target, so a sandbox of a
 // profile is the same object it always was.
 type sandboxJSON struct {
-	Ref       string              `json:"ref,omitempty"`
-	Agent     string              `json:"agent,omitempty"`
-	Label     string              `json:"label,omitempty"`
-	Sandbox   string              `json:"sandbox"`
-	State     string              `json:"state"`
-	Workspace string              `json:"workspace,omitempty"`
-	Project   *sandboxProjectJSON `json:"project,omitempty"`
+	Ref   string `json:"ref,omitempty"`
+	Agent string `json:"agent,omitempty"`
+	Label string `json:"label,omitempty"`
+	// RecordedRef is the ref the session index holds for the sandbox, whether
+	// or not brig has the profile it names. ref is the word a verb takes, so
+	// it is omitted when the profile is not loaded: a run with BRIG_PROFILE_DIR
+	// unset, or a profile file that was deleted. A program that started the
+	// sandbox still has to find it again in that listing, and the sandbox name
+	// alone cannot say which of its dashes parted the agent from the label.
+	// Omitted for a sandbox with no entry in the index.
+	RecordedRef string              `json:"recordedRef,omitempty"`
+	Sandbox     string              `json:"sandbox"`
+	State       string              `json:"state"`
+	Workspace   string              `json:"workspace,omitempty"`
+	Project     *sandboxProjectJSON `json:"project,omitempty"`
 	// RecordedRuntime is the runtime the session is recorded on, set only
 	// when it is not the runtime that listed it. state is then other-runtime.
 	RecordedRuntime string `json:"recordedRuntime,omitempty"`
@@ -2557,6 +2814,7 @@ func sandboxListData(rows []sandboxRow, rt runtime.Runtime) sandboxListJSON {
 		out.Runtime = sandboxRuntimeJSON{Kind: rt.Kind(), Bin: rt.Bin(), Available: true}
 	}
 	boots := wrap.BootRecords()
+	recordedRefs := wrap.RefsBySandbox()
 	for _, r := range rows {
 		s := sandboxJSON{Sandbox: r.name, State: r.state, Workspace: r.workspace, RecordedRuntime: r.runtime}
 		if b, ok := boots[r.name]; ok {
@@ -2575,6 +2833,14 @@ func sandboxListData(rows []sandboxRow, rt runtime.Runtime) sandboxListJSON {
 		if r.ref != "" {
 			if ref, err := session.ParseRef(r.ref); err == nil {
 				s.Ref, s.Agent, s.Label = r.ref, ref.Agent, ref.Label
+			}
+		}
+		// What the index recorded, not what a verb would take: see the field.
+		// Checked as a ref all the same, so a key written by hand or by a fault
+		// is not printed under a name that says it is one.
+		if recorded := recordedRefs[r.name]; recorded != "" {
+			if _, err := session.ParseRef(recorded); err == nil {
+				s.RecordedRef = recorded
 			}
 		}
 		out.Sandboxes = append(out.Sandboxes, s)
@@ -2720,13 +2986,20 @@ func printRefs(w io.Writer, rows []sandboxRow) {
 // so neither is printed, and the check is what makes that structural instead of
 // something to remember.
 func refOf(vmName string) string {
+	return refFrom(vmName, wrap.RefOfSandbox(vmName))
+}
+
+// refFrom is refOf for a caller that has already read what the session index
+// records for the sandbox, which is "" when it records nothing. The listing
+// reads the index once and asks here for each row.
+func refFrom(vmName, recorded string) string {
 	// The sandbox of a Brigfile target carries no ref. Its key in the session
 	// index is not one, and no profile name starts with the dash after the
 	// prefix, so the name decomposes into none either.
 	if wrap.IsProjectSandbox(vmName) {
 		return ""
 	}
-	ref := wrap.RefOfSandbox(vmName)
+	ref := recorded
 	if ref == "" {
 		agent, slug, ok := splitSandboxName(vmName)
 		if !ok {
@@ -2868,7 +3141,20 @@ func takeRemoveFlags(args []string) (rest []string, o removeOpts, err error) {
 // the extra step of a target's session, which a target's rm also forgets, and
 // nil for a profile's session.
 func forgetSession(cfg *wrap.Config, ref, command string, dryRun bool, forgetProject func() error) error {
+	// Read before the entry that names the home goes.
+	return forgetRecorded(cfg, ref, command, dryRun, forgetNotes(cfg, ref), forgetProject)
+}
+
+// forgetRecorded is forgetSession with what stays on the host, as notes, read
+// by the caller: a session whose profile is not loaded has no Config to read
+// it from. See forgetUnloaded.
+func forgetRecorded(cfg *wrap.Config, ref, command string, dryRun bool, stays []string, forgetProject func() error) error {
 	err := cfg.RuntimeRefusal()
+	if cfg.Runtime == nil {
+		// RuntimeRefusal refuses nothing with no runtime, so plan and info
+		// answer on such a host. Here that would forget every session.
+		err = noRuntimeRefusal(cfg, ref, command)
+	}
 	var other *wrap.OtherRuntimeError
 	if !errors.As(err, &other) {
 		if err != nil {
@@ -2877,8 +3163,6 @@ func forgetSession(cfg *wrap.Config, ref, command string, dryRun bool, forgetPro
 		return usagef("--forget forgets a session that brig records on another runtime, and %s is not one. "+
 			"`%s` removes it", ref, command)
 	}
-	// Read before the entry that names the home goes.
-	stays := forgetNotes(cfg, ref)
 	if dryRun {
 		fmt.Printf("would forget %s (sandbox %s, recorded on %s), and touch no sandbox\n", ref, cfg.VMName, other.Recorded)
 		for _, n := range stays {
@@ -2903,6 +3187,29 @@ func forgetSession(cfg *wrap.Config, ref, command string, dryRun bool, forgetPro
 	wrap.ForgetSlugClaim(cfg.VMName)
 	warnf("%s", notes(notice.New("forgot "+ref+", which "+other.Recorded+" booted; no sandbox was touched"), stays))
 	return nil
+}
+
+// noRuntimeRefusal is RuntimeRefusal for --forget when no runtime is found.
+// It is an OtherRuntimeError when the session is recorded on a runtime brig no
+// longer drives, a refusal when it is recorded on hull, and nil when no entry
+// names the sandbox.
+//
+// A hull off PATH is not a hull gone: BRIG_RUNTIME_BIN may reach it, and its
+// sandbox may still be running. Forgetting its session would leave that
+// sandbox running with no record, and the next run would delete its home as
+// one no session owns.
+func noRuntimeRefusal(cfg *wrap.Config, ref, command string) error {
+	const drives = "hull"
+	recorded, ok := wrap.RecordedOn(cfg.VMName, drives)
+	if !ok {
+		return nil
+	}
+	if recorded == drives {
+		return fmt.Errorf("%w: %s is recorded on hull, so its sandbox may still be running and --forget "+
+			"would leave it with no record. Put hull back on PATH, or point BRIG_RUNTIME_BIN at it, "+
+			"and `%s` removes it", runtime.ErrNoRuntime, ref, command)
+	}
+	return &wrap.OtherRuntimeError{Sandbox: cfg.VMName, Recorded: recorded, Current: drives}
 }
 
 // removeSandbox is `brig rm <ref>`: be rid of the one sandbox the ref names.
@@ -3121,6 +3428,207 @@ func noSandboxf(ref string) error {
 	return notFoundf("no sandbox for %s. `brig ls` lists them", ref)
 }
 
+// removeWithoutConfig stops and removes the sandbox name on rt, and clears what
+// brig keeps about it: its session tokens, a guest home brig created, its
+// session, its slug claim, its published ports and its boot record. home is
+// the guest home it deleted, or "", and homeErr is why one could not be
+// deleted. err is the runtime's, from the removal.
+//
+// A sandbox the runtime failed to remove and still has keeps those records, as
+// in wrap.Config.Remove: they still describe it. stayed reports that case.
+//
+// It is the removal `brig rm --all` does for each sandbox, in the same order,
+// and `brig rm <ref>` does it for a session whose profile is not loaded. Both
+// work from a sandbox name: a sandbox need not correspond to a profile brig
+// can still look up, so neither has a Config to ask.
+func removeWithoutConfig(rt runtime.Runtime, name string) (home string, homeErr error, stayed bool, err error) {
+	// First, as brig stop does, so a sandbox that will not stop holds no
+	// token that still works.
+	if err := revokeRoutes(name); err != nil {
+		warnf("the credential broker could not revoke the session tokens of %s: %v", name, err)
+	}
+	_ = rt.Stop(name)
+	err = rt.Remove(name)
+	// The same deletion and pruning `brig rm` of one sandbox does, for the
+	// same reason and on the same terms.
+	if err == nil {
+		home, homeErr = wrap.DropEphemeralHome(name)
+	}
+	if err != nil && wrap.SandboxStays(rt, name) {
+		return home, homeErr, true, err
+	}
+	wrap.ForgetSandbox(name)
+	wrap.ForgetSlugClaim(name)
+	runtime.ForgetPublications(name)
+	runtime.ForgetBootedNet(name)
+	wrap.ForgetBoot(name)
+	if err != nil {
+		return home, homeErr, false, err
+	}
+	// Removed because you asked, which ends its boot. See wrap.EndedBoot.
+	if err := wrap.MarkBootEnded(name); err != nil {
+		warnf("could not record that brig ended the boot of %s: %v", name, err)
+	}
+	return home, homeErr, false, nil
+}
+
+// unloadedSession is the session the index records for ref, whose profile brig
+// does not have, and false when rm has none to act on.
+func unloadedSession(ref string) (wrap.RecordedSession, bool) {
+	rec, ok := wrap.RecordedSandbox(ref)
+	if !ok || !strings.HasPrefix(rec.Sandbox, sandboxPrefix) {
+		return wrap.RecordedSession{}, false
+	}
+	// BRIG_NAME names the sandbox of this line, whatever the ref records. A
+	// line that names another sandbox is not asking about the recorded one.
+	if asked := os.Getenv("BRIG_NAME"); asked != "" && asked != rec.Sandbox {
+		return wrap.RecordedSession{}, false
+	}
+	return rec, true
+}
+
+// unloadedStays is what rm of a recorded session leaves on the host, as rm of
+// a loaded profile says it: a guest home you named, and the project.
+func unloadedStays(rec wrap.RecordedSession) []string {
+	var stays []string
+	if !rec.Ephemeral && rec.Home != "" {
+		stays = append(stays, "the guest home "+rec.Home+" stays on the host")
+	}
+	if rec.Project != "" {
+		stays = append(stays, "the project "+rec.Project+" stays on the host")
+	}
+	return stays
+}
+
+// forgetUnloaded is `brig rm --forget <ref>` for a ref whose profile brig does
+// not have. handled is false when the session index records no sandbox for the
+// ref, and the caller then answers "unknown profile".
+//
+// The refusal of a session on a runtime brig no longer drives names --forget as
+// the way past, and no setting reaches that runtime. With the profile file
+// deleted, asking for the profile first left a session nothing could clear.
+// What it forgets, and what it refuses, is forgetSession's.
+func forgetUnloaded(ref string, dryRun bool) (handled bool, err error) {
+	rec, ok := unloadedSession(ref)
+	if !ok {
+		return false, nil
+	}
+	rt, err := detectRuntime()
+	if err != nil {
+		// As for a loaded profile: a missing runtime is the case --forget is
+		// for, and a broken setting is a mistake to fix.
+		if !errors.Is(err, runtime.ErrNoRuntime) {
+			return true, err
+		}
+		rt = nil
+	}
+	stays := unloadedStays(rec)
+	if home := wrap.EphemeralHomeOf(rec.Sandbox); home != "" {
+		// Not only "the next run deletes it", as for a loaded profile: with no
+		// profile, that run answers "unknown profile".
+		profile, _, _ := strings.Cut(ref, "@")
+		stays = append([]string{"the guest home " + home + " stays on the host; delete it yourself, or run " + ref +
+			" with the directory of profile " + profile + " in BRIG_PROFILE_DIR, which deletes it"}, stays...)
+	}
+	cfg := &wrap.Config{VMName: rec.Sandbox, Runtime: rt}
+	return true, forgetRecorded(cfg, ref, "brig rm "+ref, dryRun, stays, nil)
+}
+
+// removeUnloaded is `brig rm <ref>` for a ref whose profile brig does not
+// have. handled is false when the session index records no sandbox for the
+// ref that the runtime still holds, and the caller then answers "unknown
+// profile" as every verb does.
+//
+// A program that boots a sandbox of its own profile, and a person who deleted
+// a profile file, were both left with a sandbox no single rm could reach:
+// `brig rm mytool@a` exited 3 with the sandbox still running, and only
+// `brig rm --all` removed it, with every other sandbox. The session index
+// names the sandbox of the ref without the profile, so rm reads it there.
+//
+// Only rm does this. Every other verb needs the profile to do its work: the
+// image, the mounts and the credentials are the profile's. Removing needs a
+// name and a runtime.
+//
+// The runtime is the one brig finds. A profile that set its own runtimeBin
+// may have booted the sandbox on another binary of the same kind; the index
+// does not record the binary, and `brig rm --all` has the same limit. A
+// session recorded on another kind of runtime is refused by name, as rm of a
+// loaded profile refuses it.
+func removeUnloaded(ref string, dryRun bool) (handled bool, err error) {
+	rec, ok := unloadedSession(ref)
+	if !ok {
+		return false, nil
+	}
+	name := rec.Sandbox
+	profile, _, _ := strings.Cut(ref, "@")
+	// The record matched, so the ref is known, and what stops the removal is
+	// the runtime: say that, as rm of a loaded profile does. "Unknown profile"
+	// here hid a BRIG_RUNTIME that names a removed runtime.
+	rt, err := detectRuntime()
+	if err != nil {
+		return true, err
+	}
+	if err := wrap.RuntimeRefusalFor(name, rt); err != nil {
+		return true, err
+	}
+	if !recordedSandboxPresent(rt, name) {
+		return false, nil
+	}
+	sayFallback(rt)
+	unloaded := "profile " + profile + " is not loaded; using the sandbox recorded for " + ref
+	stays := unloadedStays(rec)
+	if dryRun {
+		if home := wrap.EphemeralHomeOf(name); home != "" {
+			fmt.Printf("would remove %s (sandbox %s) and its guest home %s\n", ref, name, home)
+		} else {
+			fmt.Printf("would remove %s (sandbox %s)\n", ref, name)
+		}
+		warnf("%s", notes(notice.New(unloaded), stays))
+		return true, nil
+	}
+	// Before the removal forgets the look brig took at the project's .git,
+	// as `brig rm --all` does.
+	wrap.CheckSandboxGit(name, verbosity)
+	home, homeErr, _, err := removeWithoutConfig(rt, name)
+	if err != nil {
+		return true, fmt.Errorf("could not remove %s (sandbox %s): %w", ref, name, err)
+	}
+	stays = append([]string{unloaded}, stays...)
+	switch {
+	case homeErr != nil:
+		for _, n := range stays {
+			warnf("%s", n)
+		}
+		// Not "the next run deletes it", as rm of a loaded profile says: with
+		// no profile, that run answers "unknown profile".
+		return true, fmt.Errorf("removed %s, but %w. Delete it yourself, or run %s again "+
+			"with the directory of profile %s in BRIG_PROFILE_DIR, which deletes what is left",
+			ref, homeErr, ref, profile)
+	case home != "":
+		warnf("%s", notes(notice.New("removed "+ref+" and its guest home "+home), stays))
+	default:
+		warnf("%s", notes(notice.New("removed "+ref), stays))
+	}
+	return true, nil
+}
+
+// recordedSandboxPresent reports whether rt holds the sandbox name, running
+// or stopped. The listing is asked first. hull's listing can leave stopped
+// sandboxes out, so a runtime that can say whether one exists is asked too.
+// An error from either is "not shown to be there": rm of an unloaded profile
+// then answers "unknown profile" and removes nothing.
+func recordedSandboxPresent(rt runtime.Runtime, name string) bool {
+	if present, err := sandboxPresent(rt, name); err == nil && present {
+		return true
+	}
+	if ex, ok := rt.(runtime.Exister); ok {
+		if exists, err := ex.Exists(name); err == nil && exists {
+			return true
+		}
+	}
+	return false
+}
+
 // removeAll stops and removes every sandbox brig started, and the guest homes
 // brig created for them. Guest homes named with --home and projects are left
 // alone: they are the user's directories.
@@ -3184,41 +3692,21 @@ func removeAll(spelling string, args []string, o removeOpts) error {
 		wrap.CheckSandboxGit(inst.Name, verbosity)
 	}
 	removed, homesGone := 0, 0
+	var stays []string
 	for _, inst := range mine {
-		// First, as brig stop does, so a sandbox that will not stop holds no
-		// token that still works.
-		if err := revokeRoutes(inst.Name); err != nil {
-			warnf("the credential broker could not revoke the session tokens of %s: %v", inst.Name, err)
+		home, homeErr, stayed, err := removeWithoutConfig(rt, inst.Name)
+		if homeErr != nil {
+			warnf("%v", homeErr)
 		}
-		_ = rt.Stop(inst.Name)
-		err := rt.Remove(inst.Name)
-		// The same deletion and pruning `brig rm` of one sandbox does, for the
-		// same reason and on the same terms: this goes through the runtime
-		// directly rather than through a Config, because it works from the
-		// instance list and a stopped sandbox need not correspond to a profile
-		// brig can still look up.
-		if err == nil {
-			home, homeErr := wrap.DropEphemeralHome(inst.Name)
-			if homeErr != nil {
-				warnf("%v", homeErr)
-			}
-			if home != "" {
-				homesGone++
-			}
+		if home != "" {
+			homesGone++
 		}
-		wrap.ForgetSandbox(inst.Name)
-		wrap.ForgetSlugClaim(inst.Name)
-		runtime.ForgetPublications(inst.Name)
-		runtime.ForgetBootedNet(inst.Name)
-		wrap.ForgetBoot(inst.Name)
+		if stayed {
+			stays = append(stays, inst.Name)
+		}
 		if err != nil {
 			warnf("could not remove %s: %v", inst.Name, err)
 			continue
-		}
-		// As brig rm of one sandbox: removed because you asked, which ends
-		// its boot. See wrap.EndedBoot.
-		if err := wrap.MarkBootEnded(inst.Name); err != nil {
-			warnf("could not record that brig ended the boot of %s: %v", inst.Name, err)
 		}
 		fmt.Println(inst.Name)
 		removed++
@@ -3265,6 +3753,9 @@ func removeAll(spelling string, args []string, o removeOpts) error {
 	// A sandbox of another runtime or another containerd place was not in the
 	// list, and was not removed. Its gateway, its ports and its records stay.
 	live = append(live, sandboxesElsewhere(rt.Kind())...)
+	// Nor is one whose removal failed always in the list: hull's can leave a
+	// stopped sandbox out.
+	live = append(live, stays...)
 	if p, ok := rt.(runtime.NetworkPruner); ok {
 		p.PruneNetworks(live)
 	}
@@ -4118,11 +4609,13 @@ func removeProfile(args []string) error {
 // each.
 //
 // Every verb that takes a ref resolves its agent through the profile set. Once
-// the file is gone, `brig rm mytool` answers "unknown profile", `brig ls`
-// prints `-` for the ref, and only `brig rm --all` still removes the sandbox,
-// along with every other one (#367). The sandboxes have to go first, so rm
-// asks for that order. -y does not skip this. It answers the question about
-// files, and this is not a question.
+// the file is gone, `brig ls` prints `-` for the ref and every verb but rm
+// answers "unknown profile". `brig rm mytool` still removes a sandbox the
+// session index records, on the runtime brig finds (see removeUnloaded), but
+// without the file's runtimeBin, and a sandbox with no record is left to
+// `brig rm --all`, which removes every other one too (#367). The sandboxes
+// have to go first, so rm asks for that order. -y does not skip this. It
+// answers the question about files, and this is not a question.
 //
 // Whose sandbox is whose comes from refOf, the same reading `brig ls` gives.
 // The recorded ref wins, and a name falls back to the longest profile that
@@ -4395,6 +4888,17 @@ func jsonUnsupportedf(verb string) error {
 // invocation is not a --json run, so run() prints nothing on the way out.
 var jsonRun *jsonRunContext
 
+// startJSONRun makes the Run context of a --json run or sh, off the token the
+// reader typed, and does nothing for any other line.
+func startJSONRun(verb string, rest []string) {
+	if verb != "run" && verb != "sh" {
+		return
+	}
+	if wantJSON, operand := peekRunLine(rest); globalJSON || wantJSON {
+		jsonRun = &jsonRunContext{ref: operand}
+	}
+}
+
 // jsonRunContext carries the two fields every Run object names whatever its
 // stage: the ref that was typed and the sandbox it resolved to.
 type jsonRunContext struct {
@@ -4534,10 +5038,112 @@ func warnf(format string, a ...any) {
 	wrap.Stderr.Say(fmt.Sprintf(format, a...))
 }
 
-// isTerminal reports whether stdin is a tty, which decides whether the guest
-// exec allocates one. A headless `-p` run piped from a script must not get a
-// pseudo-terminal.
+// guestUserRE is what --user takes: a name or a number, and optionally a group
+// after a colon, as the runtimes' own exec flag reads it. The value reaches
+// the runtime as one argument, so nothing here is shell syntax. The pattern
+// keeps out an empty half and a leading dash, which the runtime would read as
+// a flag of its own.
+var guestUserRE = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*(:[A-Za-z0-9_][A-Za-z0-9_.-]*)?$`)
+
+// checkExecFlags refuses a --user or --workdir value no guest could mean, before
+// anything boots. Whether the user exists and the directory is there is the
+// guest's to say, when the command starts.
+func checkExecFlags(o options) error {
+	if o.userGiven && !guestUserRE.MatchString(o.user) {
+		return usagef("--user needs a guest user, as a name or a number, optionally with a group: "+
+			"nobody, 1000 or 1000:1000, not %q", o.user)
+	}
+	if o.cwdGiven && !strings.HasPrefix(o.cwd, "/") {
+		return usagef("--workdir needs an absolute directory in the guest, such as /work, not %q", o.cwd)
+	}
+	if err := wrap.ExecEnvNamesError(o.env); err != nil {
+		return usagef("%s", err)
+	}
+	return nil
+}
+
+// refuseExecFlags refuses --user and --workdir on a verb that runs no command of
+// the reader's. They are read in every run-line position, because split has
+// to know they take a value, so a verb that ignored them would accept a flag
+// and do nothing with it.
+//
+// run is refused too. The user an agent runs as is the profile's, and the
+// directory is the project's: a run line that changed either would start a
+// session the plan and the approval of a target do not describe.
+func refuseExecFlags(verb string, opts options) error {
+	// --tty and --no-tty decide the terminal of a command. On a verb that
+	// runs none they would be accepted and do nothing.
+	if opts.ttyMode != wrap.TTYAuto && !runsACommand(verb) {
+		return usagef("%s goes with `brig run` and `brig sh`, which run a command in a sandbox, "+
+			"not `brig %s`", ttyFlagName(opts.ttyMode), verb)
+	}
+	// run -d boots the sandbox and runs nothing in it. sh reads -d and
+	// ignores it, so its command still runs and the flags still apply.
+	if verb == "run" && opts.ttyMode != wrap.TTYAuto && opts.detach {
+		return usagef("%s decides the terminal of a command, and -d runs none: drop one",
+			ttyFlagName(opts.ttyMode))
+	}
+	if !opts.userGiven && !opts.cwdGiven && len(opts.env) == 0 {
+		return nil
+	}
+	if verb == "sh" || verb == "exec" {
+		return nil
+	}
+	name := "--user"
+	switch {
+	case opts.userGiven:
+	case opts.cwdGiven:
+		name = "--workdir"
+	default:
+		name = "--pass-env"
+	}
+	return usagef("%s goes with `brig sh`, which runs one command in a sandbox, not `brig %s`", name, verb)
+}
+
+// ttyFlagName is the flag that set mode, for a refusal to name.
+func ttyFlagName(mode wrap.TTYMode) string {
+	if mode == wrap.TTYNever {
+		return "--no-tty"
+	}
+	return "--tty"
+}
+
+// runsACommand reports whether verb runs a command in the guest, which is
+// what --tty and --no-tty are about.
+func runsACommand(verb string) bool { return verb == "run" || verb == "sh" || verb == "exec" }
+
+// isTerminal reports whether stdin is a tty. It decides the guest terminal for
+// `brig exec` only; see execTTY. Every other verb asks commandTTY or shellTTY.
 func isTerminal() bool { return wrap.IsTerminal(os.Stdin) }
+
+// execTTY is the guest terminal of `brig exec`, the retired spelling. It keeps
+// the rule it always had, stdin alone, because a tool that uses exec as a
+// transport was written against that rule and exec is on its way out. --tty
+// and --no-tty are read on its line as on every other, so they decide first:
+// a flag brig accepted and then ignored would be worse than either answer.
+func execTTY(cfg *wrap.Config) bool {
+	switch cfg.TTY {
+	case wrap.TTYAlways:
+		return true
+	case wrap.TTYNever:
+		return false
+	}
+	return isTerminal()
+}
+
+// commandTTY reports whether an agent brig runs in the guest gets a guest
+// terminal. See wrap.GuestTTY for the rule and the reason stdout is part of
+// it.
+func commandTTY(cfg *wrap.Config) bool {
+	return wrap.GuestTTY(cfg.TTY, false, wrap.IsTerminal(os.Stdin), wrap.IsTerminal(os.Stdout))
+}
+
+// shellTTY is commandTTY for the shell path, where no words after the ref
+// mean a login shell. That shell keeps its terminal when brig's stdin is one,
+// and reads a script from stdin without a terminal when it is not.
+func shellTTY(cfg *wrap.Config, command []string) bool {
+	return wrap.GuestTTY(cfg.TTY, len(command) == 0, wrap.IsTerminal(os.Stdin), wrap.IsTerminal(os.Stdout))
+}
 
 // publishPorts is `brig network publish`: open a guest port on the host, and
 // print what the sandbox publishes afterwards.
@@ -4554,6 +5160,10 @@ func publishPorts(cfg *wrap.Config, ref string, ports []string, wantJSON bool) e
 	// refuse here, where the port is still on the command line, rather than at
 	// the next run of a sandbox whose record the user cannot see.
 	if err := cfg.CanPublish(add); err != nil {
+		return err
+	}
+	// A paused sandbox's ports and their record stay as they are.
+	if err := wrap.PausedRefusal(cfg.Runtime, cfg.VMName); err != nil {
 		return err
 	}
 	running, err := cfg.Runtime.Running(cfg.VMName)
@@ -4595,6 +5205,9 @@ func unpublishPorts(cfg *wrap.Config, ref string, ports []string, all, wantJSON 
 	if all && len(ports) > 0 {
 		return usagef("--all withdraws every port, so naming %q as well asks for two "+
 			"different things; drop one", ports[0])
+	}
+	if err := wrap.PausedRefusal(cfg.Runtime, cfg.VMName); err != nil {
+		return err
 	}
 	var drop []runtime.Publication
 	switch {
@@ -4677,9 +5290,9 @@ type portRow struct {
 	// Live reports whether the gateway is forwarding this port now. False on a
 	// sandbox that is not running, which will publish it again when it starts.
 	//
-	// Null where the runtime cannot be asked. nerdctl implements no Publisher,
-	// so false there would report every port on every Linux host as shut while
-	// it is open.
+	// Null where the runtime cannot be asked. A runtime that implements no
+	// Publisher cannot say, and false there would report every port as shut
+	// while it is open.
 	Live *bool `json:"live"`
 }
 

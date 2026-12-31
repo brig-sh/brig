@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"github.com/brig-sh/brig/internal/policy"
 	"github.com/brig-sh/brig/internal/profile"
 )
@@ -26,7 +27,7 @@ spec:
 `
 
 // suppliedEgress is a source that binds the run to an egress-only set, as a
-// host lease does.
+// host lease with no MCP server does.
 func suppliedEgress(context.Context, PolicyRun) (*PolicySet, error) {
 	return &PolicySet{
 		Docs:    []policy.Policy{egressPolicy("supplied", "api.anthropic.com", "github.com")},
@@ -97,20 +98,30 @@ func delivers(c *Config, name string) bool {
 	return false
 }
 
-// A secret the person keeps on the host behind a route stays there when a
-// supplied set replaces their policies: the set drops the route, and the
-// guest gets neither the route nor the secret.
+// suppliedNofire is a source that binds the run to egress and the nofire MCP
+// server with two tools, as a host lease that names the preset does.
+func suppliedNofire(context.Context, PolicyRun) (*PolicySet, error) {
+	p := egressPolicy("supplied", "api.anthropic.com", "github.com")
+	p.Spec.MCP = []v1alpha1.MCPServer{{Name: "nofire", Preset: v1alpha1.MCPPresetNofire,
+		Tools: &v1alpha1.MCPTools{Allow: []string{"nofire_search_entities", "nofire_list_clusters"}}}}
+	return &PolicySet{Docs: []policy.Policy{p}, Origins: []string{"the build"}}, nil
+}
+
+// A secret the person keeps on the host behind a route stays there under a
+// supplied set: the set owns the egress, the route is still the person's and
+// still brokers the secret, and the guest gets the route and never the
+// secret.
 func TestASuppliedSetKeepsRoutedSecretsOnTheHost(t *testing.T) {
-	c, _ := brokeredRun(t, claudeAndGitHub, nil)
+	plain, _ := brokeredRun(t, claudeAndGitHub, nil)
 	for _, name := range []string{"claude-credentials", "gh-token"} {
-		if delivers(c, name) {
+		if delivers(plain, name) {
 			t.Fatalf("without a supplied set %s reached the guest: the fixture is wrong", name)
 		}
 	}
 
 	c, out := brokeredRun(t, claudeAndGitHub, suppliedEgress)
-	if !slices.Equal(c.Policies, []string{"supplied"}) {
-		t.Fatalf("policies = %v, want the supplied set alone", c.Policies)
+	if !slices.Equal(c.Policies, []string{"brokered", "supplied"}) {
+		t.Fatalf("policies = %v, want the person's routes beside the supplied egress", c.Policies)
 	}
 	for _, name := range []string{"claude-credentials", "gh-token"} {
 		if delivers(c, name) {
@@ -122,17 +133,32 @@ func TestASuppliedSetKeepsRoutedSecretsOnTheHost(t *testing.T) {
 			t.Errorf("GH_TOKEN is still bound: %+v", b)
 		}
 	}
-	if len(c.routeSkipped) != 0 {
-		t.Errorf("routeSkipped = %v: no route of this run reads them", c.routeSkipped)
+	// The routes and what they keep on the host are those of a run with no
+	// supplied set.
+	if !slices.Equal(c.routeSkipped, plain.routeSkipped) || len(c.routeSkipped) != 2 {
+		t.Errorf("kept on the host %v, want %v as without a supplied set", c.routeSkipped, plain.routeSkipped)
 	}
-	want := "kept on the host, and not given to the agent, because the policies that route them are not applied: " +
-		"claude-credentials, gh-token"
-	if !strings.Contains(out, want) {
-		t.Errorf("output %q does not say %q", out, want)
+	if len(c.routes) != 2 || len(c.routes) != len(plain.routes) {
+		t.Errorf("routes = %+v, want the person's two", c.routes)
+	}
+	if !slices.Equal(c.storeSecrets(), plain.storeSecrets()) {
+		t.Errorf("the broker reads %v, want %v as without a supplied set", c.storeSecrets(), plain.storeSecrets())
+	}
+	var hosts []string
+	for _, r := range c.Egress.Allow {
+		hosts = append(hosts, r.Host)
+	}
+	if !slices.Equal(hosts, []string{"api.anthropic.com", "github.com"}) {
+		t.Errorf("allowed hosts = %v, want the supplied egress", hosts)
+	}
+	want := "the build decides the egress of this run, and your policies apply for the rest: brokered\n"
+	if !strings.HasSuffix(out, want) || strings.Count(out, "\n") != 1 {
+		t.Errorf("output %q, want the one line %q", out, want)
 	}
 }
 
-// The same holds for the secret an MCP server's credential names.
+// The same holds for the secret an MCP server's credential names, whether
+// the person's server still applies or the supplied set stands in for it.
 func TestASuppliedSetKeepsMCPCredentialsOnTheHost(t *testing.T) {
 	bindMCP := func(p *profile.Profile) {
 		p.Env = append(p.Env, profile.EnvBinding{Name: "NOFIRE_TOKEN", Ref: "secrets.nofire-mcp"})
@@ -144,15 +170,31 @@ func TestASuppliedSetKeepsMCPCredentialsOnTheHost(t *testing.T) {
 	if delivers(c, "nofire-mcp") {
 		t.Fatal("without a supplied set nofire-mcp reached the guest: the fixture is wrong")
 	}
-	c, out, err := brokeredLoad(t, localMCPPolicy, suppliedEgress, bindMCP)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if delivers(c, "nofire-mcp") {
-		t.Error("nofire-mcp reached the guest under a supplied set")
-	}
-	if !strings.Contains(out, "not applied: nofire-mcp") {
-		t.Errorf("output %q does not name nofire-mcp as kept on the host", out)
+	for name, source := range map[string]PolicySource{
+		"a set that leaves the server to the person": suppliedEgress,
+		"a set that names the server's preset":       suppliedNofire,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, out, err := brokeredLoad(t, localMCPPolicy, source, bindMCP)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if delivers(c, "nofire-mcp") {
+				t.Error("nofire-mcp reached the guest under a supplied set")
+			}
+			for _, b := range append(slices.Clone(c.Profile.Env), c.Env...) {
+				if b.Name == "NOFIRE_TOKEN" {
+					t.Errorf("NOFIRE_TOKEN is still bound: %+v", b)
+				}
+			}
+			if !slices.Equal(c.routeSkipped, []string{"nofire-mcp"}) {
+				t.Errorf("kept on the host %v, want nofire-mcp", c.routeSkipped)
+			}
+			if name == "a set that names the server's preset" &&
+				!strings.Contains(out, "Not applied: the MCP server nofire of brokered, whose secret nofire-mcp stays on the host") {
+				t.Errorf("output %q does not say the person's server is not applied and its secret stays", out)
+			}
+		})
 	}
 }
 
@@ -163,8 +205,8 @@ func TestASuppliedSetWithholdsNothingWhenNothingIsRouted(t *testing.T) {
 	if !delivers(c, "claude-credentials") {
 		t.Error("the profile's own claude-credentials binding was dropped")
 	}
-	if strings.Contains(out, "kept on the host") {
-		t.Errorf("printed %q with nothing routed", out)
+	if len(c.routeSkipped) != 0 || out != "" {
+		t.Errorf("kept %v on the host and printed %q with nothing routed", c.routeSkipped, out)
 	}
 }
 
@@ -181,8 +223,8 @@ spec:
 `
 
 // A route that reaches GitHub keeps the host's GitHub token out of the guest
-// whatever secret it names, and a supplied set that drops the route does not
-// let the token in.
+// whatever secret it names, and a supplied set does not let the token in: the
+// route stays, and says what it kept as it does without the set.
 func TestASuppliedSetKeepsTheGitHubTokenOnTheHost(t *testing.T) {
 	ghBound := func(c *Config) bool {
 		for _, b := range append(slices.Clone(c.Profile.Env), c.Env...) {
@@ -192,26 +234,34 @@ func TestASuppliedSetKeepsTheGitHubTokenOnTheHost(t *testing.T) {
 		}
 		return false
 	}
-	c, _ := brokeredRun(t, githubOtherSecret, nil)
-	if ghBound(c) {
+	plain, _ := brokeredRun(t, githubOtherSecret, nil)
+	if ghBound(plain) {
 		t.Fatal("without a supplied set GH_TOKEN is bound: the fixture is wrong")
 	}
-	c, out := brokeredRun(t, githubOtherSecret, suppliedEgress)
+	c, _ := brokeredRun(t, githubOtherSecret, suppliedEgress)
 	if ghBound(c) {
 		t.Error("GH_TOKEN reached the guest under a supplied set")
 	}
-	if !strings.Contains(out, "GH_TOKEN") {
-		t.Errorf("output %q does not name GH_TOKEN as kept on the host", out)
+	kept := false
+	for _, w := range c.envWarnings {
+		kept = kept || strings.Contains(w, "not forwarding GH_TOKEN: this sandbox reaches GitHub through route github")
+	}
+	if !kept || !slices.Equal(c.envWarnings, plain.envWarnings) {
+		t.Errorf("warnings %q, want GH_TOKEN named as kept on the host, as without a supplied set: %q",
+			c.envWarnings, plain.envWarnings)
 	}
 }
 
 // A bound policy that does not load refuses the run under a supplied set, as
-// it does without one: brig cannot tell which secrets it keeps on the host.
+// it does without one: the set owns the egress, and what else the policy
+// would bind, and which secrets it would keep on the host, is not known.
 func TestASuppliedSetRefusesARunWhosePolicyDoesNotLoad(t *testing.T) {
 	broken := "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata: {name: brokered}\nspec: {egress: [not, a, map]}\n"
-	_, _, err := brokeredLoad(t, broken, suppliedEgress, nil)
-	if err == nil || !strings.Contains(err.Error(), "cannot tell which secrets it keeps on the host") {
-		t.Fatalf("Load error = %v, want the refusal", err)
+	for name, source := range map[string]PolicySource{"no set": nil, "a supplied set": suppliedEgress} {
+		c, _, err := brokeredLoad(t, broken, source, nil)
+		if err == nil || c != nil || !strings.Contains(err.Error(), "is attached to claude-code but no document of that name loads") {
+			t.Fatalf("%s: Load = %v, %v, want the refusal", name, c, err)
+		}
 	}
 }
 

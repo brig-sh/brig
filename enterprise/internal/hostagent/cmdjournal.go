@@ -10,6 +10,7 @@ import (
 
 	"github.com/brig-sh/brig/enterprise/controlroom"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 )
 
 // CommandsJournalName is the command journal under the host directory: one
@@ -66,32 +67,79 @@ func commandsJournal(stateDir string) string {
 	return filepath.Join(stateDir, hostlease.HostDirName, CommandsJournalName)
 }
 
+// lineScan reads the lines of a journal: hostlease.ScanLines, but for a test
+// of a read that fails.
+type lineScan func(path string, from int64, fn func(line []byte) bool) (int64, error)
+
 // LastCommand is the last line of the command journal for deployment taken at
-// or after since, for brig host status. ok is false when there is none.
-func LastCommand(stateDir, deployment string, since time.Time) (e CommandEntry, ok bool) {
-	_, _ = hostlease.ScanLines(commandsJournal(stateDir), 0, func(b []byte) bool {
-		var line CommandEntry
-		if json.Unmarshal(b, &line) == nil && line.Deployment == deployment && !line.Time.Before(since) {
-			e, ok = line, true
-		}
-		return true
+// or after since, for brig host status. ok is false when there is none. A
+// journal that cannot be read to its end is an error: the last line read
+// before the failure need not be the last command.
+func LastCommand(stateDir, deployment string, since time.Time) (e CommandEntry, ok bool, err error) {
+	return lastCommandIn(hostlease.ScanLines, stateDir, func(line CommandEntry) bool {
+		return line.Deployment == deployment && !line.Time.Before(since)
 	})
-	return e, ok
 }
 
 // findCommand is the last line of the command journal under stateDir for
-// command id of deployment. ok is false when the agent has not handled it.
-func findCommand(stateDir, deployment, id string) (e CommandEntry, ok bool) {
-	// The last line for the id wins: a command refused for a reason that can
-	// pass is decided again, and the later line is its answer.
-	_, _ = hostlease.ScanLines(commandsJournal(stateDir), 0, func(b []byte) bool {
+// command id of deployment. ok is false when the agent has not handled it. A
+// journal that cannot be read to its end is an error, not an absence: taken as
+// absent, a command already done would be decided again.
+//
+// The last line for the id wins: a command refused for a reason that can pass
+// is decided again, and the later line is its answer.
+func findCommand(scan lineScan, stateDir, deployment, id string) (e CommandEntry, ok bool, err error) {
+	return lastCommandIn(scan, stateDir, func(line CommandEntry) bool {
+		return line.Deployment == deployment && line.ID == id
+	})
+}
+
+// lastCommandIn is the last line of the command journal that match takes.
+func lastCommandIn(scan lineScan, stateDir string, match func(CommandEntry) bool) (e CommandEntry, ok bool, err error) {
+	_, err = scan(commandsJournal(stateDir), 0, func(b []byte) bool {
 		var line CommandEntry
-		if json.Unmarshal(b, &line) == nil && line.Deployment == deployment && line.ID == id {
+		if json.Unmarshal(b, &line) == nil && match(line) {
 			e, ok = line, true
 		}
 		return true
 	})
-	return e, ok
+	if err != nil {
+		return CommandEntry{}, false, err
+	}
+	return e, ok, nil
+}
+
+// containedSince reports whether the command journal under stateDir holds a
+// kill or a credential revoke of sandbox for deployment that was run at or
+// after since, whether or not its read-back confirmed it. A refused one was
+// not run, and what its line names is only what its statement claimed.
+//
+// One refused as of an unknown sandbox at or after accepted, when the create it
+// is asked for was journaled as accepted, counts too. Its statement verified,
+// and it found no sandbox because the create was left unanswered and waited for
+// its next delivery, with nothing in progress for the kill to end. The line
+// does not say when the command was first issued, so a late one for an earlier
+// sandbox of the name counts as well: the create then fails, and can be asked
+// for again, where a kill that is passed over cannot be made good.
+//
+// A journal that cannot be read is an error, not an absence: taken as absent, a
+// sandbox that was killed would be booted again.
+func containedSince(stateDir, deployment, sandbox string, since, accepted time.Time) (bool, error) {
+	found := false
+	_, err := hostlease.ScanLines(commandsJournal(stateDir), 0, func(b []byte) bool {
+		var line CommandEntry
+		if json.Unmarshal(b, &line) != nil || line.Deployment != deployment || line.Sandbox != sandbox ||
+			(line.Op != hoststmt.OpKill && line.Op != hoststmt.OpRevokeCredentials) {
+			return true
+		}
+		if line.Outcome == OutcomeRefused {
+			found = line.Reason == reasonUnknownSandbox && !line.Time.Before(accepted)
+		} else {
+			found = !line.Time.Before(since)
+		}
+		return !found
+	})
+	return found, err
 }
 
 // commandSource sends each refused line of the command journal that is for

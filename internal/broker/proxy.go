@@ -32,9 +32,11 @@ import (
 // goes back to the guest.
 const maxReplay = 8 << 20
 
-// ServeHTTP serves /<sandbox-id>/r/<route>/<rest>, and /<rest> at a host
-// route's own name <route>.brig.internal. The checks run in the order
-// of docs/broker.md, and a request that fails one never reaches the upstream.
+// ServeHTTP serves /<sandbox-id>/r/<route>/<rest>, /<rest> at a host route's
+// own name <route>.brig.internal, and a Cloud Storage download or upload that
+// gcloud sends to brig.internal without the route prefix (see
+// isUnprefixedMedia). The checks run in the order of docs/broker.md, and a
+// request that fails one never reaches the upstream.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := h.now()
 	rec := &recorder{ResponseWriter: w}
@@ -47,6 +49,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// the line says check=panic. ErrAbortHandler is ReverseProxy giving
 		// up on a response it started, and goes on as it is.
 		v := recover()
+		// ReverseProxy gives up on a response it started when the grant the
+		// request used ends. The line says so: its status is the one the
+		// upstream sent before the cut.
+		if v == http.ErrAbortHandler && a.check == "" && grantEnded(r.Context()) {
+			a.check = "grant.ended"
+		}
 		if v != nil && v != http.ErrAbortHandler {
 			log.Printf("brig broker: panic: %v\n%s", v, debug.Stack())
 			a.check = "panic"
@@ -99,6 +107,26 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			a.check = "path"
 			http.Error(rec, "brig broker: no such route", http.StatusNotFound)
 			return
+		}
+	} else if isUnprefixedMedia(r) {
+		// The path names neither the sandbox nor the route. The sandbox is
+		// the one the request arrived for, by its divert socket or by the
+		// IP it registered on the address listener, as for a host route,
+		// and never one the request names. The route is that
+		// sandbox's route with services, and the token has to be its token.
+		// The path is then the route's own /storage/<path>, so every check
+		// after this one runs on it as on the path with the prefix.
+		id, _ := h.arrival("", r.RemoteAddr)
+		a.arrived = id
+		if id == "" || (h.vendOnly != nil && h.vendOnly(r)) {
+			a.check = "arrival"
+			http.Error(rec, "brig broker: no such route", http.StatusNotFound)
+			return
+		}
+		p = routePath{sandbox: id, rest: "/" + storageService + r.URL.Path,
+			escapedRest: "/" + storageService + r.URL.EscapedPath()}
+		if sb := h.sandbox(id); sb != nil {
+			p.route = sb.services
 		}
 	} else {
 		p, ok = splitRoutePath(r.URL)
@@ -176,7 +204,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			refuseToken(rec, rt)
 			return
 		}
-		c, err := verify(sb.key, token, p.sandbox, p.route, h.now())
+		now := h.now()
+		c, err := verify(sb.key, token, p.sandbox, p.route, now)
+		// An expired token is still one the broker minted for the route, so
+		// its holder is told that the route ended: a new token would not help.
+		// Any other token that fails learns nothing about the route.
+		if ended := rt.ended(now); ended != nil && errors.Is(err, errTokenExpired) {
+			refuseEnded(rec, a, ended)
+			return
+		}
 		if err != nil {
 			a.check = err.Error()
 			refuseToken(rec, rt)
@@ -187,6 +223,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sb.remember(token, c.Route, exp)
 	}
 	a.workload = workloadID(wl)
+	if ended := rt.ended(h.now()); ended != nil {
+		refuseEnded(rec, a, ended)
+		return
+	}
 
 	// A token anywhere but its carrier is refused before anything else reads
 	// the request. The body is held for the scan, and goes upstream from the
@@ -218,6 +258,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// as on arrival, and the scan runs at the same instant, so a token that
 	// passes here is still among the live ones the scan looks for.
 	now := h.now()
+	// The hold can outlast the route as well.
+	if ended := rt.ended(now); ended != nil {
+		refuseEnded(rec, a, ended)
+		return
+	}
 	if !passthrough && !now.Before(exp) {
 		a.check = errTokenExpired.Error()
 		refuseToken(rec, rt)
@@ -372,7 +417,45 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		doc   []byte
 		value string
 	)
-	if cred := rt.spec.Credential; cred != nil {
+	if cred := rt.spec.Credential; cred.Granted() {
+		// A granted credential comes from a live grant and from nowhere else.
+		// The store is not read, with a grant or without one: the route names
+		// no secret, and a fallback to the store would let whatever is saved
+		// there stand in for a grant that was revoked.
+		//
+		// The grant is asked for under sb's registration, the one the token
+		// was verified against, and not under whatever is registered for
+		// p.sandbox by now. The guest can hold its body for as long as the
+		// body timeout, and the sandbox can be registered again meanwhile,
+		// with another upstream under the same route name and a grant placed
+		// for it. This request still forwards to the upstream of sb, so that
+		// grant is not its grant.
+		g, refused := h.useGrant(p.sandbox, p.route, sb.registration)
+		if errors.Is(refused, ErrGrantRegistration) {
+			a.check = "grant.registration"
+			http.Error(rec, "brig broker: the credential granted to route "+p.route+" was placed for another "+
+				"registration of the sandbox than the one this request was sent under", http.StatusForbidden)
+			return
+		}
+		if refused != nil {
+			a.check = "grant.missing"
+			http.Error(rec, "brig broker: route "+p.route+" takes a credential granted at run time, "+
+				"and none is granted to it now", http.StatusForbidden)
+			return
+		}
+		a.grant = g.ID
+		var end func()
+		r, end = bindGrant(rec, r, g)
+		defer end()
+		// The value is sent as it is. It never goes to the Minter or the
+		// Vendor: both read a document of the store.
+		if value, err = credentialValue(cred, g.Value); err != nil {
+			a.check = "grant.value"
+			http.Error(rec, "brig broker: the credential granted to route "+p.route+" is not one header value",
+				http.StatusBadGateway)
+			return
+		}
+	} else if cred != nil {
 		doc, err = h.creds.Resolve(r.Context(), cred.SecretRef.Name, wl)
 		if err != nil {
 			a.check = "credential"
@@ -600,7 +683,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, a *auditLine, 
 			injectCredential(in, pr.Out.Header, value)
 		},
 		Transport:      trip,
-		ModifyResponse: trip.modifyResponse,
+		ModifyResponse: func(resp *http.Response) error { return trip.modifyResponse(r.Context(), resp) },
 		// An event stream reaches the guest event by event.
 		FlushInterval: -1,
 		ErrorLog:      log.New(io.Discard, "", 0),
@@ -622,6 +705,15 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, a *auditLine, 
 			if errors.Is(err, errRouteClosed) {
 				a.check = "sandbox"
 				http.Error(w, "brig broker: no such route", http.StatusNotFound)
+				return
+			}
+			// The grant ended while the request was upstream. Whether the
+			// upstream served it is not known, so it is not answered as a
+			// request that was never sent.
+			if grantEnded(r.Context()) {
+				a.check = "grant.ended"
+				http.Error(w, "brig broker: the credential granted to route "+p.route+
+					" was revoked or expired while the request was in flight", http.StatusBadGateway)
 				return
 			}
 			// A failure of the TLS side names its check and a fixed body,
@@ -694,9 +786,10 @@ type upstreamTrip struct {
 // modifyResponse redacts the response, then rewrites its denied tool calls.
 // The rewrite reads the redacted body, the one the guest would get, so the
 // text it keeps and the refusal it writes never carry the credential, and a
-// tool call the redactor touched is still found by its name.
-func (u *upstreamTrip) modifyResponse(resp *http.Response) error {
-	if err := u.redactResponse(resp); err != nil {
+// tool call the redactor touched is still found by its name. ctx is the
+// context of the guest's request, which ends with its grant.
+func (u *upstreamTrip) modifyResponse(ctx context.Context, resp *http.Response) error {
+	if err := u.redactResponse(ctx, resp); err != nil {
 		return err
 	}
 	return u.rewriteToolUse(resp)
@@ -778,7 +871,7 @@ func (u *upstreamTrip) prepareTLS(ctx context.Context) error {
 // was built with; any other goes through the shared one.
 func (u *upstreamTrip) send(req *http.Request) (*http.Response, error) {
 	if u.inject == nil || u.inject.TLS == nil {
-		return u.h.transport.RoundTrip(req)
+		return u.h.roundTrip(req)
 	}
 	if u.tt == nil {
 		if err := u.prepareTLS(req.Context()); err != nil {
@@ -913,6 +1006,15 @@ func hostRoute(host string) (string, bool) {
 		return "", false
 	}
 	return name, true
+}
+
+// isBrigInternal reports whether host is bare brig.internal, with a port, case
+// and one trailing dot dropped as hostRoute drops them.
+func isBrigInternal(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return strings.TrimSuffix(strings.ToLower(host), ".") == strings.TrimPrefix(v1alpha1.HostName(""), ".")
 }
 
 // splitRoutePath splits /<sandbox>/r/<route>/<rest>. A sandbox id and a route
@@ -1117,6 +1219,9 @@ type auditLine struct {
 	resolved string
 	// cause is why a lookup the broker made upstream failed.
 	cause string
+	// grant is the id of the grant whose credential the request used. It is
+	// the name its placer gave it, never the value.
+	grant string
 }
 
 // The longest method and path an audit line carries. Anything that reaches
@@ -1215,6 +1320,9 @@ func (h *Handler) writeAudit(ctx context.Context, a *auditLine, status int, dur 
 	}
 	if a.cause != "" {
 		attrs = append(attrs, slog.String("cause", clip(a.cause, maxAuditResolved)))
+	}
+	if a.grant != "" {
+		attrs = append(attrs, slog.String("grant", a.grant))
 	}
 	h.audit.LogAttrs(ctx, slog.LevelInfo, "broker", attrs...)
 }

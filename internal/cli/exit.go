@@ -49,6 +49,20 @@ type agentExit struct{ code int }
 
 func (e *agentExit) Error() string { return "" }
 
+// StatusError is an error a command a build adds returns to exit with Code,
+// a status outside the classes above that something other than a script
+// reads: brig host serve exits 78, EX_CONFIG, so that systemd stops
+// restarting an agent no restart can fix. Main prints Err as it prints any
+// error. No core command returns it, so internal/exitcode, which classifies
+// brigd's errors, has no case for it.
+type StatusError struct {
+	Code int
+	Err  error
+}
+
+func (e *StatusError) Error() string { return e.Err.Error() }
+func (e *StatusError) Unwrap() error { return e.Err }
+
 // ExitCode is exitCode, so that a command a build adds can test the status
 // its errors give.
 func ExitCode(err error) int { return exitCode(err) }
@@ -66,6 +80,12 @@ func exitCode(err error) int {
 	var ae *agentExit
 	if errors.As(err, &ae) {
 		return ae.code
+	}
+	// A status a build's command chose. Ahead of the classes, since the error
+	// it carries may be of one of them and the command meant its own code.
+	var se *StatusError
+	if errors.As(err, &se) && se.Code > 0 {
+		return se.Code
 	}
 	var ue *usageError
 	if errors.As(err, &ue) {

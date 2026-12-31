@@ -144,7 +144,8 @@ func presetList() string {
 // A field that r sets overrides the value of the preset. A struct is merged
 // field by field, guest.env name by name, and inject.headers.remove is the
 // union of both lists. Any other list is replaced whole. credential.lifecycle
-// comes from the preset alone. A preset with a lifecycle keeps its upstream
+// comes from the preset alone, and credential.grant from r alone: a preset
+// with a lifecycle refuses it. A preset with a lifecycle keeps its upstream
 // and its credential.field, since the refresh it runs is for that endpoint and
 // that field.
 //
@@ -258,6 +259,14 @@ func overlay(base, r v1alpha1.Route) (v1alpha1.Route, error) {
 			return v1alpha1.Route{}, fmt.Errorf("preset %s keeps its credential fresh (%s) in field %s, "+
 				"so credential.field cannot be changed", r.Preset, lifecycle, base.Credential.Field)
 		}
+		// The refresh reads a pair from the store and writes the new one
+		// back. A granted credential is one value in the broker's memory:
+		// there is no pair to refresh and no store to write to.
+		if r.Credential.Granted() {
+			return v1alpha1.Route{}, fmt.Errorf("credential.grant cannot be set on preset %s: the preset keeps "+
+				"its credential fresh (%s) from a document in the store, and a granted credential is one value "+
+				"that the broker does not refresh", r.Preset, lifecycle)
+		}
 	}
 	out := base
 	out.Name = r.Name
@@ -280,6 +289,7 @@ func overlay(base, r v1alpha1.Route) (v1alpha1.Route, error) {
 		if r.Credential.Field != "" {
 			c.Field = r.Credential.Field
 		}
+		c.Grant = r.Credential.Grant
 		out.Credential = &c
 	}
 	if r.Inject != nil {

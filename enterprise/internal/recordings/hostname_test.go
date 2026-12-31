@@ -38,6 +38,16 @@ func TestRecordingHostUsesTheEnrolledName(t *testing.T) {
 	if got := recordingHost(d, nil, "os-name"); got != "os-name" {
 		t.Fatalf("unenrolled host = %q, want the OS name", got)
 	}
+
+	// A managed host's record: the OS name stands, as with no record.
+	managed := hostlease.NewMemoryStore()
+	if err := managed.Save(hostlease.HostRecord{Deployment: d.String(), Host: "server-01", Managed: true}); err != nil {
+		t.Fatal(err)
+	}
+	openHostStore = func(context.Context) (hostlease.Store, error) { return managed, nil }
+	if got := recordingHost(d, nil, "os-name"); got != "os-name" {
+		t.Fatalf("managed host = %q, want the OS name", got)
+	}
 }
 
 // A run that made a lease decision carries the host name the decision read,

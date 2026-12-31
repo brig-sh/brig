@@ -3,7 +3,8 @@ package cli
 import "github.com/brig-sh/brig/internal/runtime"
 
 // sayFallback prints the runtime's note when it drives a binary nobody named,
-// which today is docker taken from PATH because nerdctl was not there.
+// or a setting it does not read is set. No runtime in this build gives one;
+// see runtime.FallbackReporter.
 //
 // It is called after each place the CLI detects a runtime, and not inside the
 // detectRuntime seams: the tests replace those, and a note printed from inside

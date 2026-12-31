@@ -18,17 +18,35 @@ func TestStackToolDetachesAndResumesTheVMM(t *testing.T) {
 	old := resumeVMM
 	resumeVMM = func(pid int) { resumed = pid }
 	t.Cleanup(func() { resumeVMM = old })
-	tool := filepath.Join(t.TempDir(), "tracer")
-	if err := os.WriteFile(tool, []byte("#!/bin/sh\ntrap 'kill $!; echo detached; exit 0' TERM\nsleep 30 &\nwait\n"), 0o755); err != nil {
+	dir := t.TempDir()
+	tool, ready := filepath.Join(dir, "tracer"), filepath.Join(dir, "ready")
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\ntrap 'kill $!; echo detached; exit 0' TERM\n(: >\"$1\"; exec sleep 30) &\nwait\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Long enough for the shell to set its trap on a loaded machine.
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	// The context ends once the script says its trap is set, however long
+	// the shell took to get there. The background child writes the file, so
+	// it is ready to be killed too.
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	start := time.Now()
-	out, _ := stackTool(ctx, 4242, tool)
-	if time.Since(start) > stackGrace {
-		t.Errorf("the tool took %s to stop; SIGTERM was not what stopped it", time.Since(start))
+	ended := make(chan time.Time, 1)
+	go func() {
+		for ctx.Err() == nil {
+			if _, err := os.Stat(ready); err == nil {
+				ended <- time.Now()
+				cancel()
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	out, _ := stackTool(ctx, 4242, tool, ready)
+	select {
+	case at := <-ended:
+		if time.Since(at) > stackGrace {
+			t.Errorf("the tool took %s to stop; SIGTERM was not what stopped it", time.Since(at))
+		}
+	default:
+		t.Fatalf("tool output %q: it ended before it set its trap", out)
 	}
 	if !strings.Contains(string(out), "detached") {
 		t.Errorf("tool output %q: it was not sent SIGTERM", out)

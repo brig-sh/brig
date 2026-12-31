@@ -39,6 +39,10 @@ type fakeBroker struct {
 	calls []string
 	// registerErr is what Register answers, or nil.
 	registerErr error
+	// mintErr is what Mint answers for a route, by name.
+	mintErr map[string]error
+	// routesEnded are the routes EndRoutes was asked to end, in order.
+	routesEnded []string
 	// regions and vends are what Register reports of the vending routes.
 	regions map[string]string
 	vends   map[string]injector.VendInfo
@@ -97,6 +101,9 @@ func (f *fakeBroker) Register(s injector.Sandbox) (int, injector.AddResponse, er
 
 func (f *fakeBroker) Mint(r injector.MintRequest) (string, error) {
 	f.minted = append(f.minted, r)
+	if err := f.mintErr[r.Route]; err != nil {
+		return "", err
+	}
 	return "session-token-" + r.Sandbox + "-" + r.Route, nil
 }
 
@@ -119,6 +126,11 @@ func (f *fakeBroker) ForgetService(kind, id string) error {
 		f.mcpForgotten = append(f.mcpForgotten, id)
 		delete(f.mcp, id)
 	}
+	return nil
+}
+
+func (f *fakeBroker) EndRoutes(id string, r injector.EndRoutesRequest) error {
+	f.routesEnded = append(f.routesEnded, r.Routes...)
 	return nil
 }
 
@@ -152,6 +164,19 @@ func (f *fakeBroker) refuseRevoked(id string) error {
 
 // RegisterMCP refuses other servers for a sandbox it holds with 409, as the
 // broker does: the sandbox's tokens would reach them.
+//
+// A credential source is not part of what makes servers the same, as in the
+// broker (sameMCP in cmd/brig-broker): the same servers with a source take
+// it in place, and without one keep the source held. Neither is the policy
+// that declares a server, which the broker does not hold, nor whether the
+// server is of a supplied set. A first registration with a preset server
+// that has neither a credential nor a source is refused, as freshMCP refuses
+// it there.
+//
+// A server registered as a supplied set's, with no source, keeps the source
+// held only when that source was registered as the same set's, as keepMCP
+// decides there. Any other is refused with RefusalMCPSource, and the
+// registration held stays as it was.
 func (f *fakeBroker) RegisterMCP(s injector.MCPSandbox) (injector.AddResponse, error) {
 	if f.registerErr != nil {
 		return injector.AddResponse{}, f.registerErr
@@ -160,9 +185,52 @@ func (f *fakeBroker) RegisterMCP(s injector.MCPSandbox) (injector.AddResponse, e
 		return injector.AddResponse{}, err
 	}
 	f.calls = append(f.calls, "register mcp "+s.ID)
-	if old, ok := f.mcp[s.ID]; ok && !reflect.DeepEqual(old, s) {
+	// bare is a registration as sameMCP compares it: the workload, and the
+	// servers by name, in no order.
+	bare := func(in injector.MCPSandbox) injector.MCPSandbox {
+		out := in
+		out.Servers = slices.Clone(in.Servers)
+		for i := range out.Servers {
+			out.Servers[i].Source, out.Servers[i].Supplied, out.Servers[i].Policy = nil, nil, ""
+		}
+		slices.SortFunc(out.Servers, func(a, b injector.MCPServer) int { return cmp.Compare(a.Server.Name, b.Server.Name) })
+		return out
+	}
+	old, held := f.mcp[s.ID]
+	if held && !reflect.DeepEqual(bare(old), bare(s)) {
 		return injector.AddResponse{}, &injector.RefusedError{Status: http.StatusConflict,
 			Message: "sandbox " + s.ID + " is registered for mcp with other settings"}
+	}
+	if held {
+		was := map[string]injector.MCPServer{}
+		for _, sv := range old.Servers {
+			was[sv.Server.Name] = sv
+		}
+		for _, sv := range s.Servers {
+			had := was[sv.Server.Name]
+			if sv.Supplied == nil || sv.Source != nil || had.Source == nil {
+				continue
+			}
+			if had.Supplied == nil || *had.Supplied != *sv.Supplied {
+				return injector.AddResponse{}, &injector.RefusedError{Status: http.StatusConflict,
+					Kind:    injector.RefusalMCPSource,
+					Message: "mcp " + sv.Server.Name + ": the source held for it is not of the supplied policy the registration names"}
+			}
+		}
+		s.Servers = slices.Clone(s.Servers)
+		for i := range s.Servers {
+			if s.Servers[i].Source == nil {
+				had := was[s.Servers[i].Server.Name]
+				s.Servers[i].Source, s.Servers[i].Supplied = had.Source, had.Supplied
+			}
+		}
+	}
+	for _, sv := range s.Servers {
+		if !held && sv.Server.Preset != "" && sv.Server.Credential == nil && sv.Source == nil {
+			return injector.AddResponse{}, &injector.RefusedError{Status: http.StatusBadRequest,
+				Message: "mcp " + sv.Server.Name + ": the server names no credential and the registration carries no " +
+					"credential source"}
+		}
 	}
 	f.mcpRegistered = append(f.mcpRegistered, s)
 	f.running = true
@@ -833,5 +901,40 @@ func TestRoutedByNamesACertificateRoute(t *testing.T) {
 	}
 	if got := c.routedBy([]string{"only-ca"}); got != "pol (route rootonly)" {
 		t.Errorf("ca: %q", got)
+	}
+}
+
+// A route that has ended, by its deadline or ahead of it, does not refuse the
+// run. The guest gets no variable and no token for it, and the person's own
+// route beside it gets both. Any other refusal of a mint still stops the run.
+func TestServeRoutesSkipsARouteThatHasEnded(t *testing.T) {
+	route := func(name string) v1alpha1.Route {
+		return v1alpha1.Route{Name: name, Upstream: "https://" + name + ".example",
+			Credential: &v1alpha1.CredentialRef{SecretRef: v1alpha1.SecretRef{Name: name}},
+			Guest:      &v1alpha1.Guest{Env: map[string]string{strings.ToUpper(name) + "_TOKEN": "{session.token}"}}}
+	}
+	ended := &injector.RefusedError{Status: http.StatusForbidden, Kind: injector.RefusalRouteEnded, Message: "ended"}
+	broker := &fakeBroker{mintErr: map[string]error{"forge": ended}}
+	shortStateDir(t)
+	var out bytes.Buffer
+	c := &Config{VMName: "brig-claude", Runtime: &mcpRuntime{livenessRuntime: &livenessRuntime{}}, broker: broker,
+		Err: &out, routes: []v1alpha1.Route{route("forge"), route("mine")}, routePolicy: map[string]string{}}
+	if err := c.serveRoutes(creds.Set{}); err != nil {
+		t.Fatalf("serveRoutes = %v, want the run to go on without the ended route", err)
+	}
+	env := envOf(c.routeVars)
+	if _, ok := env["FORGE_TOKEN"]; ok {
+		t.Error("the guest is pointed at the route that ended")
+	}
+	if got := env["MINE_TOKEN"].Value; got != "session-token-brig-claude-mine" {
+		t.Errorf("the person's own route got token %q", got)
+	}
+	if !strings.Contains(out.String(), "route forge has ended") {
+		t.Errorf("printed %q, want a line that names the route", out.String())
+	}
+
+	broker.mintErr["forge"] = &injector.RefusedError{Status: http.StatusForbidden, Message: "no"}
+	if err := c.serveRoutes(creds.Set{}); err == nil {
+		t.Error("another refusal of a mint did not stop the run")
 	}
 }

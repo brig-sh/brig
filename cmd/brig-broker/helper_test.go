@@ -85,7 +85,7 @@ func TestBrokerHelperProcess(t *testing.T) {
 			os.Exit(1)
 		}
 	}
-	os.Exit(run(args, os.Stderr, serverConfig{
+	os.Exit(run(args, os.Stdout, os.Stderr, serverConfig{
 		openStore: func() (secret.Store, error) { return store, nil },
 		transport: tr,
 		renewerFor: func(v1alpha1.Lifecycle) (secret.Renewer, error) {

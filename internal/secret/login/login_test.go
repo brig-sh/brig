@@ -157,6 +157,47 @@ func TestLoadRefusesAnItemForAnotherDeployment(t *testing.T) {
 	}
 }
 
+// A stored login that is there and cannot be used is ErrDamaged, so a reader
+// can tell it from a store that failed to answer and offer brig login, which
+// replaces it: content that does not parse, an item that names another
+// deployment, and the keyring's own half-made item. A store's other failure
+// is not ErrDamaged.
+func TestLoadOfAnUnusableItemIsErrDamaged(t *testing.T) {
+	const url = "https://my.nofire.ai"
+	for name, v := range map[string]string{
+		"does not parse":     `{"url":`,
+		"another deployment": `{"url":"https://evil.example","access_token":"planted"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, f := open(t)
+			f.items[Account(url)] = []byte(v)
+			if _, err := s.Load(url); !errors.Is(err, ErrDamaged) || errors.Is(err, ErrNotFound) {
+				t.Fatalf("Load = %v, want ErrDamaged", err)
+			}
+		})
+	}
+	t.Run("half made", func(t *testing.T) {
+		s := store{failingKeyring{err: keyring.ErrDamaged}}
+		if _, err := s.Load(url); !errors.Is(err, ErrDamaged) {
+			t.Fatalf("Load = %v, want ErrDamaged", err)
+		}
+	})
+	t.Run("a store that fails", func(t *testing.T) {
+		s := store{failingKeyring{err: errors.New("403 PERMISSION_DENIED")}}
+		if _, err := s.Load(url); err == nil || errors.Is(err, ErrDamaged) {
+			t.Fatalf("Load = %v, want the store's error and not ErrDamaged", err)
+		}
+	})
+}
+
+// failingKeyring is a keyring.Store whose every read fails with err.
+type failingKeyring struct {
+	keyring.Store
+	err error
+}
+
+func (f failingKeyring) Read(string) ([]byte, error) { return nil, f.err }
+
 // The trust store a person accepted at login is stored with the token, and a
 // record written without the field loads with none.
 func TestTheAcceptedTrustStoreIsStoredWithTheToken(t *testing.T) {
@@ -207,5 +248,43 @@ func TestWithContextBindsABackendThatTakesAContext(t *testing.T) {
 	plain := store{k: f}
 	if g := WithContext(ctx, plain); g != Store(plain) {
 		t.Error("a backend with no context was changed")
+	}
+}
+
+// Under a remote store the login tokens have ids of their own, apart from the
+// secrets brig secret keeps and from the other service's.
+func TestTheStoreHasItsOwnRemoteSegment(t *testing.T) {
+	_, f := open(t)
+	if f.cfg.Segment != keyring.SegmentLogin {
+		t.Errorf("segment = %q, want %q", f.cfg.Segment, keyring.SegmentLogin)
+	}
+}
+
+// A store that BRIG_SECRET_STORE chose and that failed comes back as its own
+// error, not ErrUnsupported: callers read ErrUnsupported as a host with no
+// keychain and carry on without one, which would be the fallback the setting
+// forbids. A keyring that will not open is still ErrUnsupported.
+func TestAFailedChosenStoreIsNotUnsupported(t *testing.T) {
+	old := openKeyring
+	t.Cleanup(func() { openKeyring = old })
+	openKeyring = func(c keyring.Config) (keyring.Store, error) {
+		getenv := func(k string) string {
+			if k == keyring.EnvStore {
+				return keyring.StoreGCP
+			}
+			return ""
+		}
+		return keyring.Select(c, getenv, func(keyring.Config) (keyring.Store, error) {
+			t.Error("the system keyring was opened")
+			return nil, errors.New("opened")
+		})
+	}
+	_, err := Open()
+	if err == nil || errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), keyring.EnvProject) {
+		t.Fatalf("Open under a chosen store with no project: %v", err)
+	}
+	openKeyring = func(keyring.Config) (keyring.Store, error) { return nil, errors.New("no session bus") }
+	if _, err := Open(); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("Open with a keyring that will not open: %v, want ErrUnsupported", err)
 	}
 }

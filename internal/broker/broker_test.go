@@ -446,6 +446,10 @@ func newRig(t *testing.T, up *upstream, routes []Route, opts ...rigOption) *rig 
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A grant is placed for a registration, which the Handler numbers.
+	if f, ok := cfg.Grants.(*fakeGrants); ok {
+		f.h = h
+	}
 	r.h = h
 	r.srv = httptest.NewServer(h)
 	t.Cleanup(r.srv.Close)

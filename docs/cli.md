@@ -106,7 +106,7 @@ what it is doing on one line of stderr, behind a braille spinner:
 The line names each slow step in turn: the image and boot-asset checks, the
 download of the kernel and initrd, the registration with the credential
 broker, the boot, and the wait for the sandbox to answer. On hull, an image
-pull shows as a step of its own. On nerdctl, the pull is part of the boot.
+pull shows as a step of its own.
 The seconds show once a step takes 2 seconds. Brig clears the line before it
 prints anything else, before the agent takes the terminal, on an error, and
 on Ctrl-C. `brig sh` and `brig run -d` show the same line when they boot a
@@ -132,8 +132,9 @@ brig run
 brig run --target <name> [--session <name>] [-f <path>] [flags] [-- args...]
 ```
 
-- The project is the directory that holds the [Brigfile](brigfile.md). The
-  line takes no ref and no project.
+- The project is the directory that holds the [Brigfile](brigfile.md), the
+  target's [`projectDir`](brigfile.md#the-project-of-a-target) below it, or `/work` in the
+  sandbox for `projectDir: none`. The line takes no ref and no project.
 - The arguments after `--` replace the target's `args`. With no `--`, the
   agent gets the target's `args`.
 - A word before `--` that is not one of Brig's flags is a usage error.
@@ -157,7 +158,7 @@ covers boots nothing, exits `8`, and prints the digest of the approval. See
 | `--recreate` | Boot the session's sandbox again on the same guest home, when its configuration changed |
 
 The target line also takes `--image`, `--mem`, `--cpus`, `--network`,
-`--offline`, `--publish`, `--skills`, `-d` and `--json`. It refuses `--home`
+`--offline`, `--tty`, `--no-tty`, `--publish`, `--skills`, `-d` and `--json`. It refuses `--home`
 and `--no-project`.
 
 ### `brig sh`
@@ -207,6 +208,131 @@ A single word with a space or a shell operator in it, such as
 `brig sh claude 'ls | wc -l'`, is read as the name of a command. Brig prints
 a hint that names `-c` before the command runs.
 
+A command runs on a guest terminal only when Brig's stdin and stdout are both
+terminals. With either one piped or redirected, it runs on plain pipes: stdout
+and stderr stay separate, the bytes arrive unchanged, and the command sees the
+end of its stdin when Brig's stdin closes.
+
+Redirecting only stderr keeps the guest terminal. On hull the command's stderr
+then arrives on stdout, so `brig sh claude make 2> build.err` at a terminal
+leaves `build.err` empty. Add `--no-tty` for that case.
+
+```bash
+brig sh claude cat /work/data.json > data.json
+echo '{"id":1}' | brig -q sh claude ./handler 2> handler.log
+```
+
+With no command, `brig sh` opens an interactive login shell on a guest
+terminal when Brig's stdin is a terminal. When stdin is a pipe or a file, the
+login shell reads it as a script and runs without a guest terminal:
+
+```bash
+brig sh claude < setup.sh
+```
+
+`--tty` and `--no-tty` override both checks.
+
+`--tty` through a pipe runs the command, and its output comes through that
+guest terminal: lines end in CRLF, and stderr arrives on stdout.
+
+A signal that ends Brig also ends a command that runs without a guest
+terminal. Checked on hull for `SIGINT`, `SIGTERM` and `SIGHUP`.
+`--user` runs the command as another guest user, and `--workdir` runs it in
+another guest directory. Both stand between `sh` and the ref:
+
+```bash
+brig sh --user 65534:65534 --workdir /tmp claude id
+```
+
+| Flag | Value | Without it |
+| --- | --- | --- |
+| `--user` | a guest user as a name or a number, optionally `USER:GROUP` | the image's own user |
+| `--workdir` | an absolute directory in the guest | the project, or the guest home when the session has no project |
+
+With `USER:GROUP` as numbers, the command has that user, that group and no
+other group. `HOME` and the rest of the environment stay the session's.
+
+`HOME` is not changed for the user you name. With `--user root` on a profile
+whose guest user is not root, the login shell runs as root and reads the
+startup files in that user's home, which the agent can write. Do not use
+`--user root` in a session whose agent you do not trust with root in the
+guest.
+
+`--user` does not withhold credentials. The command gets every variable and
+token the session binds, whatever user it runs as. To run code that must not
+hold them, use a session whose profile binds none.
+
+A user that cannot read the guest home gets a `Permission denied` line from the
+login shell about its profile, and the command still runs.
+
+The command does not start, and `brig sh` exits `1`, in these cases:
+
+- The guest has no such user.
+- The directory does not exist.
+- The user cannot enter the directory. This includes the default directory:
+  with `--user` and no `--workdir`, a user that cannot enter the project or the
+  guest home starts nothing.
+
+These were checked on hull. `brig run`, and every verb but `sh` and `exec`, refuse both
+flags as a usage error.
+
+`--pass-env` passes the command a variable from Brig's own environment, beside what
+the session binds. It takes a name and stands between `sh` and the ref. Repeat
+it for more than one variable:
+
+```bash
+API_URL=https://staging.example.com brig sh --pass-env API_URL claude ./check.sh
+```
+
+Brig reads the value from its environment when the line runs, and hands it to
+that command only: the agent, and a later `brig sh`, are not given it. The
+command starts from a login shell, which first runs the profile files of the
+guest home. Code the agent left in one of them can read the value and keep it.
+The value goes to
+the runtime in its environment, so only the name is on a command line, unless
+`BRIG_ENV_ARGV=1` is set. With that set, the warning of the run names the
+variable.
+
+`--pass-env` hands the guest what you name, so treat a credential you pass this
+way as one the sandbox holds. It is refused, and the command does not run, in
+these cases:
+
+| Refused | Why |
+| --- | --- |
+| `NAME=value` | the value would be on Brig's own command line. This one is a usage error |
+| a name that is unset or empty in Brig's environment | the command would run without what the line asked for |
+| a name on the profile's `deny` list | as for a forwarded variable. `BRIG_ALLOW_DENIED=1` applies here too |
+| a value that looks like an unresolved secret reference | as for a forwarded variable. `BRIG_ALLOW_REFS=1` applies here too |
+| a name the session sets | the command gets the session's value |
+| a name the profile binds and a policy of the run keeps on the host | such as a secret a route brokers. A host variable the profile reads it from is refused too, when it has another name: an `env.` ref, or a `from: env` source of a secret |
+| `GH_TOKEN` or `GITHUB_TOKEN` under a route to GitHub | the route keeps the token on the host. `BRIG_FORWARD_GITHUB_TOKEN=1` applies here too |
+| a variable that selects another AWS or Google identity, under a route that vends one | the same names a run refuses from the profile |
+| `HOME`, `PATH`, `TMPDIR` or an `XDG_` variable | Brig passes these on the runtime's command line, and yours name host paths. Set one inside the command |
+| a `BRIG_` name | those are Brig's own |
+| a `HULL_TELEMETRY_` name | Brig sets those on its call to hull. Set one inside the command |
+| `--target` | the approval of a target lists the host variables its run reads |
+
+Brig makes these refusals before anything boots, with one exception. The names
+Brig adds to connect the guest to a route or an MCP server, such as
+`GIT_CONFIG_COUNT`, are known only once the sandbox is up, and are refused then.
+A name in the `guest.env` of a route is refused before the boot.
+
+If the word is not a variable name, or no such variable is set, the refusal does not
+repeat it. The word can be a credential, when a line says `--pass-env "$TOKEN"`
+for `--pass-env TOKEN`.
+
+```bash
+brig sh --target dev [--session <name>] [-f <path>] [-- command...]
+```
+
+With `--target`, `sh` runs in a session of a target of the repository's
+[Brigfile](brigfile.md#reach-a-running-session). The command goes after
+`--`. It does not read the Brigfile, and it starts nothing: a session that
+is not running exits `3`. The command starts in the project, or in `/work`
+for a target with `projectDir: none`. Brig hands it
+`BRIG_PROJECT` and `HOME` and no credential, and it sees the environment the
+sandbox was booted with.
+
 ### `brig stop`
 
 ```bash
@@ -240,13 +366,22 @@ brig rm claude
 
 [Sessions](sessions.md) lists what survives each command.
 
+`rm` also removes the sandbox of a profile that Brig does not have now, such
+as a profile of your own when `BRIG_PROFILE_DIR` does not name its directory.
+Brig finds the sandbox in its record of the session, and says so. This works
+when the runtime that Brig finds holds the sandbox. A profile that sets
+`runtimeBin` can put its sandbox on another runtime binary, and `rm` then
+needs the profile. With no record of the ref, `rm` exits `3` with
+`unknown profile`. No other verb reads the record.
+
 These cases fail:
 
 | Case | Exit | Result |
 | --- | --- | --- |
-| the ref has no sandbox | `3` | `rm` says so and forgets the session. The next run of that ref starts a new session. A guest home that Brig created stays until that run deletes it, and `rm` prints its path |
+| the ref has no sandbox | `3` | `rm` says so and forgets the session. The next run of that ref starts a new session. A guest home that Brig created stays until that run deletes it, and `rm` prints its path. When the profile is not loaded, `rm` says `unknown profile` and keeps the record |
 | Brig cannot update its record of sessions | `1` | `rm` keeps the session as it was |
-| `rm` removes the sandbox and cannot delete its guest home | `1` | `rm` names the home. The next run of the session deletes what is left of the home before it boots |
+| the runtime cannot remove the sandbox, and still has it or cannot say whether it does | `1` | `rm` revokes its session tokens, and keeps its guest home, its session and its published ports. Run `rm` again to retry |
+| `rm` removes the sandbox and cannot delete its guest home | `1` | `rm` names the home. The next run of the session deletes what is left of the home before it boots. When the profile is not loaded, that run needs the profile's directory in `BRIG_PROFILE_DIR`, or delete the home yourself |
 
 ```bash
 brig rm --all
@@ -259,6 +394,9 @@ each one by ref, sandbox name and state, then asks for confirmation.
   `1`.
 - To confirm in advance, for example in a script, pass `-y` (or `--yes`).
 - If there is nothing to remove, the command asks nothing and exits `0`.
+- A sandbox the runtime cannot remove, and still has or cannot say whether it
+  has, keeps its session and its published ports, as with `brig rm` of one. Run
+  the command again to retry.
 
 ```bash
 brig rm --all --dry-run
@@ -291,14 +429,21 @@ brig rm --forget claude [--dry-run]
 brig rm --forget --target dev [--session <name>] [-f <path>] [--dry-run]
 ```
 
-A session stays on the runtime that booted it, and `rm` under another
-runtime refuses it (see
-[How Brig finds the runtime](runtimes.md#how-brig-finds-the-runtime)). If
-that runtime is gone, `--forget` forgets the session: it revokes its session
-tokens and drops its published ports and records, touches no sandbox, and
-keeps its guest home, which the next run of the ref deletes. `--forget`
-refuses a session of the runtime that Brig finds, which `rm` removes, and
-does not go with `--all`.
+A session stays on the runtime that booted it, and `rm` refuses a session
+that nerdctl or docker booted (see
+[How Brig finds the runtime](runtimes.md#how-brig-finds-the-runtime)).
+`--forget` forgets such a session: it revokes its session tokens and drops
+its published ports and records, touches no sandbox, and keeps its guest
+home, which the next run of the ref deletes. A sandbox that still runs stays
+on the host. See [The nerdctl runtime](migration.md#the-nerdctl-runtime).
+`--forget` refuses a session of hull, which `rm` removes, and does not go
+with `--all`.
+
+`--forget` works with no hull on `PATH` too, and for a session whose profile
+Brig does not have. With no hull it still refuses a session of hull, with exit
+code `4`, since the sandbox may be running. Put hull back on `PATH`, or point `BRIG_RUNTIME_BIN` at it, and `rm` removes the session. An
+unknown `BRIG_RUNTIME` still exits `4`, and `rm` without `--forget` and `stop`
+still need a runtime.
 
 `rm` and `stop` each take a single ref.
 
@@ -323,8 +468,25 @@ A session that another runtime booted is listed too, with `on <runtime>`,
 such as `on nerdctl`, in place of its state: the runtime that Brig finds
 cannot list its sandbox. Brig refuses its ref under this runtime, so `-q`
 leaves it out. In `brig --json ls` its `state` is `other-runtime`, and
-`recordedRuntime` names the runtime. If that runtime is gone,
-`brig rm --forget <ref>` forgets the session.
+`recordedRuntime` names the runtime. `brig rm --forget <ref>` forgets the
+session of a runtime that Brig no longer drives.
+
+With no runtime on `PATH`, `brig ls` lists the sessions of hull in the same way,
+as `on hull`, since nothing can say what state they are in. `--forget` refuses
+those, because their sandboxes may be running. Put hull back on `PATH`, and
+`brig ls` shows their state again.
+
+In `brig --json ls`, `recordedRef` is the ref that Brig recorded when it
+created the sandbox. It is present for every sandbox that has a record, also
+when the row has no `ref` because Brig does not have the profile now. That is the case for a sandbox of your own profile when
+`BRIG_PROFILE_DIR` does not name its directory. Use `recordedRef` to find a
+sandbox again. Use `ref` as the argument of another verb. `brig rm` is the
+one verb that also takes a `recordedRef` that has no `ref`: see
+[`brig rm`](#brig-rm).
+
+With no runtime on `PATH`, `brig ls` lists no sandbox, but still lists the
+sessions that Brig records, each with `on <runtime>`. `brig --json ls` lists
+them the same way, and `-q` prints nothing. Nothing is pruned.
 
 The sessions of [Brigfile targets](brigfile.md#what-brig-ls-shows) follow
 in a second table, with the columns `TARGET`, `SESSION`, `SANDBOX`, `STATE`
@@ -358,6 +520,8 @@ nowhere else. A sandbox that an older release booted has no `boot` object.
 | `image.verification.trust` | the trust policy of the check: `registry`, `identity`, `issuer`, and `replaced` when `BRIG_VERIFY_REGISTRY`, `BRIG_VERIFY_IDENTITY` or `BRIG_VERIFY_ISSUER` replaced the one Brig ships. Omitted under `off` |
 | `bootAssets` | for a profile that boots a kernel bundle: `verified`, and the bundle `digest` whose signature verified |
 | `policies` | each policy bound at boot, in merge order, with its `name` and the sha256 `digest` of the document as Brig parsed it. A policy edited since applies at the next boot, so its digest here can differ from the file now |
+| `relaxation` | what a relaxation of a host lease let the sandbox start with: its `id`, its `notAfter`, the `name` and `digest` of each Brigfile route in `routes`, and the nofire `tools` it was started with, also when the server could not be served then. `routes` and `tools` are omitted when nothing of the relaxation applied. The whole is omitted when there was no relaxation. See [Relaxing the egress](cli-enterprise.md#relaxing-the-egress-brig-policy-relax) |
+| `homeChecks` | the cloud identity checks that the guest home passed before the boot: `aws` for a route that vends, `gcp` for a gcp route. A later run attaches past an identity in that home only for a check listed here. Omitted when none applied |
 
 The record is a file in Brig's state directory. It reports what Brig did, and
 anything that runs as you can rewrite it.
@@ -372,8 +536,13 @@ brig logs claude --follow
 
 ```
 brig logs <ref> [--follow] [--tail N] [--raw]
+brig logs --target <name> [--session <name>] [-f <path>] [--follow] [--tail N] [--raw]
 brig logs --gateway [<ref>]
 ```
+
+With `--target`, `logs` reads the log of a session of a target of the
+repository's [Brigfile](brigfile.md#reach-a-running-session), running or
+stopped. It does not read the Brigfile. It refuses `--gateway`.
 
 | Flag | Meaning |
 | --- | --- |
@@ -399,18 +568,42 @@ brig info claude
 ```
 
 `brig info` prints the execution envelope and boots nothing:
-the sandbox name, the isolation, the guest home, the image, the verification
-mode, the network, every published port and the credentials by name.
-`brig --verbose run` prints the same envelope before it boots.
+the sandbox name, the isolation, the resource budgets, the guest home, the
+image, the verification mode, the network, every published port and the
+credentials by name. `brig --verbose run` prints the same envelope before it
+boots.
 
 The isolation row names the backend and the guest root. The network row
 gives the posture of the running sandbox, and that of the next boot when it
 differs.
 
+The `BUDGETS` row names the resource budgets the runtime confirms it
+enforces beyond memory and CPU count: `tasks`, `disk`, `stdout bytes` and
+`wall time`. When it confirms only some, the row names the rest, as in
+`wall time (not confirmed: tasks, disk, stdout bytes)`. Neither runtime
+confirms one today, so the row says
+`none reported by hull (no task, disk, stdout or wall-time budget confirmed)`.
+`brig info --json` carries the confirmed list as `budgets`. `[]` means that
+nothing confirmed a budget: the runtime reported none, its report failed or
+came too late, or there is no runtime. See [Runtimes](runtimes.md) for how
+Brig asks hull.
+
 If Brig cannot resolve a required secret, `info` fails with exit `6`. For a
 secret marked `required: false`, it prints a warning and exits `0`. Both
 secrets of `claude-code` are optional, so `brig info claude` with neither
 set exits `0`.
+
+```bash
+brig info --target dev [--session <name>] [-f <path>]
+```
+
+With `--target`, `info` reports a session of a target of the repository's
+[Brigfile](brigfile.md#reach-a-running-session): its sandbox, whether it is
+running, its runtime, its profile, its project, its guest home and the
+Brigfile it was started from. It does not read the Brigfile, so it does not
+show what a run of the target gets: `brig plan --target` does. `--json`
+prints `kind: TargetSession`. A session that Brig has no record of, and no
+sandbox for, exits `3`.
 
 ### `brig plan`
 
@@ -570,6 +763,7 @@ changed.
 | `egress` | object, omitted when no policy is bound | `default` (`allow` or `deny`), and the `allow` and `deny` lists. Each rule has a `host` or a `cidr` |
 | `broker` | object, omitted for a run with no route and no MCP server | the `broker` of `brig info --json`, less what only a running broker knows: whether it runs, its pid and port, and the state of its refreshes. The text form prints it as the `BROKER` row, with `refused: see REFUSED` in place of that state |
 | `mcp` | list, omitted for a run with no MCP server | one entry per MCP server, sorted by name, below |
+| `plugins` | list, omitted for a run with no agent plugin | one entry per [agent plugin](profiles.md#plugins), sorted by name: its `name`, its `repo` on GitHub, and its `ref` when one is set |
 | `credentials` | list | one entry per credential, below |
 | `argvExposed` | list of strings, omitted when empty | the variables whose values `BRIG_ENV_ARGV=1` puts on the runtime's command line, by name, sorted |
 | `limits` | object | `mem` in MB and `cpus` |
@@ -587,6 +781,7 @@ route, sorted by name.
 | `upstream` | where the broker sends requests, omitted for a `gcp` route |
 | `services` | for a `gcp` route, the Google APIs it reaches |
 | `secrets` | the names of the secrets in your store that the broker reads for the route |
+| `granted` | `true` when the route's credential is [granted at run time](policies.md#granted-credentials). `secrets` is then empty. Omitted otherwise |
 | `vends` | `true` when the route gives the guest AWS keys |
 | `gitInsteadOf` | the URL prefixes that git in the guest rewrites to the route. Omitted when there are none |
 | `guestEnv` | the names of the guest variables that the route sets. Omitted when there are none |
@@ -600,6 +795,7 @@ Each entry of `mcp` has:
 | `preset` | the preset, omitted when the server has none |
 | `url` | where the broker sends calls |
 | `secrets` | the names of the secrets in your store that the broker reads for the server |
+| `granted` | `true` when the server's credential is granted at run time, as for a route. Omitted otherwise |
 | `tools` | `tools.allow` as the policy wrote it. `*` means every tool |
 
 #### The target object
@@ -608,7 +804,7 @@ Each entry of `mcp` has:
 | --- | --- |
 | `name` | the target |
 | `brigfile` | the Brigfile |
-| `root` | the project root, which is also the project |
+| `root` | the directory that holds the Brigfile, which is also the project unless the target has a `projectDir` |
 | `profile` | `alias` and `source`, such as `builtin:claude-code` |
 | `origins` | where `image`, `mem`, `cpus` and `network` come from: `flag`, `env BRIG_<KEY>`, `target <name>`, or `profile <alias> (<source>)`. `networkAsked` is the posture before a policy changed it, omitted when no policy did |
 | `imagePinned` | `true` when the image is named by digest |
@@ -617,7 +813,8 @@ Each entry of `mcp` has:
 | `args` | the arguments the agent gets |
 
 A mount has `host`, `guest` and `mode`. `mode` is `read-write` for the home
-and the project, and `copy` for a skills directory. Each credential has these
+and the project, and `copy` for a skills directory. The project of a
+target with `projectDir: none` has no `host`: `/work` is in the sandbox. Each credential has these
 fields:
 
 | Field | Values |
@@ -674,10 +871,7 @@ only.
 On macOS, publishing needs the `hvi` backend. On `vz` and `qemu`, Brig
 refuses a run that publishes a port. hull on Linux publishes as `hvi` does,
 on the sandbox's network gateway, so `brig network publish` works on a
-running sandbox there too. On nerdctl, ports are set only when the sandbox
-is created: `brig run --publish` works, and `brig network publish` on a
-running sandbox fails and tells you to remove the sandbox and run again with
-`--publish`.
+running sandbox there too.
 
 ### `brig doctor`
 
@@ -722,12 +916,10 @@ A `bundle` line appears when `brig` runs from the bin directory of the runtime
 bundle without its launcher. See
 [Started without the launcher](troubleshooting.md#started-without-the-launcher).
 
-On Linux with nerdctl or hull, or with no runtime yet, `doctor` adds what a
-run needs from the host: `subids`, `userns` and `uidmap` for a user other than
-root, `devices` (`/dev/vhost-vsock`) for every user, and `cni` for every user
-of nerdctl or of no runtime yet. hull on Linux has no `cni` line: Brig puts
-its sandboxes on a hull network gateway, never on hull's CNI bridge. These
-lines do not change the exit status.
+On Linux, with hull or with no runtime yet, `doctor` adds what a run needs
+from the host: `subids`, `userns` and `uidmap` for a user other than root, and
+`devices` (`/dev/vhost-vsock`) when the run's monitor is qemu, the only one
+that opens it. These lines do not change the exit status.
 
 - For a user other than root, `devices` and `virtual` read `!!` when the
   user reaches the device only through the `kvm` group. A rootless run
@@ -735,11 +927,10 @@ lines do not change the exit status.
   for this user, or be open to everyone.
 - Where AppArmor restricts user namespaces, as on Ubuntu 24.04 and later,
   `userns` looks for a loaded profile that allows a rootless run.
-- For a `nerdctl` or `hull` from outside the runtime bundle, or when no
-  runtime is found, `doctor` adds `tools`: the hypervisor a run boots on,
-  and `oras` when the boot assets are missing. For such a `nerdctl`, the
-  `runtime` line ends with `(not the runtime bundle; see install.sh)`.
-  `doctor` cannot tell whether that runtime boots a sandbox.
+- For a `hull` from outside the runtime bundle, or when no runtime is
+  found, `doctor` adds `tools`: the hypervisor a run boots on, and `oras`
+  when the boot assets are missing. `doctor` cannot tell whether that
+  runtime boots a sandbox.
 
 Doctor checks the image against the trust policy a run of that agent uses,
 with the `BRIG_VERIFY_*` variables applied, per-agent spelling first. The
@@ -1068,7 +1259,8 @@ brig config [--target <name>] [-f <path>] [--json]
 `-f` (or `--file`) reads that Brigfile instead of looking for one. `--json`
 prints `kind: Config`. With `--target` the payload also has a `target`
 object, whose `cpus`, `mem` and `image` each carry a `value` and a `from`
-(`target` or `profile`). A name that is not a target exits `3` and lists the
+(`target` or `profile`). `plugins`, absent when there are none, lists each
+agent plugin with the same `from`. A name that is not a target exits `3` and lists the
 targets there are.
 
 ### `brig init`
@@ -1160,6 +1352,37 @@ sandbox you already removed. The command says whether the sandbox had a
 route registered, and that the sandbox keeps running until you stop it. See
 [Revocation](broker.md#revocation).
 
+```bash
+printf %s "$TOKEN" | brig broker grant brig-claude-code --route inventory --id inv-1 --expires-in 1h
+printf %s "$TOKEN" | brig broker grant brig-claude-code --mcp nofire --id nofire-1 --expires-in 30m
+brig broker ungrant brig-claude-code inv-1
+```
+
+`brig broker grant <sandbox> (--route <name> | --mcp <server>) --id
+<grant-id> --expires-in <duration>` places a credential with the broker for
+one route or one MCP server of a running sandbox whose policy sets
+`credential.grant: required`. It reads the credential from standard input
+and from nowhere else: no flag and no environment variable carries it. The
+broker holds it in memory only, and drops it at the end of `--expires-in`,
+at most 24 hours, when the sandbox is stopped, removed or revoked, and when
+the broker stops. `--id` is 1 to 64 letters, digits, dots, dashes and
+underscores. A second grant for the same target replaces the first.
+
+| Exit | When |
+| --- | --- |
+| `0` | The broker took the grant. The command prints its id, target and expiry, and never the credential |
+| `1` | Standard input is a terminal, is empty, holds more than 16 KiB, or is not valid UTF-8. No broker is running. The broker refused the grant, and the error is its own sentence |
+| `2` | The command line is not a grant: a flag is missing, given twice or unknown, or there is a second operand. No refusal repeats what the command line held |
+
+`brig broker ungrant <sandbox> <grant-id>` revokes one grant, of a route or
+of an MCP server. It prints that the grant is revoked once the broker has
+ended the requests that used it and closed the upstream connections opened
+with it. A grant the broker does not hold is exit `1`. With no broker
+running it says that the broker holds no grant and exits `0`. Neither
+command starts or stops a broker. See [Grants](broker.md#grants), and
+[Granted credentials](security.md#granted-credentials) for who can place
+one.
+
 ### `brig telemetry`
 
 ```bash
@@ -1234,7 +1457,7 @@ the agent.
 | Position | Flags |
 | --- | --- |
 | Global | `--verbose`, `-q`/`--quiet`, `--json` |
-| Run-line | `--image`, `--home`, `--mem`, `--cpus`, `--no-project`, `-d`/`--detach`, `--skills`, `--network`, `--offline`, `--isolation`, `--publish` and `--json` |
+| Run-line | `--image`, `--home`, `--mem`, `--cpus`, `--no-project`, `-d`/`--detach`, `--skills`, `--network`, `--offline`, `--tty`, `--no-tty`, `--user`, `--workdir`, `--pass-env`, `--isolation`, `--publish` and `--json` |
 
 Brig refuses any other flag in the global position by name:
 
@@ -1292,8 +1515,13 @@ On a run line with no ref, `--target`, `--session`, `-f`, `--approve` and
 | `-d`, `--detach` | (none) | off | start the sandbox, print its name and exit, without attaching. Only `run` acts on it. `sh`, `stop`, `rm`, `info` and `plan` accept it and ignore it |
 | `--skills` | (none) | off | copy your own `~/.claude` skills and plugins into the guest home. The host copy is never written. Same as `BRIG_SKILLS=1` |
 | `--network MODE` | `shared`, `isolated` or `offline` | the posture an existing sandbox was started with, then the profile's `network:`, then `isolated` (`shared` on `vz` or `qemu` when nothing names a posture) | the sandbox's network posture. A verb without the flag does not change the posture of a sandbox. If Brig cannot establish the posture of an existing sandbox, name one with this flag or `BRIG_NETWORK`. See [policies.md](policies.md) |
+| `--tty` | (none) | off | run the agent or the command on a guest terminal, even when Brig's stdin or stdout is not a terminal. Refused together with `--no-tty` as a usage error. `run`, `sh` and `exec` take both flags; a verb that runs no command refuses them |
+| `--no-tty` | (none) | off | run the agent or the command on plain pipes, even at a terminal. Without either flag, Brig uses a guest terminal when its stdin and stdout are both terminals, and for `brig sh` with no command when its stdin is a terminal |
+| `--user USER` | a guest user, optionally `USER:GROUP` | the image's own user | with `sh` and `exec`: run the command as this guest user. No other verb takes it. See [`brig sh`](#brig-sh) |
+| `--workdir DIR` | an absolute guest directory | the project, or the guest home | with `sh` and `exec`: run the command in this guest directory. No other verb takes it |
+| `--pass-env NAME` | the name of a variable in Brig's environment | nothing added | with `sh` and `exec`: give the command this variable, beside what the session binds. Repeatable. No other verb takes it, and `--target` refuses it. See [`brig sh`](#brig-sh) |
 | `--offline` | (none) | off | shorthand for `--network offline`: the agent runs with its guest home, and nothing leaves the sandbox. Refused together with a different `--network` value. `pi` has its own `--offline`, which Brig reads first, so `brig run pi -- --offline` is how to pass it through |
-| `--isolation MODE` | `microvm` | off | require a microVM. The run is refused with exit `7` unless the `ISOLATION` row says `microVM`, so a `container`, an `unknown` boundary and docker are all refused, and the refusal names the setting to change. It has no variable and no profile field, so nothing a run inherits can weaken it. It is refused, not forwarded, when it stands in the agent's arguments, where Brig would not read it; after `--` and in a `brig sh` command it is the agent's or the guest's own. `container` is not a value: a shim that shares the host kernel is refused without being asked. See [Exit 7 cases](#exit-7-cases) |
+| `--isolation MODE` | `microvm` | off | require a microVM. The run is refused with exit `7` unless the `ISOLATION` row says `microVM`, so a `container` or an `unknown` boundary is refused. It has no variable and no profile field, so nothing a run inherits can weaken it. It is refused, not forwarded, when it stands in the agent's arguments, where Brig would not read it; after `--` and in a `brig sh` command it is the agent's or the guest's own. `microvm` is the only value. See [Exit 7 cases](#exit-7-cases) |
 | `--publish PORT` | `3000`, `8080:80`, `127.0.0.1:8080:80`, `5353:53/udp` | nothing published | open a guest port on the host. Repeatable. Binds to `127.0.0.1` unless the address says otherwise. There is no `-p`, which stays the agent's flag. See [`brig network`](#brig-network) |
 
 A flag wins over its [environment variable](#environment-variables), and
@@ -1302,6 +1530,27 @@ the variable wins over the profile's field.
 `--mem` and `--cpus` take a positive whole number. Brig refuses anything
 else, including `0`.
 
+A sandbox gets its size when it boots. When you give `--mem` or `--cpus` to
+`brig run <ref>` or `brig sh` for a sandbox that is already running and the
+size is not the same, Brig prints a warning and restarts the sandbox with the
+new size. The restart disconnects any other session that uses
+the sandbox. If you ask for more vCPUs than the host has, Brig does not restart
+a sandbox that already has all of the host's vCPUs. If the runtime cannot
+report the size of the sandbox, Brig keeps the sandbox running, prints a
+warning, and names the `brig stop` to run before you run it again.
+
+Only the flags restart a running sandbox. A size from `BRIG_MEM` or
+`BRIG_CPUS`, from the agent's profile or from a Brigfile target applies when
+Brig boots a sandbox that is not running. Brig also restarts a running sandbox
+for other reasons, for example for a change of network posture. That restart
+keeps the memory and the vCPUs the sandbox had, except a figure that you give
+with a flag.
+
+A session of a Brigfile target is different. A size flag, or a changed size
+in the Brigfile, is a changed configuration: `brig run --target` refuses it
+and names `--recreate`. See
+[A changed configuration](brigfile.md#a-changed-configuration).
+
 ## `--json` output
 
 Which verbs accept `--json` depends on its position.
@@ -1309,7 +1558,7 @@ Which verbs accept `--json` depends on its position.
 | Verb | Where `--json` is accepted | Shape |
 | --- | --- | --- |
 | `ls` | global, or local after `ls` | envelope |
-| `info` | global, or local on the run line | envelope |
+| `info` | global, or local on the run line | envelope; `kind: TargetSession` with `--target` |
 | `plan` | global, or local on the run line | envelope, `kind: Plan` |
 | `doctor` | global, or local after `doctor` | envelope |
 | `version` | global, or local after `version` | envelope |
@@ -1429,35 +1678,21 @@ An egress policy is one such property. `brig run` and `brig sh`, and the
 retired spelling of `brig sh`, refuse a policy with `7`:
 
 - on `vz` or `qemu`
-- on docker
 - on `hvi`, when the runtime is too old to enforce it or Brig cannot check
 - on hull on Linux, when the gateway is too old to enforce it or Brig cannot
   check; the refusal names `hull on io.containerd.urunc.v2`
-- on nerdctl, when Brig cannot check that the host enforces it
 - on a macOS backend that Brig does not know
 
 `brig policy check` refuses the policy with `7` before a run is tried: on
-`vz` or `qemu` and on docker. It does not run the probes a
+`vz` or `qemu`. It does not run the probes a
 run makes, so it passes the cases above that need one.
 
 The code is `7` whether a flag, `BRIG_NETWORK` or the profile's `network:`
 chose the posture.
 
 `--isolation microvm` is refused with `7` for every run whose `ISOLATION` row
-is not `microVM`:
-
-- on a shim that shares the host kernel, such as `runc`
-- on a shim that Brig cannot place, which the row calls `unknown`
-- on docker, however a run came to drive it: `BRIG_RUNTIME_BIN`, a profile's
-  `runtimeBin`, or the fallback taken when nerdctl is not on `PATH`
-- with no runtime to ask
-- when the run joins a sandbox that is already up and was created on a shim of
-  any of those kinds. Brig reads the shim off the runtime, so unsetting the
-  variable that chose it does not help: `brig rm` the sandbox, and the next run
-  boots a new one
-
-The refusal comes before the refusal for a shim that shares the host kernel,
-which exits `1` when the run does not name the flag.
+is not `microVM`, and with no runtime to ask. hull boots every sandbox as a
+microVM, so its row says `microVM`.
 
 `brig info --isolation microvm` refuses on the same ground, with the same error
 and exit `7`, and prints no report, so a script can use it as the check that
@@ -1465,11 +1700,11 @@ comes before a run. `brig plan --isolation microvm` shows the refusal as a
 `REFUSED` row and exits `0`.
 
 A [route](broker.md#route-modes) is refused with `7` too, where the run
-cannot serve it: on `vz` or `qemu`, on docker, with no network, and on an
+cannot serve it: on `vz` or `qemu`, with no network, and on an
 `hvi` runtime too old to serve routes. So is a route in a mode this build of
 Brig does not serve.
 
-`brig network publish` refuses with `7` on `vz`, `qemu`, docker and a macOS
+`brig network publish` refuses with `7` on `vz`, `qemu` and a macOS
 backend that Brig does not know. On `hvi` and hull on Linux it records the
 port, and the next run refuses with `7` if Brig cannot check the gateway.
 
@@ -1512,8 +1747,8 @@ upper case, with each dash changed to an underscore: `claude-code` reads
 `BRIG_CLAUDE_CODE_MEM` ahead of `BRIG_MEM`.
 
 Some settings have no per-agent form: the directories, the runtime choice,
-the boot-asset and gateway paths, and `BRIG_ENV_ARGV`. The tables mark
-them "global only".
+the boot-asset and gateway paths, the secret store, and `BRIG_ENV_ARGV`. The
+tables mark them "global only".
 
 ### Sandbox and profile locations
 
@@ -1568,6 +1803,19 @@ profile's binding wins and Brig warns about the name. See
 [Authentication](authentication.md) and [Secrets](secrets.md) cover what
 each of these does with the credential in the guest.
 
+### Secret store
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `BRIG_SECRET_STORE` (global only) | `keyring` | where Brig keeps its secrets, its login token and its host record: `keyring`, the system keyring, or `gcp-secret-manager`, Google Cloud Secret Manager reached with the VM's own service account. Any other value is refused. Brig never falls back from one store to the other. See [A server with no keyring](secrets.md#a-server-with-no-keyring) |
+| `BRIG_SECRET_STORE_GCP_PROJECT` (global only) | (none) | the Google Cloud project that holds the secrets. Required with `gcp-secret-manager`, and must be a project id |
+| `BRIG_SECRET_STORE_PREFIX` (global only) | (none) | begins every secret id Brig writes to a remote store. Required with `gcp-secret-manager`, and each host needs a prefix of its own: hosts that share one share a host record and a login. Lower-case letters and digits, from a letter, at most 40 bytes. It holds no `-`: Brig adds one after it, which keeps the ids of two prefixes apart. Any other value is refused |
+
+Brig reads these from its own environment. A run does not forward them into
+a guest unless you name one in `BRIG_FORWARD_ENV` or a profile's `env:`.
+`brig sh --pass-env` refuses a `BRIG_` name. A Brigfile approval does not cover
+them.
+
 ### Image verification
 
 | Variable | Default | Meaning |
@@ -1592,16 +1840,15 @@ does and does not catch.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `BRIG_RUNTIME` (global only) | `hull` on macOS. On Linux, `hull` when a `hull` is on `PATH`, else `nerdctl` | which runtime to drive. A session stays on the runtime that booted it. Under hull, a run, `brig stop` and `brig rm` refuse a session booted on nerdctl. On Linux, a session that an older release recorded with no runtime counts as booted on nerdctl. `BRIG_RUNTIME=nerdctl brig rm <ref>` removes it, and `brig rm --forget <ref>` forgets it once nerdctl is gone |
-| `BRIG_RUNTIME_BIN` (global only) | `hull` on the `hull` runtime, `nerdctl` then `docker` on the `nerdctl` runtime, each found on `PATH` | path to that binary. `BRIG_RUNTIME` picks the runtime first, and this only overrides its executable |
+| `BRIG_RUNTIME` (global only) | `hull` | which runtime to drive. `hull` is the only value. `nerdctl`, removed in v0.8.0, is refused with exit `4` on every verb that needs a runtime, and any other value, `docker` included, is refused as unknown. A session stays on the runtime that booted it: a run, `brig stop` and `brig rm` refuse a session booted on nerdctl or docker, and `brig rm --forget <ref>` forgets it. On Linux, a session that an older release recorded with no runtime counts as booted on nerdctl. See [The nerdctl runtime](migration.md#the-nerdctl-runtime) |
+| `BRIG_RUNTIME_BIN` (global only) | `hull`, found on `PATH` | path to the `hull` binary |
 | `BRIG_HYPERVISOR` | the agent's own `hypervisor:` field, else `hvi`, or `vz` on macOS for a `gui` profile | `vz`, `hvi` or `qemu` on macOS. On Linux, for a `genericBoot` profile: `hvi`, `cloud-hypervisor`, `qemu` or `firecracker`, with `vz` and an empty value meaning `hvi`. Wins over the agent's own field when set |
 | `BRIG_ROOTFS_MODE` | unset: `overlay-block` where the host can build it, else the runtime's own root | The root of a `genericBoot` profile whose `rootfsType` is unset or `virtiofs`. `overlay-block` boots the image read-only with a sparse 16 GiB writable disk per sandbox. Unset, Brig falls back to the runtime's own root without a message. Set to `overlay-block`, a host that cannot build it refuses the run and says why. `virtiofs` keeps the runtime's own root. Any other value is refused, as is `overlay-block` on another profile or next to a `block` or `9pfs` rootfs type. The overlay needs `brew install e2fsprogs` on macOS (`vz` and `hvi`), and the overlayfs snapshotter and `mke2fs` on Linux (`hvi`, `cloud-hypervisor` and `qemu`). `brig doctor` says whether the overlay is available. See [The guest root of a generic boot](runtimes.md#the-guest-root-of-a-generic-boot) |
 | `BRIG_ROOTFS_TYPE` | the agent's own `rootfsType:` field | `block`, `virtiofs` or `9pfs`, how the guest root reaches the microVM on macOS. `block` and `9pfs` keep the runtime's own root, and unset or `virtiofs` takes the overlay root where `BRIG_ROOTFS_MODE` allows it. Brig refuses a profile's `rootfsType:` outside that set, but does not check this variable |
-| `BRIG_CONTAINERD_RUNTIME` (global only) | `io.containerd.urunc.v2` | Linux only, on the `nerdctl` runtime: the containerd shim that boots the sandbox as a microVM. Another microVM shim is accepted. A shim that Brig knows shares the host kernel, such as `runc`, `crun`, `containerd-shim-runc-v2` or `io.containerd.runc.v2`, is refused, by name or by path. The `ISOLATION` row names the variable when it is set. hull does not read it, and says so when it is set |
 
 On macOS, `hvi` is the only backend that enforces an attached egress policy
 or `--network isolated`, and it needs macOS 15 or newer. Linux supports the
-isolated posture too, and enforces egress policies with nerdctl. `vz` is the
+isolated posture too, and enforces egress policies with hull. `vz` is the
 only backend with a graphical console. See [Runtimes](runtimes.md).
 
 <details><summary>macOS 14</summary>

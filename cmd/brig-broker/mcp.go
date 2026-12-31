@@ -95,6 +95,13 @@ type mcpServers struct {
 	workload secret.Workload
 	// servers are the sandbox's servers, expanded, by name.
 	servers map[string]mcpServer
+	// registration numbers this registration among the MCP registrations the
+	// broker was sent, from 1. It is not part of what sameMCP compares: the
+	// same servers again keep the stored data, and so the number, as they
+	// keep the tokens. A registration after a removal has another. A grant
+	// records the number it was placed for, and a call that was authorized
+	// under another one does not use it.
+	registration uint64
 }
 
 // mcpServer is one registered MCP server. source is not part of its
@@ -102,10 +109,20 @@ type mcpServers struct {
 // never does, so the same servers can arrive with another source or none. A
 // registration of the same servers with a source replaces the stored one in
 // place, and one without keeps it, so neither revokes the running agent's
-// token. source holds nil for a server with no source.
+// token. source holds nil for a server with no source. sendSandboxName
+// follows from the server's preset, so sameMCP need not compare it.
+//
+// supplied is what the registration that carried the stored source said of
+// the server: the injector.MCPSupplied of a server of a supplied set, or nil
+// for a server of the person's. It says whose credential source holds, which
+// the source alone does not: its arguments mean nothing to the broker. It is
+// stored with source and read by keepMCP, both under s.mu. On the data of a
+// registration that is being judged, it is what that registration names.
 type mcpServer struct {
-	server v1alpha1.MCPServer
-	source *atomic.Pointer[mcpproxy.Source]
+	server          v1alpha1.MCPServer
+	source          *atomic.Pointer[mcpproxy.Source]
+	supplied        *atomic.Pointer[injector.MCPSupplied]
+	sendSandboxName bool
 }
 
 // sameMCP reports whether two registrations name the same workload and the
@@ -124,9 +141,69 @@ func sameMCP(prev, next any) bool {
 	return true
 }
 
-// updateMCP takes into prev each source next carries, for a registration
-// sameMCP accepted, and drops the cached token of a source no registration
-// uses any more. s.mu is held.
+// foreignSourceError refuses a registration that would keep a credential
+// source that is not its own. See keepMCP.
+type foreignSourceError struct{ server, want, held string }
+
+func (e foreignSourceError) Error() string {
+	return fmt.Sprintf("mcp %s: the registration names it a server of %s and carries no credential source, and "+
+		"the source held for it is of %s", e.server, e.want, e.held)
+}
+
+// suppliedBy names whose credential source a server's is, for a refusal:
+// the supplied set by the deployment it signs in at, or a policy of the
+// person's. A deployment comes from the control socket and is quoted, so it
+// cannot make the refusal read as something else.
+func suppliedBy(sup *injector.MCPSupplied) string {
+	switch {
+	case sup == nil:
+		return "a policy on this host"
+	case sup.Deployment == "":
+		return "a supplied policy that names no deployment"
+	}
+	return fmt.Sprintf("a supplied policy that signs in at %q", sup.Deployment)
+}
+
+// keepMCP refuses a registration sameMCP accepted that would keep, for a
+// server of a supplied set, a credential source that is not that set's own.
+//
+// brig registers the servers of a supplied set with no source when the
+// deployment that names their address does not answer, so that the source
+// held, and the token of the agent already running, outlive the outage. But
+// sameMCP compares servers, not sources, and the source held can be another
+// one for the same server: the person's own nofire server at the deployment
+// brig login uses, registered before the set named the preset, or the set's
+// own from a deployment the host was enrolled with before. Kept, it would
+// answer for the set's server with a credential of another deployment until
+// a run reached the set's own.
+//
+// So a registration that names a supplied set for a server and carries no
+// source keeps the source held only when that source was registered for the
+// same: a supplied set that signs in at the same deployment. A registration
+// that names no set keeps the source held as it always did, which is how
+// brigd registers. One that carries a source replaces the one held, and has
+// nothing to keep. s.mu is held.
+func keepMCP(prev, next any) error {
+	p, n := prev.(mcpServers), next.(mcpServers)
+	for name, ns := range n.servers {
+		want := ns.supplied.Load()
+		held := p.servers[name]
+		// A server with no source held is served with the secret it names,
+		// and sameMCP found the two servers equal, the secret included.
+		if want == nil || ns.source.Load() != nil || held.source.Load() == nil {
+			continue
+		}
+		if by := held.supplied.Load(); by == nil || *by != *want {
+			return foreignSourceError{server: name, want: suppliedBy(want), held: suppliedBy(by)}
+		}
+	}
+	return nil
+}
+
+// updateMCP takes into prev each source next carries, with what next says of
+// whose it is, for a registration sameMCP accepted and keepMCP did not
+// refuse, and drops the cached token of a source no registration uses any
+// more. s.mu is held.
 func (s *server) updateMCP(prev, next any) {
 	p, n := prev.(mcpServers), next.(mcpServers)
 	var replaced []mcpproxy.Source
@@ -135,6 +212,7 @@ func (s *server) updateMCP(prev, next any) {
 		if src == nil {
 			continue
 		}
+		p.servers[name].supplied.Store(ns.supplied.Load())
 		if old := p.servers[name].source.Swap(src); old != nil {
 			replaced = append(replaced, *old)
 		}
@@ -160,6 +238,9 @@ func freshMCP(next any) error {
 // registration that no other registration uses, so a removed or revoked
 // sandbox leaves no token behind. s.mu is held.
 func (s *server) droppedMCP(data any) {
+	// The grants placed for its servers go with the registration, as the
+	// grants of a route go with the routes.
+	s.grants.drop(data.(mcpServers).workload.Sandbox, causeSandbox, grantOfMCP)
 	var srcs []mcpproxy.Source
 	for _, sv := range data.(mcpServers).servers {
 		if src := sv.source.Load(); src != nil {
@@ -200,6 +281,7 @@ func (s *server) mcpService(hostKey []byte) *guestService {
 		tokenType: mcpTokenType,
 		hostKey:   hostKey,
 		same:      sameMCP,
+		keeps:     keepMCP,
 		update:    s.updateMCP,
 		fresh:     freshMCP,
 		dropped:   s.droppedMCP,
@@ -272,6 +354,11 @@ func (s *server) addMCP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	// Refused before anything is checked or registered, as a route
+	// registration is.
+	if s.refuseOtherStore(w, r) {
+		return
+	}
 	internal, err := brigInternalAddr(req.BrigInternal)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("sandbox %s: %v", req.ID, err), http.StatusBadRequest)
@@ -309,6 +396,15 @@ func (s *server) addMCP(w http.ResponseWriter, r *http.Request) {
 		// goes to the source's URL alone, never to one a policy wrote.
 		source := new(atomic.Pointer[mcpproxy.Source])
 		if src := sv.Source; src != nil {
+			// A server whose credential is granted takes it from the grant
+			// alone. A source beside it would be a second credential for the
+			// same server, from the build and not from whoever grants.
+			if e.Credential.Granted() {
+				http.Error(w, fmt.Sprintf("sandbox %s: mcp %s: the server's credential is granted at run time "+
+					"(credential.grant), and the registration carries a credential source for it", req.ID, e.Name),
+					http.StatusBadRequest)
+				return
+			}
 			if flags := s.nodeFlags(); flags != "" {
 				// A node broker runs no brig of the host's: the helper would
 				// run with the node daemon's environment.
@@ -325,9 +421,21 @@ func (s *server) addMCP(w http.ResponseWriter, r *http.Request) {
 			source.Store(&mcpproxy.Source{URL: src.URL, Args: slices.Clone(src.Args)})
 			sources = append(sources, *source.Load())
 		}
-		servers[e.Name] = mcpServer{server: e, source: source}
+		// Copied, so the registration holds nothing of the request.
+		supplied := new(atomic.Pointer[injector.MCPSupplied])
+		if sup := sv.Supplied; sup != nil {
+			supplied.Store(&injector.MCPSupplied{Deployment: sup.Deployment})
+		}
+		// sendSandboxName is read from the preset the broker expanded, not
+		// from the registration, so neither brig nor a policy turns it on.
+		servers[e.Name] = mcpServer{server: e, source: source, supplied: supplied,
+			sendSandboxName: policy.MCPPresetSendsSandboxName(e.Preset)}
 	}
-	data := mcpServers{workload: secret.Workload{Sandbox: req.ID, Profile: req.Profile}, servers: servers}
+	// The number is drawn for every registration that is sent. One the
+	// registry refuses, or takes as the same servers again, leaves its number
+	// unused.
+	data := mcpServers{workload: secret.Workload{Sandbox: req.ID, Profile: req.Profile}, servers: servers,
+		registration: s.mcpRegistrations.Add(1)}
 	resp, status, err := s.registerService(mcpKind, req.ID, internal, data)
 	if err != nil {
 		serviceRefusal(w, err, status)
@@ -369,12 +477,18 @@ func (s *server) mintMCP(w http.ResponseWriter, r *http.Request) {
 
 // serviceRefusal answers a refused registration or mint with status. A
 // revoked sandbox is a 403 with the revoked refusal header, so brig names
-// the revocation as it does for a refused registration of routes.
+// the revocation as it does for a refused registration of routes. A
+// registration keepMCP refused carries the mcp-source header on its 409, so
+// brig can tell the person why a server left a running sandbox, where any
+// other 409 is a set of servers that changed.
 func serviceRefusal(w http.ResponseWriter, err error, status int) {
 	var rev revokedError
 	if errors.As(err, &rev) {
 		w.Header().Set(injector.RefusalHeader, injector.RefusalRevoked)
 		status = http.StatusForbidden
+	}
+	if errors.As(err, new(foreignSourceError)) {
+		w.Header().Set(injector.RefusalHeader, injector.RefusalMCPSource)
 	}
 	http.Error(w, err.Error(), status)
 }
@@ -447,14 +561,55 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request, id, session, n
 		return
 	}
 	defer s.mcpGate.release(id)
+	target := mcpproxy.Target{Server: srv.server, Source: srv.source.Load(),
+		SendSandboxName: srv.sendSandboxName}
+	// A server with a granted credential is served from a live grant and from
+	// nothing else. The grant is taken after the body is read and the slot is
+	// held, so a guest that trickles its body does not hold a grant that a
+	// revoke then waits for.
+	//
+	// The grant is asked for under the registration this call was authorized
+	// under. The body read above is the guest's to stretch, and the MCP
+	// servers can be removed and registered again meanwhile, with another url
+	// under the same name and a grant placed for it. This call still has the
+	// server of the old registration in srv, so that grant is not its grant.
+	// The end of the old registration also ends the call's context, and a
+	// transport that honours a context sends nothing for it. The check does
+	// not rest on that: the value never leaves the table for such a call, and
+	// the call gets an answer and an audit line instead of a cut connection.
+	var g *grant
+	if srv.server.Credential.Granted() {
+		var done func()
+		g, done, err = s.mcpGrant(id, name, reg.registration)
+		if errors.Is(err, broker.ErrGrantRegistration) {
+			http.Error(w, "brig broker: the credential granted to mcp server "+name+" was placed for another "+
+				"registration of the sandbox than the one this call was sent under", http.StatusForbidden)
+			refuse("grant.registration", http.StatusForbidden)
+			return
+		}
+		if err != nil {
+			http.Error(w, "brig broker: mcp server "+name+" takes a credential granted at run time, and none is "+
+				"granted to it now", http.StatusForbidden)
+			refuse("grant.missing", http.StatusForbidden)
+			return
+		}
+		defer done()
+		target.Grant, target.Source = s.grants.proxyGrant(g), nil
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), mcpCallTimeout)
 	defer cancel()
+	if g != nil {
+		// The end of the grant ends the call: the upstream request loses
+		// its context, and a write to a guest that stopped reading is cut.
+		over := broker.EndWithGrant(g.ctx, w, cancel)
+		defer over()
+	}
 	// The context stops the upstream, and not a write to a guest that
 	// stopped reading: once the socket is full that write blocks until the
-	// guest closes. The write deadline cuts it at the same time; closing
-	// the connection then gives crypto/tls's close_notify up to 5 s more.
-	// Its error is ignored, as for the read deadline: the brig.internal
-	// server's connections support it.
+	// guest closes. The write deadline cuts it at the same time, and
+	// guestConn keeps the close that follows from blocking on the same
+	// socket. Its error is ignored, as for the read deadline: the
+	// brig.internal server's connections support it.
 	_ = rc.SetWriteDeadline(time.Now().Add(mcpCallTimeout))
 	// A revoke ends the request's context, which stops the upstream but not
 	// a write already blocked on a guest that stopped reading. With routes
@@ -467,7 +622,8 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request, id, session, n
 	// resolved for it, as a route of that session resolves.
 	wl := reg.workload
 	wl.Session = session
-	s.mcpProxy.Serve(w, r.WithContext(ctx), mcpproxy.Target{Sandbox: wl, Server: srv.server, Source: srv.source.Load()})
+	target.Sandbox = wl
+	s.mcpProxy.Serve(w, r.WithContext(ctx), target)
 }
 
 // writeMCPAudit writes the line of one MCP request refused before the proxy.
@@ -501,5 +657,9 @@ func (s *server) writeMCPRecord(rec mcpproxy.Record) {
 	}
 	attrs = append(attrs, slog.String("verdict", string(rec.Verdict)), slog.Int("status", rec.Status),
 		slog.Duration("dur", rec.Duration))
+	// The id of the grant the call used, as on the line of a route request.
+	if rec.Grant != "" {
+		attrs = append(attrs, slog.String("grant", rec.Grant))
+	}
 	s.auditLog.LogAttrs(context.Background(), slog.LevelInfo, "broker", attrs...)
 }

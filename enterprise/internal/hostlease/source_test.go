@@ -137,6 +137,7 @@ func TestPolicySourceRefusals(t *testing.T) {
 	}{
 		{"host revoked", 403, `{"error":{"code":"host_revoked"}}`, "revoked this host", true},
 		{"host contained", 403, `{"error":{"code":"host_revoked","message":"This host is contained. An admin can release it.","reason":"contained"}}`, "contained this host", true},
+		{"host key off", 403, `{"error":{"code":"host_revoked","message":"This host's key is turned off. An owner or an admin can reinstate it.","reason":"key_off"}}`, "turned this host's key off", true},
 		{"host revoked, unknown reason", 403, `{"error":{"code":"host_revoked","reason":"paused"}}`, "revoked this host", true},
 		{"sign-in invalid", 401, ``, "brig login", true},
 		{"policy revoked", 409, `{"error":{"code":"policy_revoked"}}`, "was revoked", true},
@@ -178,6 +179,21 @@ func TestPolicySourceNotEnrolledHasNoOpinion(t *testing.T) {
 	}{
 		{"no host record", func(*sourceEnv) {}},
 		{"not signed in", func(e *sourceEnv) { *e.token = TokenResult{} }},
+		// A run started by hand on a managed host goes as on a host with no
+		// record: nothing serves a managed host yet.
+		{"a managed host record", func(e *sourceEnv) {
+			rec := e.rec
+			rec.Managed = true
+			st, _ := e.r.OpenStore(context.Background())
+			// A managed record does not replace a laptop's, so it replaces
+			// none here.
+			if err := st.Delete(rec.Deployment); err != nil {
+				panic(err)
+			}
+			if err := st.Save(rec); err != nil {
+				panic(err)
+			}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newSourceEnv(t, tc.name != "no host record")
@@ -201,6 +217,154 @@ func TestPolicySourceNotEnrolledHasNoOpinion(t *testing.T) {
 				t.Error("a host that is not enrolled wrote files")
 			}
 		})
+	}
+}
+
+// keepLeaseOf enrolls the host with deployment, as brig login does: a host
+// record, changed by edit when it is not nil, and the first lease.
+func (e *sourceEnv) keepLeaseOf(t *testing.T, deployment string, edit func(*HostRecord)) {
+	t.Helper()
+	rec := e.rec
+	rec.Deployment = deployment
+	if edit != nil {
+		edit(&rec)
+	}
+	st, err := e.r.OpenStore(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+	e.keepLeaseOnly(t, deployment)
+}
+
+func (e *sourceEnv) keepLeaseOnly(t *testing.T, deployment string) {
+	t.Helper()
+	if err := e.leases.Accept(deployment, Lease{Signed: Signed{Statement: []byte("s"), Signature: []byte("g"), KeyID: "k"}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A run asks the deployment BRIG_NOFIRE_URL names, else the default. On a host
+// enrolled only with another one it says so once, and still asks nobody.
+func TestPolicySourceSaysTheHostIsEnrolledElsewhere(t *testing.T) {
+	const one = "brig: this host is not enrolled with https://my.nofire.ai, but it is enrolled with https://one.example. This run asks for no lease and uses your local policies. BRIG_NOFIRE_URL selects the deployment\n"
+	const two = "brig: this host is not enrolled with https://my.nofire.ai, but it is enrolled with https://one.example, https://two.example. This run asks for no lease and uses your local policies. BRIG_NOFIRE_URL selects the deployment\n"
+	enrollOne := func(t *testing.T, e *sourceEnv) { e.keepLeaseOf(t, "https://one.example", nil) }
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, e *sourceEnv)
+		v     wrap.Verbosity
+		want  string
+	}{
+		{"another deployment", enrollOne, wrap.Normal, one},
+		{"two other deployments", func(t *testing.T, e *sourceEnv) {
+			e.keepLeaseOf(t, "https://two.example", nil)
+			enrollOne(t, e)
+		}, wrap.Normal, two},
+		{"not signed in", func(t *testing.T, e *sourceEnv) {
+			enrollOne(t, e)
+			*e.token = TokenResult{}
+		}, wrap.Normal, one},
+		{"quiet", enrollOne, wrap.Quiet, ""},
+		{"no records at all", func(*testing.T, *sourceEnv) {}, wrap.Normal, ""},
+		{"a lease file with no host record", func(t *testing.T, e *sourceEnv) {
+			e.keepLeaseOnly(t, "https://one.example")
+		}, wrap.Normal, ""},
+		{"a revoked record", func(t *testing.T, e *sourceEnv) {
+			e.keepLeaseOf(t, "https://one.example", func(r *HostRecord) { r.Revoked = true })
+		}, wrap.Normal, ""},
+		{"a managed host's record", func(t *testing.T, e *sourceEnv) {
+			e.keepLeaseOf(t, "https://one.example", func(r *HostRecord) { r.Managed = true })
+		}, wrap.Normal, ""},
+		{"a record pinned to ed25519", func(t *testing.T, e *sourceEnv) {
+			e.keepLeaseOf(t, "https://one.example", func(r *HostRecord) { r.SigningAlgorithm = "" })
+		}, wrap.Normal, ""},
+		{"a record made on another machine", func(t *testing.T, e *sourceEnv) {
+			e.keepLeaseOf(t, "https://one.example", func(r *HostRecord) { r.MachineID = "OTHER-MACHINE" })
+		}, wrap.Normal, ""},
+		{"the machine id cannot be read", func(t *testing.T, e *sourceEnv) {
+			e.keepLeaseOf(t, "https://one.example", func(r *HostRecord) { r.MachineID = "OTHER-MACHINE" })
+			e.r.MachineID = func() (string, error) { return "", errors.New("no machine id") }
+		}, wrap.Normal, one},
+		{"the other record cannot be read", func(t *testing.T, e *sourceEnv) {
+			enrollOne(t, e)
+			// The second open is the one for the other deployment.
+			open, opens := e.r.OpenStore, 0
+			e.r.OpenStore = func(ctx context.Context) (Store, error) {
+				if opens++; opens == 2 {
+					return nil, errors.New("the keychain is locked")
+				}
+				return open(ctx)
+			}
+		}, wrap.Normal, ""},
+		{"the lease store cannot be opened", func(t *testing.T, e *sourceEnv) {
+			enrollOne(t, e)
+			e.r.Leases = func() (*LeaseStore, error) { return nil, errors.New("no home") }
+		}, wrap.Normal, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("BRIG_NOFIRE_URL", "")
+			e := newSourceEnv(t, false)
+			e.r.Deployment = nil
+			e.status(500, "")
+			tc.setup(t, e)
+			// A second question in the same run prints nothing more.
+			for range 2 {
+				if set, err := e.ask(tc.v); set != nil || err != nil {
+					t.Fatalf("set = %+v, err = %v", set, err)
+				}
+			}
+			if e.out.String() != tc.want {
+				t.Errorf("printed %q, want %q", e.out.String(), tc.want)
+			}
+			if d := e.r.Decision(); d.Outcome != NotEnrolled {
+				t.Errorf("outcome = %s", d.Outcome)
+			}
+		})
+	}
+}
+
+// A quiet run would drop the line, so it must not wait on the keychain for it:
+// it reads the record of its own deployment and looks no further.
+func TestPolicySourceQuietDoesNotLookForOtherEnrollments(t *testing.T) {
+	t.Setenv("BRIG_NOFIRE_URL", "")
+	e := newSourceEnv(t, false)
+	e.r.Deployment = nil
+	e.keepLeaseOf(t, "https://one.example", nil)
+	open, opens := e.r.OpenStore, 0
+	e.r.OpenStore = func(ctx context.Context) (Store, error) {
+		opens++
+		return open(ctx)
+	}
+	e.r.Leases = func() (*LeaseStore, error) {
+		t.Error("a quiet run listed the kept leases")
+		return e.leases, nil
+	}
+	if set, err := e.ask(wrap.Quiet); set != nil || err != nil {
+		t.Fatalf("set = %+v, err = %v", set, err)
+	}
+	if opens != 1 {
+		t.Errorf("the host record store was opened %d times, want once", opens)
+	}
+}
+
+// The deployment that was signed in to with a URL argument is never asked by a
+// run that resolves another: the line is all it gets.
+func TestPolicySourceNeverAsksTheOtherDeployment(t *testing.T) {
+	t.Setenv("BRIG_NOFIRE_URL", "")
+	e := newSourceEnv(t, false)
+	e.r.Deployment = nil
+	e.serve(t, statementMap(policyMap("team", 5, docYAML)))
+	e.keepLeaseOf(t, e.srv.URL, nil)
+	set, err := e.ask(wrap.Normal)
+	if set != nil || err != nil || e.hits.Load() != 0 {
+		t.Fatalf("set = %+v, err = %v, hits = %d", set, err, e.hits.Load())
+	}
+	want := "brig: this host is not enrolled with https://my.nofire.ai, but it is enrolled with " + e.srv.URL + ". This run asks for no lease and uses your local policies. BRIG_NOFIRE_URL selects the deployment\n"
+	if e.out.String() != want {
+		t.Errorf("printed %q, want %q", e.out.String(), want)
 	}
 }
 
@@ -237,7 +401,7 @@ func TestPolicySourceOutage(t *testing.T) {
 			if tc.held != nil {
 				// An earlier run held this lease. Build it at the time it was issued.
 				sg := e.signer.signMap(t, tc.held)
-				l, err := VerifyLease(e.rec, sg.Statement, sg.Signature, sg.KeyID, testNow, nil)
+				l, err := VerifyLease(e.rec, sg.Statement, sg.Signature, sg.KeyID, testNow, nil, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -300,6 +464,116 @@ func TestPolicySourceExpiredSignInIsAnOutage(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A login store that fails, such as a remote one that answered 403, is not a
+// sign-out: with no lease held the run goes on under the local policies, and
+// says once that the sign-in could not be read, naming the store's failure.
+// Nothing is asked of the deployment.
+func TestPolicySourceFailingLoginStoreSaysSoAndUsesTheLocalPolicies(t *testing.T) {
+	e := newSourceEnv(t, true)
+	*e.token = TokenResult{Err: errors.New("Secret Manager answered 403 PERMISSION_DENIED")}
+	e.status(500, "")
+	set, err := e.ask(wrap.Normal)
+	if set != nil || err != nil {
+		t.Fatalf("set = %+v, err = %v", set, err)
+	}
+	if e.hits.Load() != 0 {
+		t.Error("a request was sent with no token")
+	}
+	out := e.out.String()
+	if strings.Count(out, "secret store") != 1 || !strings.Contains(out, "403") ||
+		!strings.Contains(out, "local policies") {
+		t.Errorf("out = %q, want one line that names the store's failure, and the local policies", out)
+	}
+}
+
+// A login store that answers fast with an error and one that does not answer
+// in time decide the run alike: both go through Decide, so the revoked marker,
+// the machine check and the refusal of an expired lease apply to both, and a
+// held lease that is current binds both. The store's error is told once
+// besides.
+func TestPolicySourceAFailingAndATimedOutLoginStoreDecideAlike(t *testing.T) {
+	type result struct {
+		outcome Outcome
+		message string
+		bound   bool
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, e *sourceEnv)
+		want  Outcome
+	}{
+		{"no lease held", func(*testing.T, *sourceEnv) {}, NoLease},
+		{"the revoked marker", func(t *testing.T, e *sourceEnv) {
+			hosts := NewMemoryStore()
+			rec := e.rec
+			rec.Revoked, rec.RevokedAt = true, testNow
+			if err := hosts.Save(rec); err != nil {
+				t.Fatal(err)
+			}
+			e.r.OpenStore = func(context.Context) (Store, error) { return hosts, nil }
+		}, Refused},
+		{"another machine", func(t *testing.T, e *sourceEnv) {
+			e.r.MachineID = func() (string, error) { return "MACHINE-2", nil }
+		}, Refused},
+		{"a held lease that expired", func(t *testing.T, e *sourceEnv) {
+			holdLease(t, e)
+			e.r.Now = func() time.Time { return testNow.Add(time.Hour) }
+		}, Refused},
+		{"a held lease that is current", holdLease, Cached},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := map[string]result{}
+			for name, tok := range map[string]TokenResult{
+				"timed out": {TimedOut: true},
+				"failing":   {Err: errors.New("Secret Manager answered 403 PERMISSION_DENIED")},
+			} {
+				e := newSourceEnv(t, true)
+				tc.setup(t, e)
+				*e.token = tok
+				hits := e.hits.Load()
+				set, err := e.ask(wrap.Normal)
+				var refusal *wrap.PolicyRefusal
+				errors.As(err, &refusal)
+				if err != nil && refusal == nil {
+					t.Fatalf("%s: err = %v", name, err)
+				}
+				if e.hits.Load() != hits {
+					t.Errorf("%s: a request was sent with no token", name)
+				}
+				d := e.r.Decision()
+				r := result{outcome: d.Outcome, message: d.Refusal + d.Notice + d.Verbose, bound: set != nil}
+				if refusal != nil {
+					r.message = refusal.Message
+				}
+				// Each env has a server of its own, so the deployment is named
+				// out of the message before the two are compared.
+				r.message = strings.ReplaceAll(r.message, e.srv.URL, "DEPLOYMENT")
+				got[name] = r
+				if says := strings.Count(e.out.String(), "brig's secret store"); (name == "failing") != (says == 1) {
+					t.Errorf("%s: out = %q, want the store's failure told once, and only for it", name, e.out.String())
+				}
+			}
+			if got["timed out"] != got["failing"] {
+				t.Fatalf("a timed-out read decided %+v and a failing one %+v; want the same", got["timed out"], got["failing"])
+			}
+			if got["failing"].outcome != tc.want {
+				t.Errorf("outcome = %s, want %s", got["failing"].outcome, tc.want)
+			}
+		})
+	}
+}
+
+// holdLease has the run of e fetch and keep a lease, which expires 15
+// minutes after testNow.
+func holdLease(t *testing.T, e *sourceEnv) {
+	t.Helper()
+	e.serve(t, statementMap(policyMap("team", 5, docYAML)))
+	if _, err := e.ask(wrap.Normal); err != nil {
+		t.Fatal(err)
+	}
+	e.out.Reset()
 }
 
 func TestPolicySourceBadFreshLeaseDoesNotFallBack(t *testing.T) {
@@ -483,6 +757,28 @@ func TestPolicySourceKeepsNoMarkerWhenTheHostIsContained(t *testing.T) {
 	}
 }
 
+// A 403 host_revoked whose reason is key_off refuses the run but leaves no
+// revoked marker, so the run after an administrator revoked the host and the
+// person logged in again asks the server again.
+func TestPolicySourceKeepsNoMarkerWhenTheKeyIsOff(t *testing.T) {
+	e := newSourceEnv(t, true)
+	hosts := NewMemoryStore()
+	if err := hosts.Save(e.rec); err != nil {
+		t.Fatal(err)
+	}
+	e.r.OpenStore = func(context.Context) (Store, error) { return hosts, nil }
+	e.status(403, `{"error":{"code":"host_revoked","message":"This host's key is turned off. An owner or an admin can reinstate it.","reason":"key_off"}}`)
+	_, err := e.ask(wrap.Normal)
+	var refusal *wrap.PolicyRefusal
+	if !errors.As(err, &refusal) || !strings.Contains(refusal.Message, "turned this host's key off") || strings.Contains(refusal.Message, "revoked this host") {
+		t.Fatalf("err = %v, want the key-off refusal", err)
+	}
+	rec, err := hosts.Load(e.srv.URL)
+	if err != nil || rec.Revoked || !rec.RevokedAt.IsZero() || rec.HostKey != e.rec.HostKey {
+		t.Fatalf("record = %+v, err = %v; want it as it was", rec, err)
+	}
+}
+
 // A host_revoked with a reason this build does not know is a revocation: the
 // run is refused with the revoked text and the marker is kept.
 func TestPolicySourceTakesAnUnknownReasonAsRevoked(t *testing.T) {
@@ -510,6 +806,7 @@ func (f failingStore) Load(string) (HostRecord, error) {
 	return HostRecord{}, f.loadErr
 }
 func (f failingStore) Delete(string) error { return errors.New("not used") }
+func (f failingStore) Probe() error        { return errors.New("not used") }
 
 // Only a record that is not there means not enrolled. A record that cannot be
 // read starts the run under the local policies, with one line, and sends no

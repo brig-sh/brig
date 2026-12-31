@@ -187,6 +187,10 @@ func TestParseRefuses(t *testing.T) {
 			[]string{"targets.dev.overrides.image"}},
 		{"an image the runtime would read as a flag", strings.Replace(minimal, "profile: claude", "profile: claude\n    overrides: {image: \"--privileged\"}", 1),
 			[]string{"targets.dev.overrides.image"}},
+		{"a plugin that is not one", strings.Replace(minimal, "profile: claude", "profile: claude\n    overrides: {plugins: [{name: x, repo: --flag}]}", 1),
+			[]string{"targets.dev.overrides.plugins", "owner/name"}},
+		{"a plugin listed twice", strings.Replace(minimal, "profile: claude", "profile: claude\n    overrides: {plugins: [{name: x, repo: a/b}, {name: x, repo: a/c}]}", 1),
+			[]string{"targets.dev.overrides.plugins", "listed twice"}},
 		{"an image with a space", strings.Replace(minimal, "profile: claude", "profile: claude\n    overrides: {image: \"a b\"}", 1),
 			[]string{"targets.dev.overrides.image"}},
 		// YAML reads an unquoted 0600 as the number 384, and the decoder would
@@ -318,5 +322,42 @@ func TestParseAcceptsASmallAlias(t *testing.T) {
 	}
 	if got := p.Targets["review"].Policies; len(got) != 1 || got[0] != "agent" {
 		t.Errorf("targets.review.policies = %v", got)
+	}
+}
+
+// projectDir names the Brigfile's own directory, a directory below it, or
+// none.
+func TestParseAcceptsAProjectDirInsideTheBrigfile(t *testing.T) {
+	for _, dir := range []string{".", "sub", "sub/dir", "none"} {
+		doc := strings.Replace(minimal, "profile: claude", "profile: claude\n    projectDir: "+dir, 1)
+		p, err := Parse([]byte(doc))
+		if err != nil {
+			t.Errorf("projectDir %s: %v", dir, err)
+			continue
+		}
+		if got := p.Targets["dev"].ProjectDir; got != dir {
+			t.Errorf("projectDir %s parsed as %q", dir, got)
+		}
+		if got := p.Targets["dev"].MountsNoProject(); got != (dir == "none") {
+			t.Errorf("projectDir %s: MountsNoProject is %v", dir, got)
+		}
+	}
+}
+
+// A Brigfile cannot name a directory outside its own, so a projectDir that
+// climbs out, or is absolute, is refused before anything is read.
+func TestParseRefusesAProjectDirThatLeavesTheBrigfile(t *testing.T) {
+	for _, dir := range []string{
+		"/etc", "..", "../sibling", "a/../../b", "a/../b", "./sub", "sub/", "~/code", `'a\b'`,
+	} {
+		doc := strings.Replace(minimal, "profile: claude", "profile: claude\n    projectDir: "+dir, 1)
+		_, err := Parse([]byte(doc))
+		if err == nil {
+			t.Errorf("projectDir %s was accepted", dir)
+			continue
+		}
+		if !strings.Contains(err.Error(), "targets.dev.projectDir") {
+			t.Errorf("projectDir %s: error %q does not name the field", dir, err)
+		}
 	}
 }

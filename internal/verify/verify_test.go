@@ -20,7 +20,7 @@ func stub(t *testing.T, found bool, output string, err error) {
 		}
 		return "/usr/bin/cosign", nil
 	}
-	run = func(string, ...string) (string, error) { return output, err }
+	run = func([]string, string, ...string) (string, error) { return output, err }
 }
 
 func TestImageDecisionTable(t *testing.T) {
@@ -65,7 +65,7 @@ func digestStub(t *testing.T, triangulate string, triErr error, verifyErr error)
 	origLook, origRun := lookPath, run
 	t.Cleanup(func() { lookPath, run = origLook, origRun })
 	lookPath = func(string) (string, error) { return "/usr/bin/cosign", nil }
-	run = func(_ string, args ...string) (string, error) {
+	run = func(_ []string, _ string, args ...string) (string, error) {
 		if len(args) == 0 {
 			return "", nil
 		}
@@ -143,7 +143,7 @@ func TestVerifyThirdPartyMakesNoCosignCall(t *testing.T) {
 	t.Cleanup(func() { lookPath, run = origLook, origRun })
 	lookPath = func(string) (string, error) { return "/usr/bin/cosign", nil }
 	calls := 0
-	run = func(_ string, args ...string) (string, error) {
+	run = func(_ []string, _ string, args ...string) (string, error) {
 		calls++
 		return "", nil
 	}
@@ -322,7 +322,7 @@ func TestRunGivesUpOnAHangingCosign(t *testing.T) {
 	// on a shell that execs a lone command the sleep would die with the shell
 	// and the test would pass without proving anything.
 	start := time.Now()
-	_, err := run("/bin/sh", "-c", "sleep 5 & wait")
+	_, err := run(nil, "/bin/sh", "-c", "sleep 5 & wait")
 	if err == nil {
 		t.Fatal("a hanging cosign returned no error")
 	}
@@ -374,7 +374,7 @@ func TestBootAssetsPolicyPinsItsOwnRepoAndWorkflow(t *testing.T) {
 	// One prefix covers the bundle by tag and by digest: a pinned
 	// BRIG_BOOT_ASSETS_REF that fell outside it would boot unchecked.
 	for _, ref := range []string{
-		"ghcr.io/brig-sh/boot-assets:0.2.3-linux-amd64",
+		"ghcr.io/brig-sh/boot-assets:0.2.7-linux-amd64",
 		"ghcr.io/brig-sh/boot-assets@sha256:" + strings.Repeat("a", 64),
 	} {
 		if !strings.HasPrefix(ref, p.Registry) {
@@ -702,7 +702,7 @@ func TestRetiredBootAssetsNamesOnlyTheOldRepository(t *testing.T) {
 		"ghcr.io:443/NOFireAI/hull-assets:0.1.14-linux-amd64":            true,
 		"ghcr.io/nofireai/hull-assets@sha256:" + strings.Repeat("a", 64): true,
 		"ghcr.io/nofireai/hull-assets-mirror:darwin-arm64":               false,
-		"ghcr.io/brig-sh/boot-assets:0.2.3-darwin-arm64":                 false,
+		"ghcr.io/brig-sh/boot-assets:0.2.7-darwin-arm64":                 false,
 		"ghcr.io/nofireai/urunc-claude-desktop:aarch64":                  false,
 	} {
 		if got := RetiredBootAssets(ref); got != want {

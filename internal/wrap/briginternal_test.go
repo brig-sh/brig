@@ -109,18 +109,6 @@ func (r *hullRecorder) Run(spec runtime.RunSpec) error {
 	return errors.New("stub runtime: not booting")
 }
 
-// nerdctlRecorder is nerdctl on urunc as far as a boot goes, in the way
-// hullRecorder is hull on hvi.
-type nerdctlRecorder struct {
-	hullRecorder
-}
-
-func (r *nerdctlRecorder) Kind() string { return "nerdctl" }
-func (r *nerdctlRecorder) Bin() string  { return "nerdctl" }
-func (r *nerdctlRecorder) Isolation(runtime.RunSpec) runtime.Isolation {
-	return runtime.Isolation{Boundary: runtime.BoundaryVM, Detail: "nerdctl over containerd, io.containerd.urunc.v2"}
-}
-
 // shortStateDir points BRIG_STATE_DIR at a short directory. The divert socket
 // is under it, and a unix socket path fits in 103 bytes.
 func shortStateDir(t *testing.T) {
@@ -144,12 +132,11 @@ spec:
       credential: {secretRef: {name: claude-credentials}}
 `
 
-// A route in mode endpoint on hull on hvi and on nerdctl reaches its guest at
-// brig.internal. The broker is told the address the runtime answers the name
-// with, and its socket is the one the runtime diverts that address to. The
-// guest gets the route URL at brig.internal, its session token marked
-// Secret, and the CA variables, and the CA the broker handed over is held
-// for delivery.
+// A route in mode endpoint on hull on hvi reaches its guest at brig.internal.
+// The broker is told the address the runtime answers the name with, and its
+// socket is the one the runtime diverts that address to. The guest gets the
+// route URL at brig.internal, its session token marked Secret, and the CA
+// variables, and the CA the broker handed over is held for delivery.
 func TestAnEndpointRunOnHviReachesBrigInternal(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -157,11 +144,9 @@ func TestAnEndpointRunOnHviReachesBrigInternal(t *testing.T) {
 		hv   string
 	}{
 		{"hull on hvi", &hullRecorder{}, "hvi"},
-		{"nerdctl", &nerdctlRecorder{}, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv("BRIG_HYPERVISOR", c.hv)
-			t.Setenv("BRIG_CONTAINERD_RUNTIME", "")
 			shortStateDir(t)
 			cfg := routedConfig(t, claudeEndpoint, c.rt)
 			shortStateDir(t)
@@ -175,13 +160,7 @@ func TestAnEndpointRunOnHviReachesBrigInternal(t *testing.T) {
 			if err := cfg.EnsureRunning(set); err == nil || !strings.Contains(err.Error(), "not booting") {
 				t.Fatalf("the run did not reach the runtime: %v", err)
 			}
-			var spec *runtime.RunSpec
-			switch rt := c.rt.(type) {
-			case *hullRecorder:
-				spec = rt.spec
-			case *nerdctlRecorder:
-				spec = rt.spec
-			}
+			spec := recorded(c.rt).spec
 			if spec == nil {
 				t.Fatal("the runtime was never asked to run")
 			}
@@ -273,6 +252,9 @@ type caGuest struct {
 	feeds []runtime.ExecSpec
 	// dropFeeds reports every Feed done and writes nothing.
 	dropFeeds bool
+	// owners holds the owner and mode of each file gcpTokenCreateScript
+	// made, as "owner|mode", and follows it through a rename.
+	owners map[string]string
 }
 
 func (g *caGuest) Kind() string { return "hull" }
@@ -288,6 +270,12 @@ func (g *caGuest) Output(spec runtime.ExecSpec) (string, error) {
 		g.files[spec.Cmd[5]] = ""
 	case spec.Cmd[0] == "sh" && spec.Cmd[2] == guestFileCreateScript:
 		g.files[spec.Cmd[5]] = ""
+	case spec.Cmd[0] == "sh" && spec.Cmd[2] == gcpTokenCreateScript:
+		g.files[spec.Cmd[5]] = ""
+		if g.owners == nil {
+			g.owners = map[string]string{}
+		}
+		g.owners[spec.Cmd[5]] = spec.Cmd[6] + "|600"
 	case spec.Cmd[0] == "sh" && spec.Cmd[2] == guestFileReplaceScript:
 		body, ok := g.files[spec.Cmd[4]]
 		if !ok {
@@ -295,8 +283,13 @@ func (g *caGuest) Output(spec runtime.ExecSpec) (string, error) {
 		}
 		g.files[spec.Cmd[5]] = body
 		delete(g.files, spec.Cmd[4])
+		if o, ok := g.owners[spec.Cmd[4]]; ok {
+			g.owners[spec.Cmd[5]] = o
+			delete(g.owners, spec.Cmd[4])
+		}
 	case spec.Cmd[0] == "sh" && spec.Cmd[2] == guestFileDropScript:
 		delete(g.files, spec.Cmd[4])
+		delete(g.owners, spec.Cmd[4])
 	case spec.Cmd[0] == "sh" && spec.Cmd[2] == caBundleScript:
 		g.files[spec.Cmd[4]] = "ROOTS\n" + g.files[spec.Cmd[5]]
 	case spec.Cmd[0] == "sh" && spec.Cmd[2] == caSizeScript:
@@ -435,19 +428,14 @@ spec:
 
 // recorded is the spec a recording runtime was handed, and its recorder.
 func recorded(rt runtime.Runtime) *hullRecorder {
-	switch r := rt.(type) {
-	case *hullRecorder:
-		return r
-	case *nerdctlRecorder:
-		return &r.hullRecorder
-	}
-	return nil
+	r, _ := rt.(*hullRecorder)
+	return r
 }
 
 // A run with a route that vends diverts the link-local address to the
-// broker's socket beside brig.internal, on hull on hvi and on nerdctl. The
-// aws route's pointer is plain HTTP to that address, and the endpoint route
-// beside it keeps brig.internal.
+// broker's socket beside brig.internal, on hull on hvi. The aws route's
+// pointer is plain HTTP to that address, and the endpoint route beside it
+// keeps brig.internal.
 func TestAVendingRunDivertsTheLinkLocalAddress(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -455,11 +443,9 @@ func TestAVendingRunDivertsTheLinkLocalAddress(t *testing.T) {
 		hv   string
 	}{
 		{"hull on hvi", &hullRecorder{}, "hvi"},
-		{"nerdctl", &nerdctlRecorder{}, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv("BRIG_HYPERVISOR", c.hv)
-			t.Setenv("BRIG_CONTAINERD_RUNTIME", "")
 			shortStateDir(t)
 			cfg := routedConfig(t, awsBesideClaude, c.rt)
 			shortStateDir(t)
@@ -566,11 +552,9 @@ func TestAVendingRunAllowsNoLinkLocalAddress(t *testing.T) {
 		hv   string
 	}{
 		{"hull on hvi", &hullRecorder{}, "hvi"},
-		{"nerdctl", &nerdctlRecorder{}, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv("BRIG_HYPERVISOR", c.hv)
-			t.Setenv("BRIG_CONTAINERD_RUNTIME", "")
 			shortStateDir(t)
 			cfg := routedConfig(t, awsBesideClaude+"  egress:\n    default: deny\n", c.rt)
 			shortStateDir(t)
@@ -935,3 +919,6 @@ func TestGuestFileReplaceScriptRefusesADirectoryAtTheTarget(t *testing.T) {
 		})
 	}
 }
+
+// Budgets answers the envelope's BUDGETS row: none, as every runtime does today.
+func (r *hullRecorder) Budgets(runtime.RunSpec) []runtime.Budget { return nil }

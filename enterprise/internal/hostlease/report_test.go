@@ -4,6 +4,7 @@
 package hostlease
 
 import (
+	"errors"
 	"testing"
 	"time"
 )
@@ -87,5 +88,33 @@ func TestStopMarker(t *testing.T) {
 	// Removing an absent marker is fine.
 	if err := RemoveStopMarker(dir, dep); err != nil {
 		t.Fatalf("removing an absent marker: %v", err)
+	}
+}
+
+// Forget writes the stop marker before it deletes the leases, and the leases
+// before the record, so no agent reports with a record that is going. A step
+// that fails does not keep the next from running.
+func TestForgetStopsTheAgentThenDeletesInOrder(t *testing.T) {
+	dir := t.TempDir()
+	dep := "https://my.nofire.ai"
+	var steps []string
+	f := Forget(dir, dep, "logged out", func(string) error {
+		if _, ok := ReadStopMarker(dir, dep); ok {
+			steps = append(steps, "marker")
+		}
+		steps = append(steps, "leases")
+		return errors.New("lease file busy")
+	}, func() error {
+		steps = append(steps, "record")
+		return ErrNotFound
+	})
+	if got := len(steps); got != 3 || steps[0] != "marker" || steps[1] != "leases" || steps[2] != "record" {
+		t.Fatalf("steps = %v, want marker, leases, record", steps)
+	}
+	if f.LeasesErr == nil || f.RecordErr != nil || f.MarkerErr != nil || f.Stopping {
+		t.Errorf("Forget = %+v", f)
+	}
+	if reason, ok := ReadStopMarker(dir, dep); !ok || reason != "logged out" {
+		t.Errorf("stop marker = %q, %v", reason, ok)
 	}
 }

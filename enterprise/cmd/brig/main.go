@@ -31,13 +31,15 @@ func main() {
 	host := &hostlease.Runner{
 		Deps: hostlease.Deps{Version: buildinfo.Read().Version},
 		Token: func(d nofireauth.Deployment) hostlease.TokenResult {
-			tok, unaccepted, timedOut, expired := recordings.LeaseToken(d)
-			return hostlease.TokenResult{Token: tok, Unaccepted: unaccepted, TimedOut: timedOut, Expired: expired}
+			tok, unaccepted, timedOut, expired, err := recordings.LeaseToken(d)
+			return hostlease.TokenResult{Token: tok, Unaccepted: unaccepted, TimedOut: timedOut, Expired: expired, Err: err}
 		},
 	}
 	cli.Main(cli.Options{
-		Edition:  "enterprise",
-		Commands: slices.Concat(login.Commands(), hostcmd.Commands(), recordings.Commands(), mcplogin.Commands()),
+		Edition: "enterprise",
+		// hostcmd.PolicyCommands adds brig policy relax, and hands every other
+		// brig policy subcommand to the core.
+		Commands: slices.Concat(login.Commands(), hostcmd.Commands(), hostcmd.PolicyCommands(), recordings.Commands(), mcplogin.Commands()),
 		// Each boot binds its sandbox to the deployment of the run's lease
 		// decision, on every runtime and whether or not the run attaches.
 		Booted: host.RecordBoot,
@@ -66,9 +68,15 @@ func main() {
 				default:
 					ensureAgent(dec.Deployment, true, os.Stderr)
 				}
+				// The lease and the host record are first known here, long after
+				// introspect ran.
+				sayNotEnabled(*dec)
 			}
 			return ps, err
 		},
-		MCPCredential: mcplogin.Credential,
+		// A server the lease handed the run signs in at the deployment of the
+		// host record that lease was verified against, which the decision
+		// holds, and nowhere else.
+		MCPCredential: mcplogin.CredentialFor(host.MCPDeployment),
 	})
 }

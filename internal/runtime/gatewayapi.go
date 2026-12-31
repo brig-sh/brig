@@ -484,7 +484,7 @@ func sandboxGateway(name string) (sock, guestIP string, err error) {
 	}
 	host, ok := alloc.lookup(name)
 	if !ok {
-		return "", "", fmt.Errorf("%s is not on a network brig owns, so brig cannot publish a "+
+		return "", "", noEnforcerf("%s is not on a network brig owns, so brig cannot publish a "+
 			"port from it. That is every sandbox on the vz backend, and any sandbox run "+
 			"with --network offline", name)
 	}

@@ -3,6 +3,7 @@ package wrap
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -580,6 +581,47 @@ func TestBrigStopOrRmThenARunLiftsTheBootRevocation(t *testing.T) {
 	}
 }
 
+// A stop or a remove made for the deployment's host agent leaves no end mark,
+// so the next run boots the home the contained guest could write to with the
+// revocation still in place. The same stop and remove without KeepBoot, as
+// brig stop and brig rm make them, still write the mark.
+func TestAStopOrRemoveThatKeepsTheBootKeepsItsRevocation(t *testing.T) {
+	for name, end := range map[string]func(c *Config) error{
+		"stop":   (*Config).Stop,
+		"remove": (*Config).Remove,
+		"stop of one already down": func(c *Config) error {
+			rt := c.Runtime
+			defer func() { c.Runtime = rt }()
+			c.Runtime = &stubRuntime{stopErr: errors.New("no such instance")}
+			return c.Stop()
+		},
+	} {
+		for _, keep := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/keep=%v", name, keep), func(t *testing.T) {
+				c := keptConfig(t, &keptRuntime{})
+				oldBoot(t, c.VMName)
+				broker := revokedForBoot(c.VMName)
+				c.broker = broker
+				c.KeepBoot = keep
+				if err := end(c); err != nil {
+					t.Fatal(err)
+				}
+				if mark, ok := endedBoot(c.VMName); ok == keep {
+					t.Errorf("the end mark is %+v, %v; want one only without KeepBoot", mark, ok)
+				}
+				// The next brig run is a person's, and never sets it.
+				c.KeepBoot = false
+				if err := c.EnsureRunning(creds.Set{}); err != nil {
+					t.Fatal(err)
+				}
+				if _, held := broker.bootRevoked[c.VMName]; held != keep {
+					t.Errorf("after the next run the revocation is held: %v, want %v", held, keep)
+				}
+			})
+		}
+	}
+}
+
 // The run reads the boot it replaces before it removes the old guest, and
 // drops that boot's record only after the checks before its own boot. A run
 // of the same name that booted and recorded its boot in between keeps its
@@ -656,5 +698,85 @@ func TestARevokedGuestThatStoppedItselfRunsAgainAfterBrigStop(t *testing.T) {
 	}
 	if !slices.Equal(broker.bootLifts, []string{"brig-claude-code"}) || rt.boots != 1 {
 		t.Errorf("after brig stop, lifted %v and booted %d times, want one lift and one boot", broker.bootLifts, rt.boots)
+	}
+}
+
+// listedRuntime is a runtime whose removal answers removeErr and which lists
+// listed. It has no way to say whether one sandbox exists.
+type listedRuntime struct {
+	removingRuntime
+	removeErr error
+	listed    []runtime.Instance
+	listErr   error
+}
+
+func (r *listedRuntime) Remove(string) error               { return r.removeErr }
+func (r *listedRuntime) List() ([]runtime.Instance, error) { return r.listed, r.listErr }
+
+// askedRuntime is a listedRuntime that can also say whether one sandbox
+// exists.
+type askedRuntime struct {
+	listedRuntime
+	exists    bool
+	existsErr error
+}
+
+func (r *askedRuntime) Exists(string) (bool, error) { return r.exists, r.existsErr }
+
+// A removal that failed and left the sandbox there keeps what brig recorded of
+// it, so a host agent still knows the sandbox for its own and can kill it, and
+// so does one after which the runtime cannot say. One that worked, or that
+// failed for a sandbox the runtime says is gone, forgets it.
+func TestAFailedRemoveKeepsTheRecordsOfASandboxThatStays(t *testing.T) {
+	const name = "brig-claude-code"
+	busy := errors.New("busy")
+	here := []runtime.Instance{{Name: "brig-other"}, {Name: name, State: "running"}}
+	others := here[:1]
+	for _, tc := range []struct {
+		name string
+		rt   runtime.Runtime
+		kept bool
+	}{
+		{"exists, though not listed", &askedRuntime{listedRuntime{removeErr: busy, listed: others}, true, nil}, true},
+		{"cannot say, but listed", &askedRuntime{listedRuntime{removeErr: busy, listed: here}, false, busy}, true},
+		{"no way to ask, but listed", &listedRuntime{removeErr: busy, listed: here}, true},
+		{"gone", &askedRuntime{listedRuntime{removeErr: busy, listed: others}, false, nil}, false},
+		{"no way to ask, and not listed", &listedRuntime{removeErr: busy, listed: others}, false},
+		// The runtime failed the remove and cannot answer either, as in one
+		// outage: the sandbox may still run, so what describes it stays.
+		{"nothing can say", &askedRuntime{listedRuntime{removeErr: busy, listErr: busy}, false, busy}, true},
+		{"no way to ask, and the list fails", &listedRuntime{removeErr: busy, listErr: busy}, true},
+		{"removed", &askedRuntime{listedRuntime{listed: others}, false, nil}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateHome(t)
+			c := mustLoad(t, Options{Network: "isolated"})
+			if c.VMName != name {
+				t.Fatalf("the sandbox is %s, want %s", c.VMName, name)
+			}
+			bootHome(t, c)
+			booted(c)
+			old := oldBoot(t, name)
+			if err := writeIndex(slugClaimIndexName, map[string]string{name: "claude-code"}); err != nil {
+				t.Fatal(err)
+			}
+			c.Runtime = tc.rt
+			if err := c.Remove(); (err == nil) != (tc.name == "removed") {
+				t.Fatalf("Remove = %v", err)
+			}
+			rec, ok := BootRecords()[name]
+			if ok != tc.kept || ok && !rec.BootedAt.Equal(old.BootedAt) {
+				t.Errorf("boot record %+v, %v; want kept %v", rec, ok, tc.kept)
+			}
+			if got := WorkspaceOfSandbox(name); (got == c.Workspace) != tc.kept {
+				t.Errorf("the session entry names %q, want kept %v", got, tc.kept)
+			}
+			if got := mustBootedNet(t, name); (got != "") != tc.kept {
+				t.Errorf("the network record is %q, want kept %v", got, tc.kept)
+			}
+			if _, claimed := readSlugClaimIndex()[name]; claimed != tc.kept {
+				t.Errorf("the slug claim is kept %v, want %v", claimed, tc.kept)
+			}
+		})
 	}
 }

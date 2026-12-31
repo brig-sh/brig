@@ -67,11 +67,9 @@ type Input struct {
 	Sessions, SessionRecord string
 	Logs                    []LogFile
 	// GatewayPIDFile is the pid file of the sandbox's own network gateway,
-	// for a sandbox that has one. GatewayAlways says the runtime runs that
-	// gateway for every isolated sandbox, so a missing one is a fault; where
-	// it does not, a missing pid file means no gateway was needed.
+	// for a sandbox that has one. hull runs that gateway for every isolated
+	// sandbox, so a missing one is a fault.
 	GatewayPIDFile string
-	GatewayAlways  bool
 	// GatewayOwns reports whether a live pid is that gateway, from the
 	// runtime. A gateway that died gives its pid back to another process.
 	GatewayOwns func(pid int) bool
@@ -86,10 +84,19 @@ type Input struct {
 	// ResolveError is why the ref could not be resolved, when it could not.
 	// The report is still written, for the host alone.
 	ResolveError string
+	// Paused is why brig holds the sandbox to be paused, or empty. Nothing is
+	// then run in the guest and its VMM is not sampled: the stack tools stop
+	// the process and can send it SIGCONT, which would resume it.
+	Paused string
+	// PauseUnknown is why the pause state could not be read, or empty. It is
+	// said in the summary and holds nothing back.
+	PauseUnknown string
 }
 
 // mayRun is whether the sandbox runs or may: the guest is worth asking.
-func (in Input) mayRun() bool { return in.Running || in.RunningUnknown != "" }
+func (in Input) mayRun() bool {
+	return in.Paused == "" && (in.Running || in.RunningUnknown != "")
+}
 
 // Section is one titled part of the report.
 type Section struct {
@@ -328,6 +335,11 @@ func (r *Report) inspect(ctx context.Context, rt runtime.Runtime) {
 	}
 	r.add("VMM process", fmt.Sprintf("ps, pid %d", vm.PID), stats)
 
+	if r.in.Paused != "" {
+		r.add("VMM stacks", "", "not sampled: "+r.in.Paused)
+		return
+	}
+
 	sctx, cancel = context.WithTimeout(ctx, stackTimeout)
 	r.step("VMM stacks; this pauses the VMM while its threads are read")
 	tool, stacks := vmmStacks(sctx, vm.PID)
@@ -433,7 +445,14 @@ func (r Report) summary() string {
 		if r.in.RunningUnknown != "" {
 			running = "unknown, " + r.in.RunningUnknown
 		}
-		fmt.Fprintf(&b, "sandbox       %s (running: %s)\n", r.in.Sandbox, running)
+		if r.in.Paused != "" {
+			fmt.Fprintf(&b, "sandbox       %s (paused)\n", r.in.Sandbox)
+		} else {
+			fmt.Fprintf(&b, "sandbox       %s (running: %s)\n", r.in.Sandbox, running)
+		}
+		if r.in.PauseUnknown != "" {
+			fmt.Fprintf(&b, "pause state   not read, %s\n", r.in.PauseUnknown)
+		}
 		fmt.Fprintf(&b, "network       %s\n", r.in.Network)
 	}
 	if r.HaveVM {

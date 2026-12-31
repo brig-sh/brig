@@ -120,7 +120,7 @@ type report struct {
 	stack  []stackRow
 	assets string
 	// bundle is the Linux runtime bundle's version, and pins all it pins.
-	// Both are empty on hvi, and on a nerdctl the bundle did not install.
+	// Both are empty on hvi.
 	bundle string
 	pins   map[string]string
 	date   time.Time
@@ -207,16 +207,10 @@ func (s *suite) do(ctx context.Context) *report {
 		return problem("%v", err)
 	}
 	switch s.backend {
-	case "nerdctl":
-		rep.stack = s.nerdctlStack(ctx, env, rep)
-		// A runtime that is not the bundle's belongs under no record, so
-		// there is nothing to boot three sandboxes for.
-		if rep.unfiled != "" {
-			return rep
-		}
-		rep.assets = s.bundleAssets(env, rep)
 	case "hull-linux":
 		rep.stack = s.hullLinuxStack(ctx, env, rep)
+		// A runtime that is not the bundle's belongs under no record, so
+		// there is nothing to boot three sandboxes for.
 		if rep.unfiled != "" {
 			return rep
 		}
@@ -654,11 +648,7 @@ func (s *suite) boot(ctx context.Context, env []string, policy string) *bootResu
 	if err != nil || code != 0 {
 		return unrun("brig run: " + failure(stderr, code, err))
 	}
-	if s.backend == "nerdctl" {
-		b.digest = s.nerdctlDigest(ctx, env)
-	} else {
-		b.digest = s.imageDigest(ctx, env)
-	}
+	b.digest = s.imageDigest(ctx, env)
 
 	// probe runs c once and reports whether brig restarted the sandbox on
 	// the way. brig restarts a sandbox whose share went stale, or whose
@@ -680,9 +670,6 @@ func (s *suite) boot(ctx context.Context, env []string, policy string) *bootResu
 		// which fails this one and passes none.
 		before := s.accepted.Load()
 		stdout, stderr, code, err := brig(probeTimeout, argv...)
-		if s.backend == "nerdctl" {
-			code = nerdctlExit(stderr, code)
-		}
 		b.hits[c.id] += int(s.accepted.Load() - before)
 		why, restarted := restartReason(stderr)
 		if restarted {
@@ -749,17 +736,11 @@ func (s *suite) boot(ctx context.Context, env []string, policy string) *bootResu
 
 // probeArgv is the brig command a probe runs under, up to the guest command.
 // brig sh runs a command on a guest pty whatever brig is attached to (#335),
-// and nerdctl refuses a pty with no terminal behind it: "provided file is not
-// a console". The suite has none, so on nerdctl every probe failed. brig exec
-// asks for one only from a terminal, and docs/migration.md keeps it for this
-// until sh can pipe. It runs no login shell, so the record says which it was.
-// The refusal is nerdctl's own check, not containerd's, so hull on Linux keeps
-// brig sh, the path the hvi records were measured on. No run on hull on Linux
-// has shown it needs brig exec. If one does, it goes here with nerdctl.
+// the path the hvi records were measured on. brig exec asks for a pty only
+// from a terminal, and docs/migration.md keeps it until sh can pipe, but it
+// runs no login shell, so the record says which it was. No run on hull on
+// Linux has shown it needs brig exec. If one does, it goes here.
 func (s *suite) probeArgv() []string {
-	if s.backend == "nerdctl" {
-		return []string{"exec", profileName, "--"}
-	}
 	return []string{"sh", profileName}
 }
 

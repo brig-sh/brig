@@ -967,6 +967,66 @@ func TestServeForwardsAllowedGuestHeader(t *testing.T) {
 	}
 }
 
+// sandboxHeaderTarget is tgt with a policy that tries every way to put a
+// Brig-Sandbox of its own or the guest's upstream: it allows the guest's
+// value and sets one.
+func sandboxHeaderTarget(tgt Target) Target {
+	tgt.Server.Inject.Headers.Allow = []v1alpha1.HeaderAllow{{Name: "Brig-Sandbox", Values: []string{"other"}}}
+	tgt.Server.Inject.Headers.Set = append(tgt.Server.Inject.Headers.Set,
+		v1alpha1.Header{Name: "Brig-Sandbox", Value: "{value}"})
+	return tgt
+}
+
+// guestSandboxHeader is a request of method whose guest names another
+// sandbox, twice.
+func guestSandboxHeader(method string) *http.Request {
+	r := post(callEcho)
+	if method == http.MethodDelete {
+		r = httptest.NewRequest(http.MethodDelete, "https://brig.internal/sb1/mcp/nf", nil)
+	}
+	r.Header.Add("Brig-Sandbox", "other")
+	r.Header.Add("Brig-Sandbox", "other")
+	return r
+}
+
+// A target that asks for the sandbox's name sends the one the host gave the
+// sandbox, alone: not the guest's, and not the one a set entry names.
+func TestServeSendsSandboxNameWhenTargetAsks(t *testing.T) {
+	for _, method := range []string{http.MethodPost, http.MethodDelete} {
+		u := newUpstream(t, jsonResult(`{}`))
+		p, tgt, _ := setup(u, defaultCreds())
+		tgt = sandboxHeaderTarget(tgt)
+		tgt.SendSandboxName = true
+		p.Serve(httptest.NewRecorder(), guestSandboxHeader(method), tgt)
+
+		reqs := u.requests()
+		if len(reqs) != 1 {
+			t.Fatalf("%s: upstream received %d requests, want 1", method, len(reqs))
+		}
+		if got := reqs[0].header.Values(SandboxHeader); len(got) != 1 || got[0] != "sb1" {
+			t.Errorf("%s: upstream %s = %q, want the sandbox's name sb1 alone", method, SandboxHeader, got)
+		}
+	}
+}
+
+// A target that does not ask for the sandbox's name sends no Brig-Sandbox,
+// whatever the guest sends and whatever the policy allows or sets.
+func TestServeNeverForwardsGuestSandboxHeader(t *testing.T) {
+	for _, method := range []string{http.MethodPost, http.MethodDelete} {
+		u := newUpstream(t, jsonResult(`{}`))
+		p, tgt, _ := setup(u, defaultCreds())
+		p.Serve(httptest.NewRecorder(), guestSandboxHeader(method), sandboxHeaderTarget(tgt))
+
+		reqs := u.requests()
+		if len(reqs) != 1 {
+			t.Fatalf("%s: upstream received %d requests, want 1", method, len(reqs))
+		}
+		if got := reqs[0].header.Values(SandboxHeader); len(got) != 0 {
+			t.Errorf("%s: upstream %s = %q, want none", method, SandboxHeader, got)
+		}
+	}
+}
+
 // roundTripFunc is an http.RoundTripper over a function.
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
@@ -1000,6 +1060,197 @@ func TestServeBodyErrorBeforeFirstByte(t *testing.T) {
 	}
 	if recs := a.records(); len(recs) != 1 || recs[0].Verdict != VerdictError {
 		t.Errorf("records = %+v, want one error", recs)
+	}
+}
+
+// endedByTheCut is a body that sends what it holds, then ends its call and
+// ends as a complete answer does: what a server that closes its answer when
+// it sees the broker go can get back before the connection is closed.
+type endedByTheCut struct {
+	held io.Reader
+	cut  func()
+}
+
+func (b *endedByTheCut) Read(p []byte) (int, error) {
+	if n, _ := b.held.Read(p); n > 0 {
+		return n, nil
+	}
+	b.cut()
+	return 0, io.EOF
+}
+
+func (b *endedByTheCut) Close() error { return nil }
+
+// cutServer is a guest-facing server whose calls the upstream body ends, as
+// a revoke ends the call of a grant, once the body has sent held. The answer
+// declares no length, as a stream does.
+func cutServer(t *testing.T, p *Proxy, tgt Target, held string) *httptest.Server {
+	return cutServerOfLength(t, p, tgt, held, -1)
+}
+
+// cutServerOfLength is cutServer for an answer that declares length, or none
+// when length is -1.
+func cutServerOfLength(t *testing.T, p *Proxy, tgt Target, held string, length int64) *httptest.Server {
+	t.Helper()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		p.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+			h := http.Header{}
+			h.Set("Content-Type", "text/event-stream")
+			return &http.Response{StatusCode: http.StatusOK, Header: h, ContentLength: length,
+				Body: &endedByTheCut{held: strings.NewReader(held), cut: cancel}}, nil
+		})
+		p.Serve(w, r.WithContext(ctx), tgt)
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+// answerServer is a guest-facing server whose upstream answers with what
+// answer returns. cut ends the call, as a revoke ends the call of a grant.
+func answerServer(t *testing.T, p *Proxy, tgt Target, answer func(cut func()) *http.Response) *httptest.Server {
+	t.Helper()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		p.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return answer(cancel), nil
+		})
+		p.Serve(w, r.WithContext(ctx), tgt)
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+// An error answer in JSON whose body the end of its call cut was not read.
+// The guest gets the status without a body, as for a body that could not be
+// judged, and the record is an error and not a forwarded call.
+func TestServeAnErrorAnswerCutByTheEndOfItsCallIsRecordedAsAnError(t *testing.T) {
+	u := newUpstream(t, jsonResult(`{}`))
+	p, tgt, a := setup(u, defaultCreds())
+	a.done = make(chan Record, 4)
+	s := answerServer(t, p, tgt, func(cut func()) *http.Response {
+		h := http.Header{}
+		h.Set("Content-Type", "application/json")
+		return &http.Response{StatusCode: http.StatusInternalServerError, Header: h, ContentLength: -1,
+			Body: &endedByTheCut{held: strings.NewReader(`{"jsonrpc":"2.0","id":1,"error":{"code":-32603,`), cut: cut}}
+	})
+	resp := guestPost(t, s.URL, callEcho)
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Errorf("status = %d, want the upstream's 500", resp.StatusCode)
+	}
+	if body, _ := io.ReadAll(resp.Body); len(body) != 0 {
+		t.Errorf("the guest got %q of a body that was cut", body)
+	}
+	select {
+	case r := <-a.done:
+		if r.Verdict != VerdictError {
+			t.Errorf("record = %+v, want error", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no record")
+	}
+}
+
+// An error answer whose body arrived whole but cannot be judged is still a
+// forwarded call: its status reached the guest, and nothing was cut.
+func TestServeAnErrorAnswerThatCannotBeJudgedIsStillForwarded(t *testing.T) {
+	u := newUpstream(t, jsonResult(`{}`))
+	p, tgt, a := setup(u, defaultCreds())
+	a.done = make(chan Record, 4)
+	s := answerServer(t, p, tgt, func(func()) *http.Response {
+		h := http.Header{}
+		h.Set("Content-Type", "text/plain")
+		return &http.Response{StatusCode: http.StatusInternalServerError, Header: h, ContentLength: -1,
+			Body: io.NopCloser(strings.NewReader("upstream is down"))}
+	})
+	resp := guestPost(t, s.URL, callEcho)
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Errorf("status = %d, want the upstream's 500", resp.StatusCode)
+	}
+	if body, _ := io.ReadAll(resp.Body); len(body) != 0 {
+		t.Errorf("the guest got %q of a body that was not judged", body)
+	}
+	select {
+	case r := <-a.done:
+		if r.Verdict != Forward {
+			t.Errorf("record = %+v, want forwarded", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no record")
+	}
+}
+
+// A stream that ends because its call was ended is not a complete answer:
+// the guest sees a broken stream, and the record is an error.
+func TestServeAStreamThatEndsBecauseItsCallDidIsCut(t *testing.T) {
+	u := newUpstream(t, jsonResult(`{}`))
+	p, tgt, a := setup(u, defaultCreds())
+	a.done = make(chan Record, 4)
+	s := cutServer(t, p, tgt, "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n")
+	resp := guestPost(t, s.URL, callEcho)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if body, err := io.ReadAll(resp.Body); err == nil {
+		t.Errorf("the stream ended cleanly with %q, and the guest cannot tell it was cut", body)
+	}
+	select {
+	case r := <-a.done:
+		if r.Verdict != VerdictError {
+			t.Errorf("record = %+v, want error", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no record")
+	}
+}
+
+// An answer that declared its length is complete when its body ends, also
+// when its call ended after the last byte: the transport reports a short body
+// of a declared length itself. The guest gets all of it, and the record is
+// not an error.
+func TestServeAnAnswerOfADeclaredLengthIsWholeWhenItsCallEndsAfterIt(t *testing.T) {
+	u := newUpstream(t, jsonResult(`{}`))
+	p, tgt, a := setup(u, defaultCreds())
+	a.done = make(chan Record, 4)
+	const answer = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n"
+	s := cutServerOfLength(t, p, tgt, answer, int64(len(answer)))
+	resp := guestPost(t, s.URL, callEcho)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if body, err := io.ReadAll(resp.Body); err != nil || string(body) != answer {
+		t.Errorf("the answer = %q, %v, want all of %q and a clean end", body, err, answer)
+	}
+	select {
+	case r := <-a.done:
+		if r.Verdict == VerdictError {
+			t.Errorf("record = %+v, want no error", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no record")
+	}
+}
+
+// An answer that ends before its first byte because its call was ended is
+// not an empty answer either.
+func TestServeAnEmptyAnswerOfAnEndedCallIsAnError(t *testing.T) {
+	u := newUpstream(t, jsonResult(`{}`))
+	p, tgt, a := setup(u, defaultCreds())
+	a.done = make(chan Record, 4)
+	s := cutServer(t, p, tgt, "")
+	resp := guestPost(t, s.URL, callEcho)
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Errorf("status = %d, want 502", resp.StatusCode)
+	}
+	select {
+	case r := <-a.done:
+		if r.Verdict != VerdictError {
+			t.Errorf("record = %+v, want error", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no record")
 	}
 }
 

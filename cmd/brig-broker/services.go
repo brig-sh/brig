@@ -46,8 +46,13 @@ type guestService struct {
 	// same reports whether a new registration's data equals the old one,
 	// so the nonce and the tokens minted under it survive.
 	same func(prev, next any) bool
+	// keeps, if set, refuses a registration that same took for the old one
+	// and that must not keep what prev holds of what same does not compare.
+	// Its error refuses the registration with 409, and prev stays as it was.
+	// s.mu is held.
+	keeps func(prev, next any) error
 	// update, if set, takes into prev what of next same does not compare,
-	// when same reports true. s.mu is held.
+	// when same reports true and keeps refuses nothing. s.mu is held.
 	update func(prev, next any)
 	// fresh, if set, checks the data of a registration of a sandbox that
 	// has none yet, and its error refuses it with 400. s.mu is held.
@@ -142,6 +147,11 @@ func (s *server) registerService(kind, id string, internal netip.Addr, data any)
 		if !svc.same(old.data, data) {
 			return injector.AddResponse{}, http.StatusConflict, fmt.Errorf(
 				"sandbox %s is registered for %s with other settings", id, kind)
+		}
+		if svc.keeps != nil {
+			if err := svc.keeps(old.data, data); err != nil {
+				return injector.AddResponse{}, http.StatusConflict, err
+			}
 		}
 		if svc.update != nil {
 			svc.update(old.data, data)

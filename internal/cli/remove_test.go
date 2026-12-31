@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -448,6 +449,88 @@ func TestRemoveAllEndsEachSandboxsBoot(t *testing.T) {
 	for _, name := range []string{"brig-faker", "brig-faker-refactor"} {
 		if end, ok := ended[name]; !ok || end.At.IsZero() || !end.Boot.IsZero() {
 			t.Errorf("the ended boot of %s is %+v, %v; want one with a time and no boot record left", name, end, ok)
+		}
+	}
+}
+
+// stuckRuntime is a removeRuntime that fails each remove. Its list then
+// leaves the sandboxes out, as hull's can a stopped one, and Exists says
+// which of them are still there.
+type stuckRuntime struct {
+	*removeRuntime
+	holds string
+}
+
+func (r *stuckRuntime) Remove(name string) error {
+	_ = r.removeRuntime.Remove(name)
+	r.list = nil
+	return errors.New("busy")
+}
+
+func (r *stuckRuntime) Exists(name string) (bool, error) { return name == r.holds, nil }
+
+// rm --all keeps the records of a sandbox that the runtime failed to remove
+// and still holds, through the prune at its end too. A host agent takes a
+// sandbox as its own only by its boot record, so a kill of one that lost it
+// was refused as unknown. One that is gone loses them, whatever the remove
+// said.
+func TestRemoveAllKeepsTheRecordsOfASandboxThatStays(t *testing.T) {
+	const stays, gone = "brig-faker", "brig-faker-refactor"
+	rt := &stuckRuntime{removeRuntime: twoSandboxes(), holds: stays}
+	removeHost(t, rt)
+	swap(t, &revokeRoutes, func(string) error { return nil })
+	dir, err := wrap.StateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for file, entry := range map[string]string{
+		"sessions.json":    `{"home":"/nowhere/%[1]s","sandbox":"%[1]s","runtime":"hull"}`,
+		"slug-claims.json": `"%[1]s"`,
+		"boots.json":       `{"bootedAt":"2026-01-02T03:04:05Z"}`,
+	} {
+		blob := "{" + fmt.Sprintf(`"%[1]s":`+entry, stays) + "," + fmt.Sprintf(`"%[1]s":`+entry, gone) + "}"
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(blob), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{stays, gone} {
+		if err := runtime.RecordBootedNet(name, "isolated"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runtime.RecordPublications(name, []runtime.Publication{{HostPort: 8080, GuestPort: 80}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := captureStdout(t, func() error { return run([]string{"rm", "--all", "-y"}) }); err != nil {
+		t.Fatalf("brig rm --all: %v", err)
+	}
+	if len(rt.removed) != 2 {
+		t.Fatalf("removed %v, want both tried", rt.removed)
+	}
+	claims, err := os.ReadFile(filepath.Join(dir, "slug-claims.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]bool{stays: true, gone: false} {
+		_, boot := wrap.BootRecords()[name]
+		network, err := runtime.BootedNet(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ports, err := runtime.Publications(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for record, have := range map[string]bool{
+			"session":    wrap.WorkspaceOfSandbox(name) != "",
+			"slug claim": strings.Contains(string(claims), `"`+name+`"`),
+			"network":    network != "",
+			"ports":      len(ports) != 0,
+			"boot":       boot,
+		} {
+			if have != want {
+				t.Errorf("the %s record of %s: kept %v, want %v", record, name, have, want)
+			}
 		}
 	}
 }

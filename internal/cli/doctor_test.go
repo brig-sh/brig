@@ -303,7 +303,6 @@ func TestShortVersion(t *testing.T) {
 		{"hull version 0.1.0-rc28", "0.1.0-rc28"},
 		{"hull v0.1.0-rc27.0.20260925084401-44b53facb020 (44b53fa, 2026-09-25, go1.26.5, darwin/arm64)",
 			"0.1.0-rc27.0.20260925084401-44b53facb020"},
-		{"nerdctl version 2.3.5", "2.3.5"},
 		{"hull dev (go1.26.5, darwin/arm64)", "dev (go1.26.5, darwin/arm64)"},
 	}
 	for _, tc := range cases {
@@ -446,9 +445,8 @@ func TestDoctorBrokerCheck(t *testing.T) {
 	t.Logf("doctor: %s", c.Finding)
 }
 
-// The report has a broker row on every host: nerdctl on Linux serves routes
-// through brig-broker as hull on macOS does. The row does not gate the exit
-// status.
+// The report has a broker row on every host: hull serves routes through
+// brig-broker on Linux as on macOS. The row does not gate the exit status.
 func TestDoctorHasABrokerRowOnEveryHost(t *testing.T) {
 	healthyHost(t)
 	t.Setenv("BRIG_STATE_DIR", t.TempDir())
@@ -595,5 +593,78 @@ func TestDoctorRootfsRowFollowsTheMonitor(t *testing.T) {
 	generic := &profile.Profile{Name: "gen", GenericBoot: true, Hypervisor: "qemu"}
 	if c := rootfsCheck(generic, doctorRuntime{}); c.State != stateInfo || !strings.Contains(c.Finding, why) {
 		t.Errorf("a monitor without the overlay: %q %q", c.State, c.Finding)
+	}
+}
+
+// A store that BRIG_SECRET_STORE chose and that cannot be used is a failure,
+// exit 6, never the informational "no secret store" of a host without one,
+// and its fix points at the setting rather than at a keychain.
+func TestDoctorBadStoreSettingExits6(t *testing.T) {
+	healthyHost(t)
+	swap(t, &openStore, secret.Open)
+	t.Setenv("BRIG_SECRET_STORE", "gcp-secret-manager")
+	t.Setenv("BRIG_SECRET_STORE_GCP_PROJECT", "")
+
+	checks := runDoctor(nil, nil)
+	sec := findCheck(t, checks, "secrets")
+	if sec.State != stateFail || !strings.Contains(sec.Finding, "BRIG_SECRET_STORE_GCP_PROJECT") ||
+		!strings.Contains(sec.Fix, "BRIG_SECRET_STORE") {
+		t.Errorf("a store setting with no project is %q, %q, fix %q", sec.State, sec.Finding, sec.Fix)
+	}
+	if code := exitCode(doctorExit(checks)); code != exitCredentials {
+		t.Errorf("a bad store setting exits %d, want %d", code, exitCredentials)
+	}
+}
+
+// The row names the store in use, as it names the keyring.
+func TestDoctorNamesTheStoreInUse(t *testing.T) {
+	healthyHost(t)
+	swap(t, &openStore, func() (secret.Store, error) { return kindStore{kind: "gcp-secret-manager (project my-project)"}, nil })
+	sec := findCheck(t, runDoctor(nil, nil), "secrets")
+	if sec.State != statePass || sec.Finding != "gcp-secret-manager (project my-project) reachable" {
+		t.Errorf("the secrets row is %q, %q", sec.State, sec.Finding)
+	}
+}
+
+type kindStore struct {
+	secret.Store
+	kind string
+}
+
+func (k kindStore) Kind() string { return k.kind }
+
+// checkingStore is a store with the optional Check, which fails with err.
+type checkingStore struct {
+	kindStore
+	err    error
+	checks int
+}
+
+func (c *checkingStore) Check() error { c.checks++; return c.err }
+
+// A store that opens and whose provider refuses every call fails the row,
+// exit 6, with the store's message: opening a remote store fetches the
+// machine's token alone, and the row passed on a VM with no role, no access
+// scope or the API disabled. A store whose check passes is reachable.
+func TestDoctorFailsAStoreItsCheckRefuses(t *testing.T) {
+	healthyHost(t)
+	refused := &checkingStore{kindStore: kindStore{kind: "gcp-secret-manager (project my-project)"},
+		err: errors.New("checking \"brig-s-*\" in the gcp-secret-manager secret store: Secret Manager answered 403 PERMISSION_DENIED")}
+	swap(t, &openStore, func() (secret.Store, error) { return refused, nil })
+	checks := runDoctor(nil, nil)
+	sec := findCheck(t, checks, "secrets")
+	if sec.State != stateFail || !strings.Contains(sec.Finding, "403 PERMISSION_DENIED") ||
+		!strings.Contains(sec.Finding, "my-project") || refused.checks != 1 {
+		t.Errorf("a refused check is %q, %q after %d checks", sec.State, sec.Finding, refused.checks)
+	}
+	if code := exitCode(doctorExit(checks)); code != exitCredentials {
+		t.Errorf("a refused check exits %d, want %d", code, exitCredentials)
+	}
+
+	served := &checkingStore{kindStore: kindStore{kind: "gcp-secret-manager (project my-project)"}}
+	swap(t, &openStore, func() (secret.Store, error) { return served, nil })
+	sec = findCheck(t, runDoctor(nil, nil), "secrets")
+	if sec.State != statePass || sec.Finding != "gcp-secret-manager (project my-project) reachable" || served.checks != 1 {
+		t.Errorf("a passing check is %q, %q after %d checks", sec.State, sec.Finding, served.checks)
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -100,9 +101,9 @@ type serverConfig struct {
 	// tokenInfoURL is where the minter asks how long a token lives. "" is
 	// Google's tokeninfo; tests point it at a local server.
 	tokenInfoURL string
-	// now is the clock of the vended credentials and of the cache of minted
-	// tokens. nil is time.Now. A minted token's expiry comes from the host's
-	// clock, not from now.
+	// now is the clock of the session tokens and the route deadlines, of the
+	// vended credentials and of the cache of minted tokens. nil is time.Now.
+	// A minted token's expiry comes from the host's clock, not from now.
 	now func() time.Time
 	// loopbackAddresses lets a test register a sandbox with a loopback
 	// address, because a test can dial from no other. run never sets it. See
@@ -176,9 +177,12 @@ type server struct {
 	vends map[string]map[string]vendRoute
 	// revoked are the sandboxes whose broker access is revoked, by id, as
 	// revoked.json records them. A registration of one is refused.
-	revoked  map[string]injector.Revocation
-	stopping bool
-	stop     chan struct{}
+	revoked map[string]injector.Revocation
+	// routeEnds is when the routes that end do so, by sandbox id, as
+	// routeends.json records it. See routeends.go.
+	routeEnds map[string]map[routeKey]injector.RouteEnd
+	stopping  bool
+	stop      chan struct{}
 
 	// services are the guest services the broker serves, by kind, and
 	// serviceRegs their registrations, by kind and sandbox id, under mu.
@@ -190,9 +194,24 @@ type server struct {
 	// mcpGate bounds the MCP calls in flight per sandbox. See mcp.go.
 	mcpProxy *mcpproxy.Proxy
 	mcpGate  mcpGate
+	// mcpRegistrations numbers the MCP registrations. See
+	// mcpServers.registration.
+	mcpRegistrations atomic.Uint64
 	// helperTokens gets the token of a server with a credential source from
 	// the helper, and caches it. See mcpsource.go.
 	helperTokens *helperTokens
+
+	// secretStore is the secret store settings the broker was started with,
+	// read once, as the store is opened once. The status carries them, so
+	// brig refuses this broker to a run that chose another store.
+	secretStore map[string]string
+
+	// grants holds the credentials placed for the targets with
+	// credential.grant: required, in memory alone, and grantRoutes says, per
+	// sandbox id and route name, whether the route takes one, under mu. See
+	// grants.go.
+	grants      *grantTable
+	grantRoutes map[string]map[string]bool
 }
 
 // newServer takes the lock, the keys and both listeners. It returns
@@ -208,7 +227,8 @@ func newServer(cfg serverConfig) (_ *server, err error) {
 		addrs: map[string]string{}, byAddr: map[string]string{}, uids: map[string]string{},
 		vends: map[string]map[string]vendRoute{}, stop: make(chan struct{}), internal: newConnListener(),
 		resolve: cfg.resolve, dial: cfg.dial, services: map[string]*guestService{},
-		serviceRegs: map[string]map[string]*serviceReg{}}
+		serviceRegs: map[string]map[string]*serviceReg{}, secretStore: injector.SecretStoreSettings(os.Getenv),
+		grantRoutes: map[string]map[string]bool{}}
 	if s.resolve == nil {
 		s.resolve = lookupHost
 	}
@@ -225,6 +245,9 @@ func newServer(cfg serverConfig) (_ *server, err error) {
 	}
 	// Read under the lock: the broker that held it may have written it.
 	if s.revoked, err = loadRevoked(cfg.dir); err != nil {
+		return nil, err
+	}
+	if s.routeEnds, err = loadRouteEnds(cfg.dir, s.clock()); err != nil {
 		return nil, err
 	}
 	hostKey, err := loadOrCreateHostKey(filepath.Join(cfg.dir, injector.HostKeyName))
@@ -290,12 +313,14 @@ func newServer(cfg serverConfig) (_ *server, err error) {
 	s.creds = newCredentials(store, renewerFor, s.logger.Printf)
 	s.auditLog = slog.New(slog.NewTextHandler(s.audit, nil))
 	s.helperTokens = newHelperTokens(cfg.helper, cfg.now, filepath.Join(cfg.dir, helperCopyDir))
+	s.grants = newGrantTable(cfg.transport, s.clock, s.auditLog.Info)
 	s.mcpProxy = s.newMCPProxy(cfg.transport)
 	s.addService(s.mcpService(mcpKey))
 	s.handler, err = broker.New(broker.Config{
 		HostKey:      hostKey,
 		Credentials:  s.creds,
 		Audit:        s.auditLog,
+		Now:          cfg.now,
 		Transport:    cfg.transport,
 		ArrivalCheck: s.arrival,
 		Vendor:       s.aws,
@@ -303,6 +328,7 @@ func newServer(cfg serverConfig) (_ *server, err error) {
 		VendDoc:      awsPointerDoc,
 		Minter:       s.gcp,
 		MintDoc:      gcpcred.IsPointer,
+		Grants:       s.grants,
 	})
 	clear(hostKey)
 	if err != nil {
@@ -400,6 +426,10 @@ func (s *server) serve(ctx context.Context) error {
 	}
 	s.mu.Lock()
 	s.stopping = true
+	// No grant outlives the broker, and none is taken from here on. Dropped
+	// before the servers shut down, so the requests that use one end now and
+	// do not hold the shutdown for its five seconds.
+	s.grants.drop("", causeStop, grantOfRoute, grantOfMCP)
 	s.mu.Unlock()
 	shut, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -475,6 +505,7 @@ func (s *server) controlMux() http.Handler {
 	mux.HandleFunc("POST /sandboxes", s.addSandbox)
 	mux.HandleFunc("DELETE /sandboxes/{id}", s.removeSandbox)
 	mux.HandleFunc("POST /sandboxes/{id}/revoke", s.revokeSandbox)
+	mux.HandleFunc("POST /sandboxes/{id}/routes/end", s.endRoutes)
 	mux.HandleFunc("DELETE /revocations/{id}", s.reinstateSandbox)
 	// A path of its own, not a query: a broker older than the scope would
 	// ignore the query and lift a lasting revocation.
@@ -484,6 +515,11 @@ func (s *server) controlMux() http.Handler {
 	mux.HandleFunc("POST /tokens", s.mint)
 	mux.HandleFunc("POST /mcp/sandboxes", s.addMCP)
 	mux.HandleFunc("POST /mcp/tokens", s.mintMCP)
+	mux.HandleFunc("PUT /sandboxes/{id}/grants/{route}", s.grantRoute)
+	mux.HandleFunc("PUT /mcp/sandboxes/{id}/grants/{server}", s.grantMCP)
+	// One path for a grant of either kind: a grant id names one grant of a
+	// sandbox, whatever it is for.
+	mux.HandleFunc("DELETE /sandboxes/{id}/grants/{grant}", s.revokeGrant)
 	mux.HandleFunc("GET /status", s.status)
 	mux.HandleFunc("POST /stop", s.stopRequest)
 	return mux
@@ -531,7 +567,7 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 	}
 	// Refused before any check: a check of a route that vends runs aws
 	// with the host's credentials, for a sandbox that is not to have them.
-	if s.refuseRevoked(w, req.ID) {
+	if s.refuseRevoked(w, req.ID) || s.refuseOtherStore(w, r) {
 		return
 	}
 	sb := broker.Sandbox{ID: req.ID, Profile: req.Profile}
@@ -565,6 +601,20 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, fmt.Sprintf("sandbox %s: %v", req.ID, err), http.StatusBadRequest)
 			return
 		}
+		if err := checkNotAfter(rt, expanded, s.clock()); err != nil {
+			http.Error(w, fmt.Sprintf("sandbox %s: %v", req.ID, err), http.StatusBadRequest)
+			return
+		}
+		// A route with an end on record that has moved to a mode a divert
+		// handler serves would be served past that end: refused. This one is
+		// refused before the slow checks, and the check under the lock below
+		// decides.
+		if !expanded.Mode.AtBrigInternal() {
+			if end, ok := s.routeEnd(req.ID, routeKey{rt.Policy, expanded.Name}); ok {
+				http.Error(w, fmt.Sprintf("sandbox %s: %v", req.ID, errEndOnRecord(expanded, end)), http.StatusBadRequest)
+				return
+			}
+		}
 		sb.Routes = append(sb.Routes, broker.Route{Policy: rt.Policy, Route: expanded})
 	}
 	if err := s.refuseHostRoutes(r.Context(), sb); err != nil {
@@ -591,9 +641,12 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 	// So are the gcp routes whose secret is a pointer. The checks run aws
 	// and gcloud, so s.mu is not held: one slow profile would hold every
 	// control call behind it.
-	vends, err := s.checkVends(r.Context(), sb)
+	// A route that has ended is not checked: it needs no credential, and one
+	// that lapsed must not refuse the routes beside it.
+	live := s.liveRoutes(sb, req.Routes)
+	vends, err := s.checkVends(r.Context(), live)
 	if err == nil {
-		err = s.checkMints(r.Context(), sb)
+		err = s.checkMints(r.Context(), live)
 	}
 	if err != nil {
 		s.mu.Lock()
@@ -650,7 +703,32 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 		}
 		stale = other
 	}
+	ends := s.nextRouteEnds(req.ID, req.Routes)
+	// Again under the lock: another registration of the sandbox may have
+	// recorded an end during the checks, and a divert handler would serve the
+	// route past it.
+	for _, rt := range sb.Routes {
+		end, ok := ends[keyOf(rt)]
+		if !ok || rt.Route.Mode.AtBrigInternal() {
+			continue
+		}
+		if _, ok := s.sandboxes[req.ID]; !ok {
+			s.aws.forget(req.ID)
+			s.gcp.forget(req.ID)
+		}
+		http.Error(w, fmt.Sprintf("sandbox %s: %v", req.ID, errEndOnRecord(rt.Route, end)), http.StatusBadRequest)
+		return
+	}
 	if s.sandboxes[req.ID] == string(key) {
+		// The same routes with another deadline keep the key, so the tokens of
+		// a running agent stay valid and only the deadline changes.
+		if _, err := s.setRouteEnds(req.ID, ends); err != nil {
+			http.Error(w, fmt.Sprintf("sandbox %s: %v", req.ID, err), http.StatusInternalServerError)
+			return
+		}
+		for _, rt := range sb.Routes {
+			s.handler.SetRouteEnd(req.ID, rt.Route.Name, brokerEnd(ends[keyOf(rt)]))
+		}
 		s.setVends(req.ID, vends)
 		reply(w, s.added(req.ID))
 		return
@@ -678,6 +756,10 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 			// A certificate-only route has no lifecycle to track.
 			continue
 		}
+		if rt.Route.Credential.Granted() {
+			// A granted credential names no secret, and nothing refreshes it.
+			continue
+		}
 		name := rt.Route.Credential.SecretRef.Name
 		created, err := s.creds.track(name, rt.Route.Credential.Lifecycle)
 		if err != nil {
@@ -689,11 +771,42 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 			tracked = append(tracked, name)
 		}
 	}
+	// Recorded before a route is served, so no broker serves one whose
+	// deadline the next would not know.
+	undoEnds, err := s.setRouteEnds(req.ID, ends)
+	if err != nil {
+		refused()
+		http.Error(w, fmt.Sprintf("sandbox %s: %v", req.ID, err), http.StatusInternalServerError)
+		return
+	}
+	for i, rt := range sb.Routes {
+		sb.Routes[i].End = brokerEnd(ends[keyOf(rt)])
+	}
 	if err := s.handler.AddSandbox(sb); err != nil {
+		// A registration the Handler refuses changes nothing: the one before
+		// it keeps serving, and keeps its grants. Dropping them before this
+		// call revoked the grants of a sandbox whose routes did not change,
+		// its requests were refused with grant.missing, and whoever placed
+		// the grants was not told.
+		undoEnds()
 		refused()
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	// This registration has replaced the one before it, with a new key, so
+	// the grants placed for that one go: a grant is for the registration it
+	// was placed on, and must not be found under the next one. The same
+	// registration again returned above and kept them, as it keeps the
+	// tokens.
+	//
+	// They go after the Handler took the registration, and not before, so
+	// that a refusal above keeps them. A request of the new registration can
+	// therefore arrive before this line runs. It is not served a grant of the
+	// old one: the grant records the registration it was placed for, and the
+	// table refuses it to any other (see grantTable.use). No grant is placed
+	// for the new registration in between either, since placeGrant takes
+	// s.mu, which is held here.
+	s.grants.drop(req.ID, causeSandbox, grantOfRoute)
 	// One socket for brig.internal and every route mode besides endpoint.
 	// The socket path is the sandbox's, so the listener of a registration
 	// this one replaces goes first. A socket that guest services hold stays,
@@ -724,8 +837,14 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if err != nil {
+			// The Handler took this registration and the route grants of the
+			// one before it are already dropped, so nothing is left to keep:
+			// the routes go, and whoever registers them again places new
+			// grants. A grant of an MCP server goes with its own registration.
+			undoEnds()
 			s.handler.RemoveSandbox(req.ID)
 			delete(s.sandboxes, req.ID)
+			delete(s.grantRoutes, req.ID)
 			delete(s.vends, req.ID)
 			s.setAddress(req.ID, "", "")
 			s.aws.forget(req.ID)
@@ -743,6 +862,7 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 		s.forget(stale)
 	}
 	s.sandboxes[req.ID] = string(key)
+	s.setGrantRoutes(req.ID, sb.Routes)
 	s.setAddress(req.ID, addr, uid)
 	s.setVends(req.ID, vends)
 	for _, name := range tracked {
@@ -794,7 +914,8 @@ func (s *server) checkVends(ctx context.Context, sb broker.Sandbox) (map[string]
 		name := rt.Route.Name
 		// The aws preset sets no lifecycle, so the pointer's secret is never
 		// tracked, and Resolve reads the store as the handler does. Nothing
-		// is tracked before the check for that reason.
+		// is tracked before the check for that reason. A route that vends
+		// never has a granted credential: the policy refuses one.
 		doc, err := s.creds.Resolve(ctx, rt.Route.Credential.SecretRef.Name, wl)
 		if err != nil {
 			return nil, fmt.Errorf("route %s: %w", name, err)
@@ -855,7 +976,9 @@ func (s *server) refuseHostRoutes(ctx context.Context, sb broker.Sandbox) error 
 	}
 	wl := secret.Workload{Sandbox: sb.ID, Profile: sb.Profile}
 	for _, rt := range sb.Routes {
-		if len(rt.Route.Services) == 0 || rt.Route.Credential == nil {
+		// A granted credential names no secret to read, and is never a
+		// pointer: the grant refuses a document.
+		if len(rt.Route.Services) == 0 || rt.Route.Credential == nil || rt.Route.Credential.Granted() {
 			continue
 		}
 		// A secret that does not resolve is left to the request, as
@@ -993,6 +1116,7 @@ func (s *server) removeSandbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
+	// The records of when its routes end stay. See routeends.go.
 	removed, remaining := s.forget(id)
 	s.mu.Unlock()
 	reply(w, injector.RemoveResponse{Removed: removed, Remaining: remaining})
@@ -1005,6 +1129,10 @@ func (s *server) forget(id string) (bool, int) {
 	_, removed := s.sandboxes[id]
 	s.handler.RemoveSandbox(id)
 	delete(s.sandboxes, id)
+	// The grants placed for its routes go with the registration: the next
+	// sandbox of this name starts with none.
+	s.grants.drop(id, causeSandbox, grantOfRoute)
+	delete(s.grantRoutes, id)
 	s.setAddress(id, "", "")
 	delete(s.vends, id)
 	s.aws.forget(id)
@@ -1031,6 +1159,32 @@ func (s *server) refuseRevoked(w http.ResponseWriter, id string) bool {
 		s.refuseRevocation(w, rev)
 	}
 	return ok
+}
+
+// refuseOtherStore refuses a registration whose secret store settings select
+// another store than the one this broker opened at start, and reports
+// whether it did. brig compares the settings with a status it read before
+// the registration, and another broker can take the socket between the two
+// requests, so the registration carries them and the check is made again
+// here, with the same function. A registration from a brig older than the
+// header carries none and is accepted, as it was.
+func (s *server) refuseOtherStore(w http.ResponseWriter, r *http.Request) bool {
+	vals := r.Header.Values(injector.SecretStoreHeader)
+	if len(vals) == 0 {
+		return false
+	}
+	want, err := injector.ParseSecretStore(vals[0])
+	if err == nil {
+		err = injector.SecretStoreMismatch(os.Getpid(), s.secretStore, want)
+		if err == nil {
+			return false
+		}
+		w.Header().Set(injector.RefusalHeader, injector.RefusalStore)
+		http.Error(w, err.Error(), http.StatusConflict)
+		return true
+	}
+	http.Error(w, err.Error(), http.StatusBadRequest)
+	return true
 }
 
 // refuseRevocation answers 403 with the revocation, and writes the refusal
@@ -1063,6 +1217,12 @@ func (s *server) mint(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 	token, err := s.handler.Mint(req.Sandbox, req.Session, req.Route, ttl)
+	var ended *broker.RouteEndedError
+	if errors.As(err, &ended) {
+		w.Header().Set(injector.RefusalHeader, injector.RefusalRouteEnded)
+		http.Error(w, fmt.Sprintf("sandbox %s: %v", req.Sandbox, ended), http.StatusForbidden)
+		return
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
@@ -1089,10 +1249,12 @@ func (s *server) status(w http.ResponseWriter, _ *http.Request) {
 	}
 	services := s.serviceIDs()
 	s.mu.Unlock()
+	grants := s.grants.list()
 	sort.Strings(ids)
 	pending, failing, recovering := s.creds.report()
 	st := injector.Status{PID: os.Getpid(), Port: s.port, Sandboxes: ids,
-		Pending: pending, Failing: failing, Recovering: recovering, Vends: vends, Services: services}
+		Pending: pending, Failing: failing, Recovering: recovering, Vends: vends, Services: services,
+		SecretStore: s.secretStore, Grants: grants}
 	if n := s.handler.Placeholders(); len(n) > 0 {
 		st.Placeholder = n
 	}

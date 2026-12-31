@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 )
@@ -84,10 +85,10 @@ func TestDetectForRefusesADirectoryAsRuntimeBin(t *testing.T) {
 func TestDetectForSentinelMarksOnlyTheMissingRuntime(t *testing.T) {
 	t.Setenv("BRIG_RUNTIME_BIN", "")
 
-	// No runtime on PATH: LookPath finds nothing, so both backends report the
-	// sentinel.
+	// No runtime on PATH: LookPath finds nothing, so hull, named or by
+	// default, reports the sentinel.
 	t.Setenv("PATH", t.TempDir())
-	for _, kind := range []string{"hull", "nerdctl"} {
+	for _, kind := range []string{"hull", ""} {
 		t.Setenv("BRIG_RUNTIME", kind)
 		_, err := DetectFor(Preference{})
 		if err == nil {
@@ -98,10 +99,13 @@ func TestDetectForSentinelMarksOnlyTheMissingRuntime(t *testing.T) {
 		}
 	}
 
-	// An unknown BRIG_RUNTIME is a mistake, not a missing install.
-	t.Setenv("BRIG_RUNTIME", "podman")
-	if _, err := DetectFor(Preference{}); errors.Is(err, ErrNoRuntime) {
-		t.Errorf("unknown BRIG_RUNTIME matched ErrNoRuntime, so env/ls would swallow it: %v", err)
+	// An unknown BRIG_RUNTIME is a mistake, not a missing install, and so is
+	// one that was removed.
+	for _, kind := range []string{"podman", "nerdctl"} {
+		t.Setenv("BRIG_RUNTIME", kind)
+		if _, err := DetectFor(Preference{}); errors.Is(err, ErrNoRuntime) {
+			t.Errorf("BRIG_RUNTIME=%s matched ErrNoRuntime, so env/ls would swallow it: %v", kind, err)
+		}
 	}
 
 	// A runtimeBin that is not there is a misconfiguration, not a missing
@@ -248,15 +252,15 @@ func printingFile(t *testing.T, dir, name, line string) string {
 	return path
 }
 
-// Negative: a binary named by a setting that is the other runtime is refused,
-// with both settings named. The bundle's environment, sourced for nerdctl and
-// followed by export BRIG_RUNTIME=hull, used to drive nerdctl as hull.
+// Negative: a binary named by a setting that is another runtime is refused,
+// with both settings named. An older bundle's environment, sourced for
+// nerdctl and followed by export BRIG_RUNTIME=hull, used to drive nerdctl as
+// hull.
 func TestDetectForRefusesTheOtherRuntimesBinary(t *testing.T) {
 	for _, tt := range []struct{ name, kind, file, line, other string }{
 		{"nerdctl as hull", "hull", "nerdctl", "nerdctl version 2.3.5", "nerdctl"},
 		{"docker as hull", "hull", "docker", "Docker version 27.3.1, build ce12230", "docker"},
 		{"a wrapper of nerdctl as hull", "hull", "rt", "nerdctl version 2.3.5", "nerdctl"},
-		{"hull as nerdctl", "nerdctl", "hull", "hull v0.1.0-rc30 (abc1234, 2026-10-01, go1.26.5, linux/amd64)", "hull"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			bin := printingFile(t, t.TempDir(), tt.file, tt.line)
@@ -283,14 +287,12 @@ func TestDetectForRefusesTheOtherRuntimesBinary(t *testing.T) {
 	}
 }
 
-// A binary that names neither runtime passes, since a build or a wrapper may
-// print anything, and docker is a binary of the nerdctl runtime.
+// A binary that names no other runtime passes, since a build or a wrapper may
+// print anything.
 func TestDetectForTakesABinaryThatNamesNoOtherRuntime(t *testing.T) {
 	for _, tt := range []struct{ name, kind, file, line string }{
 		{"hull", "hull", "hull", "hull v0.1.0-rc30 (abc1234, 2026-10-01, go1.26.5, linux/amd64)"},
 		{"a wrapper that prints nothing known", "hull", "my-hull", "built from main"},
-		{"nerdctl", "nerdctl", "nerdctl", "nerdctl version 2.3.5"},
-		{"docker", "nerdctl", "docker", "Docker version 27.3.1, build ce12230"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			bin := printingFile(t, t.TempDir(), tt.file, tt.line)
@@ -301,19 +303,6 @@ func TestDetectForTakesABinaryThatNamesNoOtherRuntime(t *testing.T) {
 				t.Fatalf("DetectFor = %v, %v; want %s", rt, err, bin)
 			}
 		})
-	}
-}
-
-// OnPath looks the binary of a runtime up on PATH, and nowhere else. A kind
-// brig does not know reads as on PATH, so its refusal names no --forget.
-func TestOnPathLooksTheRuntimeUp(t *testing.T) {
-	dir := t.TempDir()
-	executableFile(t, dir, "hull")
-	t.Setenv("PATH", dir)
-	for kind, want := range map[string]bool{"hull": true, "nerdctl": false, "docker": false, "podman": true} {
-		if got := OnPath(kind); got != want {
-			t.Errorf("OnPath(%q) = %v, want %v", kind, got, want)
-		}
 	}
 }
 
@@ -331,13 +320,89 @@ func TestOtherRuntimeBinAsksNoBinaryNamedHull(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if other := otherRuntimeBin("hull", &hull{bin: filepath.Join(dir, "hull")}); other != "" {
+	if other := otherRuntimeBin(&hull{bin: filepath.Join(dir, "hull")}); other != "" {
 		t.Errorf("a binary named hull read as %s", other)
 	}
 	if _, err := os.Stat(log); err == nil {
 		t.Error("the check ran --version of a binary named hull")
 	}
-	if other := otherRuntimeBin("hull", &hull{bin: filepath.Join(dir, "my-hull")}); other != "nerdctl" {
+	if other := otherRuntimeBin(&hull{bin: filepath.Join(dir, "my-hull")}); other != "nerdctl" {
 		t.Errorf("a wrapper of nerdctl named my-hull read as %q", other)
+	}
+}
+
+// A binary a setting names for another runtime by its file name is refused
+// without being started: on Linux, newHull would run it to ask which platform
+// it was built for.
+func TestDetectForStartsNoBinaryNamedForAnotherRuntime(t *testing.T) {
+	t.Setenv("BRIG_RUNTIME", "")
+	for _, name := range []string{"nerdctl", "docker"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			called := filepath.Join(dir, "called")
+			bin := filepath.Join(dir, name)
+			script := "#!/bin/sh\necho started >> '" + called + "'\necho 'hull v0.1.0 (go1.26.5, linux/amd64)'\n"
+			if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, from := range []string{"env", "profile"} {
+				var pref Preference
+				if from == "env" {
+					t.Setenv("BRIG_RUNTIME_BIN", bin)
+				} else {
+					t.Setenv("BRIG_RUNTIME_BIN", "")
+					pref.Bin = bin
+				}
+				rt, err := DetectFor(pref)
+				if !errors.Is(err, ErrBadRuntime) || !strings.Contains(err.Error(), "which is "+name) {
+					t.Errorf("%s: %v, %v; want the refusal that %s is %s", from, rt, err, bin, name)
+				}
+			}
+			if out, err := os.ReadFile(called); err == nil {
+				t.Errorf("the binary named %s was started: %s", name, out)
+			}
+		})
+	}
+}
+
+// Negative: a Linux host with no hull gets one message, whatever else is on
+// PATH. It is ErrNoRuntime, so env and ls degrade over it, and it names the
+// runtime bundle and BRIG_RUNTIME_BIN. A nerdctl or docker on PATH is never
+// looked up or started: each stub here records a call, and none may be made.
+func TestLinuxWithNoHullSaysSoAndStartsNothingElse(t *testing.T) {
+	dir := t.TempDir()
+	called := filepath.Join(dir, "called")
+	for _, name := range []string{"nerdctl", "docker"} {
+		script := "#!/bin/sh\necho " + name + " >> '" + called + "'\necho '" + name + " version 1'\n"
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("BRIG_RUNTIME_BIN", "")
+	for _, kind := range []string{"", "hull"} {
+		t.Setenv("BRIG_RUNTIME", kind)
+		rt, err := newHullFor("", "linux")
+		if rt != nil || !errors.Is(err, ErrNoRuntime) {
+			t.Fatalf("BRIG_RUNTIME=%q: %v, %v; want ErrNoRuntime", kind, rt, err)
+		}
+		for _, want := range []string{"brig drives hull, and none was there", "runtime bundle", "BRIG_RUNTIME_BIN"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("BRIG_RUNTIME=%q: %q does not say %q", kind, err, want)
+			}
+		}
+		for _, other := range []string{"nerdctl", "docker"} {
+			if strings.Contains(err.Error(), other) {
+				t.Errorf("BRIG_RUNTIME=%q: %q names %s", kind, err, other)
+			}
+		}
+		if goruntime.GOOS == "linux" {
+			if _, err := DetectFor(Preference{}); !errors.Is(err, ErrNoRuntime) {
+				t.Errorf("BRIG_RUNTIME=%q: DetectFor: %v, want ErrNoRuntime", kind, err)
+			}
+		}
+	}
+	if out, err := os.ReadFile(called); err == nil {
+		t.Errorf("a runtime other than hull was started: %s", out)
 	}
 }

@@ -3,6 +3,8 @@
 //
 // The value lives in the OS keychain under its own service, sh.brig.hostlease,
 // apart from the login tokens and from the secrets brig hands to a sandbox.
+// When BRIG_SECRET_STORE names a remote store, it lives there instead, under
+// ids of its own (keyring.SegmentHost), apart from them in the same way.
 // Like internal/secret/login, this is a package that can open a keychain
 // backend, so no run-path package of this module may import it (see
 // arch_test.go): a run cannot read the record, and a profile's
@@ -31,6 +33,11 @@ const label = "brig host"
 var (
 	ErrNotFound    = keyring.ErrNotFound
 	ErrUnsupported = keyring.ErrUnsupported
+	// ErrDamaged is a record that is there and cannot be read as stored,
+	// such as the keyring's half-made item. It is not a store that failed to
+	// answer: the record may be intact, and a caller must not delete it as
+	// it may delete a damaged one.
+	ErrDamaged = keyring.ErrDamaged
 )
 
 // Store keeps one value per deployment URL. The store does not normalise the
@@ -48,11 +55,16 @@ type Store interface {
 var openKeyring = keyring.Open
 
 // Open returns the host record store for this host. It returns ErrUnsupported,
-// wrapping the cause, when the host has no keychain.
+// wrapping the cause, when the host has no keychain, and the setting's own
+// error when BRIG_SECRET_STORE names a store that cannot be used.
 func Open() (Store, error) {
-	k, err := openKeyring(keyring.Config{Service: Service, Label: label})
+	k, err := openKeyring(keyring.Config{Service: Service, Label: label, Segment: keyring.SegmentHost})
 	if err != nil {
-		if errors.Is(err, keyring.ErrUnsupported) {
+		// A store BRIG_SECRET_STORE chose that failed is not a host with no
+		// keychain. Callers take ErrUnsupported as that and carry on without
+		// a store, which here would be a fallback the setting forbids.
+		var chosen *keyring.SettingError
+		if errors.Is(err, keyring.ErrUnsupported) || errors.As(err, &chosen) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("%w: %v", keyring.ErrUnsupported, err)

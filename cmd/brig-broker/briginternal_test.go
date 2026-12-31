@@ -422,3 +422,101 @@ func TestTheLeafServesHostRoutesAndNothingElse(t *testing.T) {
 		}
 	}
 }
+
+// gcloud downloads and uploads at https://brig.internal/download/storage/v1/…
+// and /upload/storage/v1/…, without the route prefix. Through the divert
+// socket the broker serves that path for the sandbox of the socket alone, on
+// its gcp route and with that route's token, and sends the real token
+// upstream. Another sandbox's token, no token, and the loopback port, where
+// the arrival names no sandbox, reach nothing.
+func TestBrigInternalServesAnUnprefixedDownloadOnlyOnItsOwnSocket(t *testing.T) {
+	rig := newInternalRig(t)
+	if err := rig.store.Create("gcp", []byte(fakeGCPRaw)); err != nil {
+		t.Fatal(err)
+	}
+	a := rig.add(t, "brig-a", internalA, gcpBrokerRoute())
+	rig.add(t, "brig-b", internalB, gcpBrokerRoute())
+	tokA, tokB := rig.mint(t, "brig-a", "gcp"), rig.mint(t, "brig-b", "gcp")
+	onA := guestClient(a.DivertSocket, internalA+":443", caPool(t, a))
+	get := func(c *http.Client, method, path, token string) int {
+		t.Helper()
+		req, err := http.NewRequest(method, "https://"+injector.BrigInternal+path, strings.NewReader("object bytes"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	const download = "/download/storage/v1/b/bkt/o/dir%2Ffile?generation=1&alt=media"
+	for _, c := range []struct {
+		name, method, path, token string
+		want                      int
+	}{
+		{"B's token on A's socket", "GET", download, tokB, http.StatusUnauthorized},
+		{"no token", "GET", download, "", http.StatusUnauthorized},
+		{"a path outside the media paths", "GET", "/storage/v1/b/bkt/o/x", tokA, http.StatusNotFound},
+	} {
+		if got := get(onA, c.method, c.path, c.token); got != c.want {
+			t.Errorf("%s: %d, want %d", c.name, got, c.want)
+		}
+	}
+	// The loopback port names no sandbox, so the path names none at all.
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d%s", rig.srv.port, download), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = injector.BrigInternal
+	req.Header.Set("Authorization", "Bearer "+tokA)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("A's token on the loopback port: %d, want 404", resp.StatusCode)
+	}
+	if lines := auditWith(t, rig.dir, "msg=broker", "status=404", "check=arrival", "method=GET"); len(lines) != 1 {
+		t.Errorf("%d audit lines name the arrival check, want the loopback one: %q", len(lines), lines)
+	}
+	if n := len(rig.up.requests()); n != 0 {
+		t.Fatalf("the upstream saw %d requests before any was allowed", n)
+	}
+
+	for _, c := range []struct{ method, path, audit string }{
+		{"GET", download, "path=/storage/download/storage/v1/b/bkt/o/dir/file"},
+		{"POST", "/resumable/upload/storage/v1/b/bkt/o?uploadType=resumable", "path=/storage/resumable/upload/storage/v1/b/bkt/o"},
+		{"PUT", "/resumable/upload/storage/v1/b/bkt/o?uploadType=resumable&upload_id=abc", "path=/storage/resumable/upload/storage/v1/b/bkt/o"},
+		{"PUT", "/upload/storage/v1/b/bkt/o?uploadType=resumable&upload_id=abc", "path=/storage/upload/storage/v1/b/bkt/o"},
+	} {
+		if got := get(onA, c.method, c.path, tokA); got != http.StatusOK {
+			t.Errorf("A's token on A's socket, %s %s: %d, want 200", c.method, c.path, got)
+		}
+		if lines := auditWith(t, rig.dir, "msg=broker", "status=200", "sandbox=brig-a", "route=gcp", "method="+c.method, c.audit); len(lines) != 1 {
+			t.Errorf("%s %s: %d audit lines for it, want 1", c.method, c.path, len(lines))
+		}
+	}
+	seen := rig.up.requests()
+	if len(seen) != 4 {
+		t.Fatalf("the upstream saw %d requests, want 4", len(seen))
+	}
+	for _, h := range seen {
+		if got := h.Get("Authorization"); got != "Bearer "+fakeGCPRaw {
+			t.Errorf("upstream Authorization %q, want the real token", got)
+		}
+		for name, vs := range h {
+			for _, v := range vs {
+				if strings.Contains(v, tokA) {
+					t.Errorf("the session token reached the upstream in %s", name)
+				}
+			}
+		}
+	}
+}

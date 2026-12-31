@@ -125,7 +125,7 @@ func TestAnExpiredSignInPausesSignsInAndTheRunIsRecorded(t *testing.T) {
 func TestASignInThatDoesNotFinishLeavesTheRunUnrecordedWithOneLine(t *testing.T) {
 	cases := map[string]struct {
 		signIn func(h *recHost) func(io.Writer, nofireauth.Deployment) error
-		after  func(nofireauth.Deployment, time.Duration) (string, string, bool, bool)
+		after  func(nofireauth.Deployment, time.Duration) (string, string, bool, bool, error)
 		last   string
 	}{
 		"fails or is cancelled": {signIn: func(*recHost) func(io.Writer, nofireauth.Deployment) error {
@@ -136,13 +136,20 @@ func TestASignInThatDoesNotFinishLeavesTheRunUnrecordedWithOneLine(t *testing.T)
 		}, last: failedLine},
 		"finishes and the keychain does not answer": {signIn: func(*recHost) func(io.Writer, nofireauth.Deployment) error {
 			return func(io.Writer, nofireauth.Deployment) error { return nil }
-		}, after: func(nofireauth.Deployment, time.Duration) (string, string, bool, bool) { return "", "", true, false },
+		}, after: func(nofireauth.Deployment, time.Duration) (string, string, bool, bool, error) {
+			return "", "", true, false, nil
+		},
 			last: "brig: could not read your login within 3 seconds, so this run is not recorded\n"},
 		"finishes and the trust store is not accepted": {signIn: func(*recHost) func(io.Writer, nofireauth.Deployment) error {
 			return func(io.Writer, nofireauth.Deployment) error { return nil }
-		}, after: func(nofireauth.Deployment, time.Duration) (string, string, bool, bool) {
-			return "", "SSL_CERT_FILE", false, false
+		}, after: func(nofireauth.Deployment, time.Duration) (string, string, bool, bool, error) {
+			return "", "SSL_CERT_FILE", false, false, nil
 		}, last: "brig: could not check whether this run is recorded: SSL_CERT_FILE is set and was not accepted when you signed in. Run `brig login` to accept it\n"},
+		"finishes and the login store fails": {signIn: func(*recHost) func(io.Writer, nofireauth.Deployment) error {
+			return func(io.Writer, nofireauth.Deployment) error { return nil }
+		}, after: func(nofireauth.Deployment, time.Duration) (string, string, bool, bool, error) {
+			return "", "", false, false, errors.New("Secret Manager answered 403 PERMISSION_DENIED")
+		}, last: "brig: could not read your login from brig's secret store, so this run is not recorded: Secret Manager answered 403 PERMISSION_DENIED\n"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -157,7 +164,7 @@ func TestASignInThatDoesNotFinishLeavesTheRunUnrecordedWithOneLine(t *testing.T)
 			if c.after != nil {
 				first := true
 				base := accessToken
-				accessToken = func(dep nofireauth.Deployment, w time.Duration) (string, string, bool, bool) {
+				accessToken = func(dep nofireauth.Deployment, w time.Duration) (string, string, bool, bool, error) {
 					if first {
 						first = false
 						return base(dep, w)

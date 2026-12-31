@@ -311,9 +311,11 @@ brig agent rm claude -y   # the alias resolves to claude-code's file
 
 `rm` refuses while a sandbox of the profile exists, running or stopped. It
 names the `brig rm <ref>` for each sandbox. Once the file is gone,
-`brig rm <ref>` cannot reach those sandboxes, and only `brig rm --all` or a
-new profile of the same name removes them. `rm` does not refuse an override
-of a built-in, because the name still resolves to the built-in.
+`brig rm <ref>` removes only a sandbox that Brig has a record of, on the
+runtime that Brig finds. It cannot use the `runtimeBin` of the deleted file.
+`brig rm --all`, or a new profile of the same name, removes the others. `rm`
+does not refuse an override of a built-in, because the name still resolves to
+the built-in.
 
 To find those sandboxes, `rm` asks the profile's runtime:
 
@@ -352,7 +354,10 @@ one, import a profile of the same name.
 | `runtimeBin` | no | The runtime binary to drive instead of the one on `PATH`, `~` expanded. It describes your machine, so it is of no use to a person you share the profile with. `BRIG_RUNTIME_BIN` wins over it |
 | `rootfsType` | no | How the guest root reaches the microVM: `block`, `virtiofs` or `9pfs`. Set `block` when the sandbox installs packages and needs a writable disk. Left unset or set to `virtiofs`, a `genericBoot` profile boots an overlay root where the host can build one. `BRIG_ROOTFS_MODE=virtiofs` turns the overlay off. See [the guest root of a generic boot](runtimes.md#the-guest-root-of-a-generic-boot) |
 | `genericBoot` | no | The image is a plain OCI image with no kernel and no urunc metadata. Brig supplies the kernel and boots the image unmodified, on macOS and Linux alike. See [`genericBoot`](#genericboot) |
+| `ulimits` | no | Resource limits for the workload and every `brig sh` or exec session, by docker's names: `nofile`, `nproc`, `core` and the rest. macOS only for now. See [`ulimits`](#ulimits) |
 | `hostConfigDir`, `projectPaths` | no | Where the user's own agent configuration lives on the host, and which subdirectories of it to seed into the guest home. Brig seeds them only when the run passes `--skills` or sets `BRIG_SKILLS=1`. Both must be set for either to take effect. Only `claude-code` and `herdr` declare them |
+| `plugins` | no | The agent plugins Brig installs in the guest. Needs `pluginInstall`. See [`plugins`](#plugins) |
+| `pluginInstall` | no | A script that installs an agent plugin in the guest. See [`pluginInstall`](#plugininstall) |
 | `onboarding` | no | A first-run state file to seed. See [`onboarding`](#onboarding) |
 | `reserved` | no | Marks a profile that owns the guest home a session name can otherwise slug onto. See [`reserved`](#reserved) |
 | `unpublished` | no | Brig ships the profile but no image for it. `brig run` says so and stops before the pull. Pass `--image` with one you built. `cursor` is the one that carries it |
@@ -714,6 +719,82 @@ profile:
 | `claude-code` | Include `.claude/skills`, `.claude/plugins` and `.claude/.claude.json` | A `--skills` copy there survives a stop, and so does the agent's global state |
 | `claude-desktop` | Stop at `settings.json`, `CLAUDE.md`, `sessions`, `projects`, `plugins` and `history.jsonl` | `.claude/skills` is not among them, so anything the bundled desktop app writes there is lost at shutdown |
 
+## `plugins`
+
+`plugins:` lists agent plugins that `brig run` installs in the guest before
+the agent starts:
+
+```yaml
+plugins:
+  - name: nofire
+    repo: NOFireAI/skills
+    ref: main
+```
+
+| Field | Required | What it is |
+| --- | --- | --- |
+| `name` | yes | The plugin's name in its repository. Unique within the profile |
+| `repo` | yes | The GitHub repository that holds the plugin, as `owner/name` |
+| `ref` | no | The branch, tag or full commit SHA to install from. The default branch when absent |
+
+No profile Brig ships lists a plugin. To add one, make a profile of your own
+[from a built-in](#make-one-from-a-built-in), or set
+[`overrides.plugins`](brigfile.md#overrides-and-policy-order) on a Brigfile
+target.
+
+Brig runs the agent's own installer. What the agent gets depends on it:
+
+| Profile | What the agent gets |
+| --- | --- |
+| `claude-code`, `herdr`, `codex`, `grok` | The plugin |
+| `pi` | The whole repository, as a pi package. `name` is not used |
+| `gemini`, `opencode` | The repository's `skills/` directory only. `name` is not used |
+
+- **The guest fetches the plugin, so it must reach `github.com`.** Brig
+  refuses the run before boot when a policy does not let it, or when the run
+  is offline, even for a plugin the guest has. The error names the policy to
+  change. A
+  [route](policies.md#routes) that takes over git for GitHub, such as
+  `github-token`, needs no egress rule, but its `request.allow.repos` must
+  allow the plugin's repository.
+- **A private repository** needs such a route, or git credentials in the
+  guest.
+- **A plugin is installed once for each guest home.** Brig does not update it
+  later, and does not remove it when you take it off the list. Use the
+  agent's own plugin command for both.
+- **A failed install does not stop the agent.** Brig prints a warning with the
+  end of the installer's output, and tries again on the next run. One plugin
+  can take 3 minutes, and all the plugins of a run 5.
+- **Only `brig run` installs plugins.** `brig sh`, `brig exec` and `brigd` <!-- retired-ok -->
+  start a sandbox without them.
+- **Without `ref`, the version is not pinned.** The agent gets what the
+  default branch holds at the time of the install. A branch or a tag can move
+  too. A full commit SHA pins the repository, but not code it fetches from
+  another one. See [Agent plugins](security.md#agent-plugins).
+- **Another `ref` is installed again on the next run.** `claude-code`, `herdr`,
+  `codex` and `grok` refuse to move a marketplace they have to another ref, and the
+  warning says so. Start from a new guest home for those.
+
+## `pluginInstall`
+
+`pluginInstall:` is a `sh` script that installs one of the
+[`plugins`](#plugins) with the agent's own installer:
+
+```yaml
+pluginInstall: |
+  claude plugin install "$1" --marketplace "$2${3:+@$3}"
+```
+
+`$1` is the plugin's name, `$2` its GitHub repository, as `owner/name`, and
+`$3` the ref to install from, or empty. Brig runs the script in the guest, as
+the agent's user, in the guest home and with the agent's environment, for at
+most 3 minutes. An install that is still running when the next run starts is
+left to finish, and that run does not start another. The script stops at the first command that fails. It must
+succeed when the plugin is already there.
+
+Brig refuses a profile that lists plugins and has no `pluginInstall`, and a
+Brigfile target that adds one to such a profile.
+
 ## `onboarding`
 
 `onboarding:` seeds non-secret flags into the agent's own state file, so the
@@ -791,9 +872,7 @@ cpus: 2
 Brig never modifies the image, and it runs as it does anywhere else. The
 profile is the same on macOS and Linux.
 
-On Linux it needs `hull` or `nerdctl`, and the urunc that the runtime bundle
-builds.
-Brig refuses docker up front. See
+On Linux it needs `hull` and the urunc that the runtime bundle builds. See
 [runtimes.md](runtimes.md#what-brig-requires-of-each).
 
 The kernel and the initrd:
@@ -823,6 +902,31 @@ release it was built against, the one hull asks for. See
 [What you are installing](runtimes.md#what-you-are-installing).
 `oras pull ghcr.io/brig-sh/boot-assets:<version>-<os>-<arch> --output <dir>` is the
 same fetch by hand.
+
+## `ulimits`
+
+A guest starts with its kernel's limits: 1024 open files, with a hard limit of
+4096. A build that opens many files at once, such as Bun or Go, runs out of
+them. `ulimits:` raises a limit for the workload and for every `brig sh` or
+exec session in the sandbox:
+
+```yaml
+ulimits:
+  nofile: 65536                      # open files, soft and hard
+  nproc: 4096                        # processes and threads, per user
+  core: {soft: 0, hard: -1}          # no core dumps, but a process may turn them on
+```
+
+One number sets both the soft and the hard limit; `{soft, hard}` sets them
+apart. `-1` means no limit, except for `nofile`, which goes up to 1048576, the
+guest kernel's `fs.nr_open`. Brig refuses an unknown name, or a soft limit
+above the hard one, when it reads the profile.
+
+Brig passes the limits to `hull run --ulimit`, and the guest's urunit sets them
+before it starts the workload. That needs a hull with `--ulimit` and boot
+assets whose urunit sets the limits (0.2.7 or later); an older hull refuses the
+flag. On Linux, Brig refuses a profile with `ulimits:` for now, because urunc
+cannot apply them there yet (urunc-dev/urunc#312).
 
 ## Building the image
 

@@ -10,8 +10,9 @@ import "time"
 // into, is mounted again by the next boot. So a run lifts such a revocation
 // only after brig itself ended the boot: brig stop, brig rm, brig rm --all,
 // or the recreate of a target's session. A restart brig makes on its own, and
-// a stop that the runtime or a host agent makes outside these commands, write
-// nothing here.
+// a stop or remove that the runtime or a host agent makes outside these
+// commands, write nothing here. A host agent that goes through Config's Stop
+// and Remove sets KeepBoot for that.
 //
 // A file of its own, and not a field of the boot record: brig rm drops that
 // record, and boots.json is what brig ls and a host agent read as the current
@@ -46,8 +47,12 @@ func MarkBootEnded(name string) error {
 }
 
 // markBootEnded is MarkBootEnded with a failure said. The sandbox is stopped
-// all the same, and a revocation for its boot stays until the next stop.
+// all the same, and a revocation for its boot stays until the next stop. It
+// records nothing with KeepBoot set, since no person on this host asked.
 func (c *Config) markBootEnded() {
+	if c.KeepBoot {
+		return
+	}
 	if err := MarkBootEnded(c.VMName); err != nil {
 		c.warnf("could not record that brig ended the boot of %s, so a revocation for that boot stays: %v",
 			c.VMName, err)

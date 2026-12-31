@@ -102,7 +102,8 @@ printf '#!/bin/sh\necho old brig\n' > "$T/usrlocal/bin/brig"
 chmod 0755 "$T/usrlocal/bin/brig"
 
 # run_install <PATH>: install.sh with the given PATH, output in $T/out.log.
-# BRIG_EDITION is unset unless $edition names one.
+# BRIG_EDITION is unset unless $edition names one, and $runtime names a runtime
+# bundle other than the stubbed one.
 run_install() {
   rm -rf "${T:?}/home"
   mkdir -p "$T/home"
@@ -110,7 +111,7 @@ run_install() {
   env -u XDG_DATA_HOME -u BRIG_VERSION -u BRIG_RUNTIME_VERSION -u BRIG_EDITION \
     ${edition:+"BRIG_EDITION=$edition"} \
     HOME="$T/home" PATH="$1" \
-    BRIG_VERSION=v9.9.9 BRIG_RUNTIME_VERSION=v0.0.0-test \
+    BRIG_VERSION=v9.9.9 BRIG_RUNTIME_VERSION="${runtime:-v0.0.0-test}" \
     BRIG_INSTALL_COSIGN=0 BRIG_INSTALL_DIR="$T/usrlocal/bin" \
     sh "$here/install.sh" > "$T/out.log" 2>&1
   rc=$?
@@ -171,6 +172,21 @@ ok "a node-wide install is still told to remove it"
 grep -qF "run this same install command again" "$T/out.log" \
   || { cat "$T/out.log" >&2; fail "a stopped runtime install does not say to run this one again"; }
 ok "a stopped runtime install says to run this install again"
+
+# 4b. A runtime bundle whose launcher runs nerdctl is refused by name, before
+#     its installer is fetched. rc24, the first one that runs hull, is not.
+for old in v0.1.0-rc7 v0.1.0-rc19 v0.1.0-rc23; do
+  runtime=$old run_install "$T/stub:$user_bin:$T/usrlocal/bin:$base"
+  [ "$rc" != 0 ] || { cat "$T/out.log" >&2; fail "the runtime bundle $old was installed"; }
+  grep -qF "the runtime bundle $old runs nerdctl, which brig no longer drives" "$T/out.log" \
+    || { cat "$T/out.log" >&2; fail "the refusal of $old does not say why"; }
+done
+runtime=v0.1.0-rc24 run_install "$T/stub:$user_bin:$T/usrlocal/bin:$base"
+if grep -qF "which brig no longer drives" "$T/out.log"; then
+  cat "$T/out.log" >&2
+  fail "the first runtime bundle that runs hull was refused"
+fi
+ok "a runtime bundle that runs nerdctl is refused"
 
 # 5. A release from before the credential broker carries no brig-broker, and
 #    still installs.

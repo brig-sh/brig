@@ -125,7 +125,7 @@ func TestVerifyLeaseChecks(t *testing.T) {
 			if tc.send != nil {
 				sg = tc.send(sg)
 			}
-			l, err := VerifyLease(rec, sg.Statement, sg.Signature, sg.KeyID, testNow, tc.floors)
+			l, err := VerifyLease(rec, sg.Statement, sg.Signature, sg.KeyID, testNow, tc.floors, nil)
 			if tc.want != nil {
 				if !errors.Is(err, tc.want) {
 					t.Fatalf("err = %v, want %v", err, tc.want)
@@ -179,14 +179,14 @@ func TestVerifyLeaseChecksInOrder(t *testing.T) {
 		{func() { m["expires_at"] = testNow.Add(time.Hour).Format(time.RFC3339) }, ErrTimes},
 	}
 	for _, st := range steps {
-		_, err := VerifyLease(s.record(), sg.Statement, sg.Signature, sg.KeyID, testNow, nil)
+		_, err := VerifyLease(s.record(), sg.Statement, sg.Signature, sg.KeyID, testNow, nil, nil)
 		if !errors.Is(err, st.want) {
 			t.Fatalf("err = %v, want %v", err, st.want)
 		}
 		st.fix()
 		sg = s.signMap(t, m)
 	}
-	if _, err := VerifyLease(s.record(), sg.Statement, sg.Signature, sg.KeyID, testNow, nil); !errors.Is(err, ErrPolicy) {
+	if _, err := VerifyLease(s.record(), sg.Statement, sg.Signature, sg.KeyID, testNow, nil, nil); !errors.Is(err, ErrPolicy) {
 		t.Fatalf("err = %v, want ErrPolicy", err)
 	}
 }
@@ -202,14 +202,14 @@ func TestVerifyLeaseDoesNotReencode(t *testing.T) {
 		t.Fatal(err)
 	}
 	pretty, _ := json.MarshalIndent(v, "", "  ")
-	if _, err := VerifyLease(s.record(), pretty, sg.Signature, sg.KeyID, testNow, nil); !errors.Is(err, ErrSignature) {
+	if _, err := VerifyLease(s.record(), pretty, sg.Signature, sg.KeyID, testNow, nil, nil); !errors.Is(err, ErrSignature) {
 		t.Fatalf("err = %v, want ErrSignature", err)
 	}
 	// Bytes the server signed with its own field order and spacing verify.
 	raw := []byte(`{ "type" : "brig.host-lease/v0", "policy":null,"expires_at":"` + testNow.Add(time.Hour).Format(time.RFC3339) +
 		`","issued_at":"` + testNow.Format(time.RFC3339) + `","user":"u","machine_id":"` + testMachine + `","host":"h","connector":"conn-1","account":"a"}`)
 	sg = s.signBytes(raw)
-	if _, err := VerifyLease(s.record(), sg.Statement, sg.Signature, sg.KeyID, testNow, nil); err != nil {
+	if _, err := VerifyLease(s.record(), sg.Statement, sg.Signature, sg.KeyID, testNow, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -313,7 +313,7 @@ func TestVerifyLeaseNamesUnenforcedRuleKinds(t *testing.T) {
 	// A broken enforced part still fails.
 	doc["spec"].(map[string]any)["egress"] = map[string]any{"default": "maybe"}
 	sg := s.signMap(t, statementMap(policyMap("team", 1, doc)))
-	if _, err := VerifyLease(s.record(), sg.Statement, sg.Signature, sg.KeyID, testNow, nil); !errors.Is(err, ErrPolicy) {
+	if _, err := VerifyLease(s.record(), sg.Statement, sg.Signature, sg.KeyID, testNow, nil, nil); !errors.Is(err, ErrPolicy) {
 		t.Errorf("err = %v, want ErrPolicy", err)
 	}
 }

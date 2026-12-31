@@ -242,7 +242,7 @@ which it cannot. To declare sources in your own profile, see
 | --- | --- |
 | `--dry-run` | preview the action: **read the sources** to check them, but write nothing |
 | `-y` | replace a value Brig did not write, without asking |
-| `--from-command '<sh>'` | take one named secret's value from a command's stdout instead of from its declared sources |
+| `--from-command '<sh>'` | take one named secret's value from a command's stdout instead of from its declared sources. It does not combine with the `aws` or `gcloud` flags: the output of the command is what Brig stores |
 | `--aws-profile <p>` | for a secret whose source is `aws`: the AWS profile on your host that the sandbox's keys come from. See [An AWS profile behind a route](#an-aws-profile-behind-a-route) |
 | `--role-arn <arn>` | with `--aws-profile`: the sandbox assumes this role. The recommended answer |
 | `--identity self` | with `--aws-profile` or `--gcloud-configuration`: the sandbox gets your own identity |
@@ -799,7 +799,7 @@ without a `gcloud` source. See [The gcp preset](policies.md#the-gcp-preset).
 
 `brig-broker` renews a secret this way for a run whose
 [route](policies.md#routes) serves it, on macOS with the `hvi` backend, and
-on Linux with hull or with nerdctl and urunc ([Transports](broker.md#transports)). Every other run delivers
+on Linux with hull ([Transports](broker.md#transports)). Every other run delivers
 `claude-credentials` as a file, as
 [What file delivery buys](security.md#what-file-delivery-buys-and-what-it-costs)
 describes.
@@ -915,6 +915,187 @@ Brig checks for the store before it reads stdin, so you learn of a missing
 store before you fetch a token. `--from-command` also needs a keyring to
 store into.
 
+### A server with no keyring
+
+A server usually runs no D-Bus session bus and no keyring. On a Google Cloud
+VM, Brig can keep its secrets in Google Cloud Secret Manager instead, and
+reach it with the VM's own service account. Set the store in the environment
+of `brig`:
+
+```bash
+export BRIG_SECRET_STORE=gcp-secret-manager
+export BRIG_SECRET_STORE_GCP_PROJECT=my-project
+export BRIG_SECRET_STORE_PREFIX=web1
+brig doctor
+printf %s "$TOKEN" | brig secret create gh-token
+```
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `BRIG_SECRET_STORE` | `keyring` | `keyring` is the system keyring. `gcp-secret-manager` is Google Cloud Secret Manager |
+| `BRIG_SECRET_STORE_GCP_PROJECT` | (none) | the project that holds the secrets. Required with `gcp-secret-manager` |
+| `BRIG_SECRET_STORE_PREFIX` | (none) | begins every secret id Brig writes. Required with `gcp-secret-manager`, and each host needs one of its own (see below). Lower-case letters and digits, from a letter, at most 40 bytes. It holds no `-`: Brig adds one after it, which keeps the ids of two prefixes apart |
+
+The setting moves every secret Brig keeps: the secrets of `brig secret`, the
+token of `brig login` and the host record, both in Brig Enterprise. Each has
+ids of its own after the prefix: under the prefix `web1`, `web1-s-` for
+secrets, `web1-l-` for login tokens and `web1-h-` for host records. So
+`brig secret` never lists a login token. A secret's name becomes its id with
+every upper-case letter written as `-` and the letter in lower case, `_` as
+`-0` and `-` as `--`. The secret `gh-token` is the Secret Manager secret
+`web1-s-gh--token`, and `GH_TOKEN` is `web1-s--g-h-0-t-o-k-e-n`. Brig skips an id under its prefix that is not
+the encoding of a name.
+
+Brig reads the setting from its own environment. A run does not forward it
+into a guest unless you name it in `BRIG_FORWARD_ENV` or a profile's `env:`.
+Brig does pass it to the route broker it starts on the host, and the broker
+to the MCP credential helper, so both open the store Brig opened. The broker
+opens the store once, when it starts. While it runs, a run whose
+`BRIG_SECRET_STORE`, project or prefix differs from the broker's is refused,
+with an error that names the setting and both values: stop the sandboxes
+that use the other store first, and the broker stops with the last of them.
+The registration carries the run's settings, so the broker refuses it too
+if another broker took its place after Brig checked.
+When both select the keyring, the project and the prefix are not compared,
+since the keyring ignores them.
+
+**No proxy, and the trust store Go loads.** The store reaches the metadata
+server and Secret Manager directly, and ignores `HTTPS_PROXY`, `HTTP_PROXY`
+and `NO_PROXY`. It verifies Google's certificates against the roots Go
+loads, and on Linux Go reads `SSL_CERT_FILE` and `SSL_CERT_DIR` when it
+loads them, so the store honours both and can be used where a deployment
+sets its own trust store. The consequence: whoever can set `SSL_CERT_FILE`
+or `SSL_CERT_DIR` in the environment of a Brig process that uses this store
+can intercept its calls to Secret Manager, and read every secret and the
+access token in transit. Every request carries the VM's token, a read
+carries a value back, and a write carries one out. Unlike `brig login`,
+which asks before it trusts them for its own requests, the store does not
+ask. Set them only where you control the environment of every Brig process
+on the host that opens the store, the MCP credential helper and the host
+agent of Brig Enterprise included.
+
+**The identity is the VM's.** Brig asks the VM's metadata server for an
+access token of the VM's default service account, and keeps it in memory
+until a minute before it expires. There is no key file, no variable that
+holds a credential, and Brig does not run `gcloud`. On a host that is not a
+Google Cloud VM, or whose VM has no service account, opening the store fails
+and says so.
+
+**The service account needs these permissions** on the project:
+`secretmanager.secrets.create`, `secretmanager.secrets.get`,
+`secretmanager.secrets.update`, `secretmanager.secrets.list`,
+`secretmanager.secrets.delete`, `secretmanager.versions.add`,
+`secretmanager.versions.access`, `secretmanager.versions.list` and
+`secretmanager.versions.destroy`. The last two are for `update`, which
+destroys the versions it supersedes. Without them `update` still succeeds,
+and every superseded version stays readable. Grant them through a custom
+role that holds these nine and nothing else:
+
+```bash
+gcloud iam roles create brigSecretStore --project=PROJECT \
+  --title="Brig secret store" --stage=GA \
+  --permissions=secretmanager.secrets.create,secretmanager.secrets.get,secretmanager.secrets.update,secretmanager.secrets.list,secretmanager.secrets.delete,secretmanager.versions.add,secretmanager.versions.access,secretmanager.versions.list,secretmanager.versions.destroy
+gcloud projects add-iam-policy-binding PROJECT \
+  --member=serviceAccount:SERVICE_ACCOUNT_EMAIL \
+  --role=projects/PROJECT/roles/brigSecretStore
+```
+
+Do not grant `roles/secretmanager.admin` for this. It also holds
+`secretmanager.secrets.setIamPolicy`, so whoever can act as the VM's service
+account could give anyone access to every secret in the project. When the
+service account is refused, the error lists the nine permissions and no
+role. The VM also needs the `cloud-platform` access scope,
+and the project needs the Secret Manager API enabled. A role granted on the project covers
+every secret in it, not only those under the prefix. The prefix keeps names
+apart, and it is not an access boundary.
+
+A read of a value is one request, the access of its latest version, and a
+second only when that answers that the secret is not there. The route broker
+reads a credential on every request it proxies, so a busy run can reach the
+project's request quota. Brig sends a request that Secret Manager answers
+with `429` again, at most twice, after the wait it asks for when that is at
+most five seconds, or after a second when it asks for none. After that, or
+for a longer wait, the request fails, and the broker answers the sandbox
+`502`.
+
+Opening the store asks the metadata server for the token and calls nothing
+else, so a missing role, scope or API shows at the first command. `brig
+doctor` makes one more call: it lists at most one secret under the prefix,
+and reads no value. Its `secrets` line fails where every command would, with
+the message a command would print. No other command makes that call. `brig
+doctor` cannot see a missing `secretmanager.versions.destroy`: it destroys
+nothing, and an `update` without it succeeds.
+
+**Each host has a prefix of its own.** The prefix has no default, and Brig
+does not make one up from the machine. The login token and the host record
+have the same name on every host, so two hosts under one prefix in one
+project would share them: the second host to log in would replace the first
+one's host record, with its host key and reporting key, and its login.
+
+**The store keeps nothing on the host's disk.** Brig writes no value of the
+store to a file, and the store keeps no copy: every read asks Secret Manager. A run
+delivers a value as it delivers one from the keyring. See
+[What reaches host disk](security.md#what-reaches-host-disk).
+
+**Brig never falls back.** With `BRIG_SECRET_STORE` unset or `keyring`, Brig
+uses the keyring exactly as above, and tries nothing remote. With it set to
+`gcp-secret-manager`, an unknown value, a missing project, a missing or bad prefix, a
+metadata server that does not answer or an API that refuses is an error that
+names the setting. Brig does not open the keyring then:
+
+```console
+$ BRIG_SECRET_STORE=gcp-secret-manager brig secret ls
+brig: BRIG_SECRET_STORE=gcp-secret-manager needs BRIG_SECRET_STORE_GCP_PROJECT, the Google Cloud project that holds the secrets
+```
+
+The limits:
+
+- A secret's value is at most 18 000 bytes. Brig refuses a larger one
+  before it sends it. The store takes 24 KiB (24576 bytes) per value, and
+  the rest is room for the secret's [renewal journal](#the-renewal-journal),
+  which holds a renewed document in base64, about a third larger than the
+  document.
+- A secret's id is at most 127 bytes, prefix included. Every upper-case
+  letter, `-` and `_` in the name takes two. Brig refuses a name whose id
+  would be longer, and never shortens it.
+- `update` adds a version, then destroys every older version of the secret,
+  so a superseded value cannot be read or enabled again. Once the new
+  version is added, `update` succeeds. If writing the annotations or
+  destroying an older version then fails, `update` still succeeds, the
+  superseded version stays readable until the next `update` of that secret,
+  and that `update` destroys it. So a role without
+  `secretmanager.versions.destroy` keeps every superseded version readable.
+  An `update` never destroys a version newer than its own, so two that
+  overlap leave the later one's value, and the provenance written with it:
+  an `update` whose annotations are refused because another wrote first
+  writes them again while its value is the newest, at most five times in all.
+  The broker writes a renewed credential back the same way. `delete`
+  deletes the secret and every version.
+- A create is two requests: it makes the secret, then adds its value. If
+  Brig stops between them, or the value fails and so does the delete that
+  undoes the secret, the secret is left with no value. Once the secret is
+  two minutes old, Brig reports it as damaged, not as missing: `create` says
+  it exists, `update` stores a value in it, `delete` removes it, and renewal
+  clears such a journal. A younger one reads as missing, since it can be
+  another process's create between its two requests, so renewal leaves that
+  journal alone; `create` still says it exists. Brig takes the age on the
+  service's clock, from the `Date` of its answer, and on the host's clock only
+  when the answer has none it can read.
+- `brig secret ls` shows when Brig last wrote a value. A secret written
+  outside Brig shows `-`.
+
+[The secret store](security.md#the-secret-store) says who can read a value
+kept this way.
+
+The one other store on a server is read-only: `brig-broker --secret-dir`
+reads one file per secret from a directory, such as a mounted Kubernetes
+Secret. See [The secret directory](broker.md#the-secret-directory).
+
+On Linux the record of a managed host holds no whole private key when a TPM is
+usable: the ECDSA half of the host's own key is in the TPM, and the record
+keeps only the ML-DSA-87 half and a reference to it. See
+[The host's own key and the TPM](cli-enterprise.md#the-hosts-own-key-and-the-tpm).
+
 ## Common errors
 
 | what Brig says | what happened |
@@ -934,6 +1115,10 @@ store into.
 | `a secret name holds letters, digits, - and _, ...` | see [Naming a secret](#naming-a-secret) |
 | `no secret store on this platform: … no Secret Service answers on it …` | Linux with no keyring on the D-Bus session bus. Install `gnome-keyring` or KWallet and log in to a desktop session that starts it |
 | `no secret store on this platform: … a keyring is running but has no default collection …` | Linux with a keyring but no default collection (a headless or freshly provisioned session that did not open one). Open your keyring once from a desktop session, which creates the collection |
+| `BRIG_SECRET_STORE=gcp-secret-manager needs BRIG_SECRET_STORE_GCP_PROJECT, …` | the remote store is selected and names no project. See [A server with no keyring](#a-server-with-no-keyring) |
+| `BRIG_SECRET_STORE=gcp-secret-manager needs BRIG_SECRET_STORE_PREFIX, and it has no default: …` | the remote store is selected and names no prefix. Give each host a prefix of its own. See [A server with no keyring](#a-server-with-no-keyring) |
+| `… cannot get the machine's identity from the metadata server: …` | the remote store is selected on a host that is not a Google Cloud VM, or whose VM has no service account |
+| `… the machine's identity may not use Secret Manager in project …` | the VM's service account lacks a permission, the VM lacks the `cloud-platform` scope, or the API is not enabled. See [A server with no keyring](#a-server-with-no-keyring) |
 | `"x" is a secret, not a profile, and import takes the profile that declares it: …` | the first argument of `import` is a profile. The message names the one that declares the secret |
 | `nothing to import for "x": … held no value` | the sources of the profile exist and none of them held a value. Usually: run the agent on the host once to log in |
 | `"x" is already stored and brig did not put it there, so importing would replace a value you supplied` | you created it by hand. Pass `-y` if you want to replace it |
@@ -952,6 +1137,7 @@ store into.
 | `gcloud minted a token for x, not the service account y` | an impersonate-mode mint returned a token that tokeninfo says belongs to another identity, or to none |
 | `the gcloud configuration x minted a token for y, not z, the account it was imported with; …` | the configuration's account changed after a self-mode import. Import the secret again to use the new account |
 | `the aws and gcloud flags fill different secrets; import each on its own line` | one import line carries an `aws`-only flag and a `gcloud` flag |
+| `--policy-arns does not combine with --from-command: …` | one import line carries `--from-command` and an `aws` or `gcloud` flag. The output of the command is the value that Brig stores, so the flag would not reach it. The message names the flag |
 | `the gcloud login of configuration x has expired; …` | the gcloud login lapsed. Run the command on the host, then run again |
 | `your gcloud account cannot impersonate x; it needs roles/iam.serviceAccountTokenCreator on that service account` | your account has no grant to mint tokens for the service account. Grant the role in IAM |
 | `the gcloud command was not found; install the Google Cloud CLI: …` | the `gcloud` CLI is not on `PATH`. For the broker, that is the `PATH` of the `brig` that started it |

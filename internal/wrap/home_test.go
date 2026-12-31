@@ -137,10 +137,11 @@ func TestRemoveKeepsANamedHome(t *testing.T) {
 	}
 }
 
-// failingRuntime refuses to remove the sandbox.
+// failingRuntime refuses to remove the sandbox and says it is still there.
 type failingRuntime struct{ removingRuntime }
 
-func (r *failingRuntime) Remove(string) error { return errors.New("busy") }
+func (r *failingRuntime) Remove(string) error         { return errors.New("busy") }
+func (r *failingRuntime) Exists(string) (bool, error) { return true, nil }
 
 // A sandbox the runtime could not remove may still have the home mounted.
 func TestRemoveKeepsTheHomeWhenTheSandboxStays(t *testing.T) {
@@ -154,6 +155,46 @@ func TestRemoveKeepsTheHomeWhenTheSandboxStays(t *testing.T) {
 	}
 	if _, err := os.Stat(c.Workspace); err != nil {
 		t.Errorf("the home went with a sandbox that is still there: %v", err)
+	}
+}
+
+// goneRuntime refuses to remove the sandbox and says that it is not there.
+type goneRuntime struct{ failingRuntime }
+
+func (r *goneRuntime) Exists(string) (bool, error) { return false, nil }
+
+// A sandbox the runtime could not remove goes on forwarding its ports, so
+// their record stays for brig ls. It goes with a sandbox that is gone.
+func TestRemoveKeepsThePublicationsWhenTheSandboxStays(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rt   runtime.Runtime
+		want int
+	}{
+		{"the sandbox stays", &failingRuntime{}, 1},
+		{"the sandbox is gone", &goneRuntime{}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateHome(t)
+			c := mustLoad(t, Options{})
+			bootHome(t, c)
+			port := runtime.Publication{HostPort: 8080, GuestPort: 80}
+			if _, err := runtime.RecordPublications(c.VMName, []runtime.Publication{port}); err != nil {
+				t.Fatal(err)
+			}
+
+			c.Runtime = tc.rt
+			if err := c.Remove(); err == nil {
+				t.Fatal("a failed removal was reported as success")
+			}
+			got, err := runtime.Publications(c.VMName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != tc.want {
+				t.Errorf("publications after the remove = %+v, want %d", got, tc.want)
+			}
+		})
 	}
 }
 

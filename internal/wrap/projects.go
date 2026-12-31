@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/brig-sh/brig/internal/runtime"
 )
 
 // The project index: what brig remembers about each session of a Brigfile
@@ -64,6 +66,20 @@ type ProjectSession struct {
 	// Brigfile is the file the session was last started from. It is for a
 	// reader of `brig ls`; nothing finds the session through it.
 	Brigfile string `json:"brigfile,omitempty"`
+	// GuestHome is where the profile the session booted mounts its home in
+	// the guest. `brig sh --target` reads no Brigfile, so this is the only
+	// place it can learn the HOME the agent was given. An entry an older
+	// build wrote has none.
+	GuestHome string `json:"guestHome,omitempty"`
+	// Profile is the name of the profile the session booted, which a
+	// recorded `brig sh --target` names as its run did. An entry an older
+	// build wrote has none.
+	Profile string `json:"profile,omitempty"`
+	// ProjectDir is the target's projectDir: a directory below Root, or none.
+	// The verbs that read no Brigfile learn the project here, so they start
+	// where the run started the agent. Empty is Root itself, which is all an
+	// entry an older build wrote can mean.
+	ProjectDir string `json:"projectDir,omitempty"`
 }
 
 // projectIndexFile is the file as written.
@@ -230,6 +246,44 @@ func CheckProjectState(root string) error {
 	case pathWithin(r, s):
 		return fmt.Errorf("the project %s is inside brig's state directory %s. Run a target "+
 			"of a project outside it", r, s)
+	}
+	// Whether the project may hold brig's gateway directory depends on how
+	// the backend mounts it, which is not known here. EnsureRunning checks it
+	// once it is; see mountRefusal.
+	return nil
+}
+
+// checkMountGateway refuses a host directory a guest mounts, named what,
+// that holds brig's gateway directory or lies inside its egress directory.
+//
+// The egress directory holds the control socket of each sandbox's egress
+// resolver, which takes a swap that relaxes the sandbox's egress for up to a
+// day. The socket's mode keeps other users out, and not a guest, which writes
+// as you: a guest whose mount reached the socket could relax its own egress.
+// The state directory is kept out of a project already, and it is the
+// gateway directory by default, but BRIG_GATEWAY_DIR moves the gateway
+// directory, and a guest home is never compared with either. A home brig
+// chose lies under homes/ in the gateway directory by default, so only the
+// egress directory is refused from inside. Both paths are compared with
+// their links resolved, as in CheckProjectState.
+func checkMountGateway(dir, what string) error {
+	gw, err := runtime.GatewayDir()
+	if err != nil {
+		return err
+	}
+	eg, err := runtime.EgressDir()
+	if err != nil {
+		return err
+	}
+	g, e, d := resolvedPath(gw), resolvedPath(eg), resolvedPath(dir)
+	switch {
+	case pathWithin(g, d):
+		return fmt.Errorf("brig's gateway directory %s is inside %s %s, which a sandbox can "+
+			"write. It holds the socket that relaxes a sandbox's egress. Set BRIG_GATEWAY_DIR "+
+			"to a directory outside it", g, what, d)
+	case pathWithin(d, e):
+		return fmt.Errorf("%s %s is inside brig's egress directory %s. Mount a directory "+
+			"outside it", what, d, e)
 	}
 	return nil
 }

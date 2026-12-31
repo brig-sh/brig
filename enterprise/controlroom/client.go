@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -196,7 +197,9 @@ func (c *Client) postJSON(ctx context.Context, path, route string, in, out any) 
 					return fmt.Errorf("controlroom: record %s batch: %w", path, err)
 				}
 			}
-			if out != nil && len(data) > 0 {
+			if a, ok := out.(*reportAnswer); ok {
+				a.read(data)
+			} else if out != nil && len(data) > 0 {
 				if err := json.Unmarshal(data, out); err != nil {
 					return fmt.Errorf("controlroom: decode %s: %w", path, err)
 				}
@@ -279,11 +282,16 @@ func statusError(resp *http.Response, data []byte) *StatusError {
 	return se
 }
 
-// send posts one request and reads its answer. The response is returned with
+// send posts one request and reads its answer: see do.
+func (c *Client) send(ctx context.Context, path string, body []byte, contentType string) (*http.Response, []byte, error) {
+	return c.do(ctx, http.MethodPost, path, body, contentType)
+}
+
+// do sends one request and reads its answer. The response is returned with
 // its body already read and closed, so the caller reads headers and the bytes
 // without holding the connection.
-func (c *Client) send(ctx context.Context, path string, body []byte, contentType string) (*http.Response, []byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+Base+path, bytes.NewReader(body))
+func (c *Client) do(ctx context.Context, method, path string, body []byte, contentType string) (*http.Response, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.base+Base+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, nil, fmt.Errorf("controlroom: build %s: %w", path, err)
 	}
@@ -431,13 +439,61 @@ func (c *Client) ReportSandboxes(ctx context.Context, sb []Sandbox) error {
 // snapshots at least 10 s apart as gone, so a caller sends one only when it
 // read the whole list.
 func (c *Client) ReportSnapshot(ctx context.Context, sb []Sandbox) error {
+	_, err := c.reportHostSnapshot(ctx, sb, nil)
+	return err
+}
+
+// CapabilityHostFacts is the capability the control plane announces in its
+// answer to a sandbox report: it accepts a host_facts block in one.
+const CapabilityHostFacts = "host_facts"
+
+// HostFacts describes the host machine itself, for the control plane to list
+// its hosts by. It names no person, path, address or machine identifier. A
+// field that could not be read is left out, never sent as zero.
+type HostFacts struct {
+	BrigVersion string       `json:"brig_version,omitempty"`
+	OS          string       `json:"os,omitempty"`
+	Arch        string       `json:"arch,omitempty"`
+	OSVersion   string       `json:"os_version,omitempty"`
+	CPUs        int          `json:"cpus,omitempty"`
+	MemoryMB    uint64       `json:"memory_mb,omitempty"`
+	Runtime     *HostRuntime `json:"runtime,omitempty"`
+}
+
+// HostRuntime is the sandbox runtime a host uses. It does not carry the path
+// of its binary, which can name a user's home.
+type HostRuntime struct {
+	Kind    string `json:"kind,omitempty"`
+	Version string `json:"version,omitempty"`
+}
+
+// reportAnswer is what a sandbox report's answer announces. Reading it never
+// fails the report: the control plane took the batch whatever the body says,
+// and an older one announces nothing.
+type reportAnswer struct{ hostFacts bool }
+
+func (a *reportAnswer) read(data []byte) {
+	var body struct {
+		Capabilities []string `json:"capabilities"`
+	}
+	a.hostFacts = json.Unmarshal(data, &body) == nil && slices.Contains(body.Capabilities, CapabilityHostFacts)
+}
+
+// reportHostSnapshot is ReportSnapshot with the host's facts, when host is not
+// nil, and reports whether the answer announced CapabilityHostFacts. The
+// control plane refuses a field it does not know, so a caller passes host only
+// once an answer has announced it.
+func (c *Client) reportHostSnapshot(ctx context.Context, sb []Sandbox, host *HostFacts) (bool, error) {
 	if sb == nil {
 		sb = []Sandbox{}
 	}
-	return c.postJSON(ctx, "/agent/sandboxes", "sandboxes", struct {
-		Snapshot  bool      `json:"snapshot"`
-		Sandboxes []Sandbox `json:"sandboxes"`
-	}{true, sb}, nil)
+	var out reportAnswer
+	err := c.postJSON(ctx, "/agent/sandboxes", "sandboxes", struct {
+		Snapshot  bool       `json:"snapshot"`
+		Sandboxes []Sandbox  `json:"sandboxes"`
+		HostFacts *HostFacts `json:"host_facts,omitempty"`
+	}{true, sb, host}, &out)
+	return out.hostFacts, err
 }
 
 // Event is one event as R21 takes it.
@@ -448,6 +504,12 @@ type Event struct {
 	Offset  int64          `json:"offset"`
 	Line    string         `json:"line"`
 	Parsed  map[string]any `json:"parsed,omitempty"`
+	// NewForm is a line of a form that a deployment older than the form
+	// rejects though it takes the kind. Rejected as a probe, it says nothing
+	// of the kind, so the kind goes on and the line is let go: the older
+	// deployment could never store it, and held, it would hold every line
+	// of the kind behind it. It is not sent.
+	NewForm bool `json:"-"`
 }
 
 // EventsResult is R21's answer.
@@ -474,23 +536,112 @@ const PollWait = 25
 // Command is one command as the poll delivers it: an id and a statement and
 // signature, each standard base64, as sent. Nothing in it is trusted until the
 // agent has verified the signature.
+//
+// Env is the run's variables, present only in the one answer that hands them
+// over; a later poll of the same command carries none. Env is not under the
+// signature: it travels beside the statement, so a valid signature says
+// nothing about it. A statement that delivers Env must name each variable
+// with a keyed digest of its value, and an agent must use no value until
+// every name the statement lists has a value whose digest matches, and Env
+// holds no other name. Only a managed host's exec names any. When reached
+// through exported fields, its type keeps the values out of every fmt verb and
+// slog's text output, and a JSON encoder, slog's JSON handler included, gets an
+// error instead of the values. omitempty keeps a Command with no values
+// encodable, as test servers do.
 type Command struct {
 	ID        string `json:"id"`
 	Statement string `json:"statement"`
 	Signature string `json:"signature"`
+	// Env is redacted only when reached through exported fields: see EnvValues.
+	Env EnvValues `json:"env,omitempty"`
 }
+
+// CapabilitySandboxPolicy is the capability a managed host agent announces:
+// it can load a sandbox policy.
+const CapabilitySandboxPolicy = "sandbox_policy"
+
+// MaxCapabilities is the most capabilities the deployment takes on a poll.
+const MaxCapabilities = 16
+
+// ErrTooManyCapabilities is a poll that would announce more than
+// MaxCapabilities. It is refused before any request, as the deployment would
+// refuse it anyway and the agent would poll in a loop for nothing.
+var ErrTooManyCapabilities = errors.New("controlroom: too many capabilities to announce")
 
 // PollCommands asks the deployment for the commands it holds for this host,
 // waiting up to PollWait seconds for one. It is plain JSON, authenticated as the
-// other agent routes are; the commands themselves are signed.
+// other agent routes are; the commands themselves are signed. It announces no
+// capabilities, so the body stays exactly what the laptop agent always sent.
 func (c *Client) PollCommands(ctx context.Context) ([]Command, error) {
-	var out struct {
-		Commands []Command `json:"commands"`
+	return c.PollCommandsWith(ctx, nil)
+}
+
+// PollCommandsWith is PollCommands that also announces what this agent can
+// load. The deployment replaces its record of a host's capabilities on every
+// poll, so an agent must announce the same list each time; one that announces
+// none clears the record. An empty list sends no capabilities key at all.
+func (c *Client) PollCommandsWith(ctx context.Context, capabilities []string) ([]Command, error) {
+	if len(capabilities) > MaxCapabilities {
+		return nil, ErrTooManyCapabilities
 	}
+	var out pollAnswer
 	err := c.postJSON(ctx, "/agent/commands/poll", "", struct {
-		WaitS int `json:"wait_s"`
-	}{PollWait}, &out)
-	return out.Commands, err
+		WaitS        int      `json:"wait_s"`
+		Capabilities []string `json:"capabilities,omitempty"`
+	}{PollWait, capabilities}, &out)
+	return out.commands, err
+}
+
+// ErrPollMalformed is a poll answer that is not an object with at most one
+// commands key.
+var ErrPollMalformed = errors.New("controlroom: the poll answer is malformed")
+
+// pollAnswer is the body of a poll answer.
+type pollAnswer struct {
+	commands []Command
+}
+
+// UnmarshalJSON refuses an answer that repeats the commands key, in any case.
+// encoding/json matches keys without regard to case and decodes a repeated
+// array over the elements of the first, so a command in the second would keep
+// the env of the command it replaced. The keys are read one by one because a
+// map would hide an exact repeat. No error of its own names a value.
+func (a *pollAnswer) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return fmt.Errorf("%w: not an object", ErrPollMalformed)
+	}
+	var raw json.RawMessage
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return ErrPollMalformed
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return ErrPollMalformed
+		}
+		if name, _ := tok.(string); !strings.EqualFold(name, "commands") {
+			continue
+		}
+		if raw != nil {
+			return fmt.Errorf("%w: the commands key appears more than once", ErrPollMalformed)
+		}
+		raw = value
+	}
+	if raw == nil {
+		return nil
+	}
+	var commands []Command
+	if err := json.Unmarshal(raw, &commands); err != nil {
+		return err
+	}
+	a.commands = commands
+	return nil
 }
 
 // ErrCommandID is a command id that cannot name a command in a path.
@@ -503,4 +654,126 @@ func (c *Client) PostCommandResult(ctx context.Context, id string, result any) e
 		return ErrCommandID
 	}
 	return c.postJSON(ctx, "/agent/commands/"+url.PathEscape(id)+"/result", "result", result, nil)
+}
+
+// MaxOutputBatch is the most bytes of output the deployment takes in one
+// append.
+const MaxOutputBatch = 1 << 20
+
+// The states of a command's output stream, as an append is answered. Once a
+// stream ended or was cut, the deployment stores no more of it.
+const (
+	OutputOpen  = "open"
+	OutputEnded = "ended"
+	OutputCut   = "cut"
+)
+
+// The caps that cut a stream, in OutputAnswer.CutBy.
+const (
+	CutByCommandCap = "command_cap"
+	CutByAccountCap = "account_cap"
+)
+
+// OutputAnswer is the deployment's answer to an append it took.
+type OutputAnswer struct {
+	// NextOffset is the count of the host's bytes the deployment has taken,
+	// and the offset of the next append.
+	NextOffset int64
+	// State is OutputOpen, OutputEnded or OutputCut.
+	State string
+	// CutBy is the cap that cut the stream, or "".
+	CutBy string
+}
+
+// OffsetMismatchError is an append at another offset than the count of bytes
+// the deployment holds. The host goes on from NextOffset.
+type OffsetMismatchError struct{ NextOffset int64 }
+
+func (e *OffsetMismatchError) Error() string {
+	return fmt.Sprintf("controlroom: the deployment holds the output up to byte %d", e.NextOffset)
+}
+
+var (
+	// ErrOutputBatch is an append that is over MaxOutputBatch or at a negative
+	// offset. It is refused before any request.
+	ErrOutputBatch = errors.New("controlroom: the output batch is not valid")
+	// ErrOutputAnswer is a 2xx answer to an append that does not say where the
+	// stream stands.
+	ErrOutputAnswer = errors.New("controlroom: the answer to an output append is malformed")
+)
+
+// outputCodes are the error codes of the output route. Any other is dropped:
+// see AppendCommandOutput.
+var outputCodes = map[string]bool{
+	"offset_mismatch": true, "batch_too_large": true, "rate_limited": true,
+	"unavailable": true, "invalid_request": true, "not_found": true,
+}
+
+// flatErrorCode reads the code of an {"error":"<code>"} body, the shape the
+// output route gives its own refusals. errorCode does not read it, and a
+// mismatch without its code would be retried at the same offset for good.
+func flatErrorCode(data []byte) string {
+	var e struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(data, &e) != nil {
+		return ""
+	}
+	return e.Error
+}
+
+// AppendCommandOutput sends batch, the bytes of the output of command id from
+// offset on. offset is the count of bytes sent before it. An empty batch keeps
+// the stream open and stores nothing. The batch goes as it is, with the host's
+// key and unsealed: it is not a statement of the chain, and the signed result
+// is what settles the command.
+//
+// A 409 offset_mismatch is an *OffsetMismatchError, and any other refusal a
+// *StatusError. No error holds a byte of the batch. An answer can repeat what
+// was sent, as a proxy's error page does, so its message is left out, and its
+// code too unless it is one of the route's own.
+func (c *Client) AppendCommandOutput(ctx context.Context, id string, offset int64, batch []byte) (OutputAnswer, error) {
+	if !ValidCommandID(id) {
+		return OutputAnswer{}, ErrCommandID
+	}
+	if offset < 0 || len(batch) > MaxOutputBatch {
+		return OutputAnswer{}, ErrOutputBatch
+	}
+	path := "/agent/commands/" + url.PathEscape(id) + "/output?offset=" + strconv.FormatInt(offset, 10)
+	resp, data, err := c.do(ctx, http.MethodPut, path, batch, "application/octet-stream")
+	if err != nil {
+		return OutputAnswer{}, err
+	}
+	var a struct {
+		NextOffset *int64 `json:"next_offset"`
+		State      string `json:"state"`
+		CutBy      string `json:"cut_by"`
+	}
+	known := json.Unmarshal(data, &a) == nil && a.NextOffset != nil && *a.NextOffset >= 0
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		se := statusError(resp, data)
+		if se.Code == "" {
+			se.Code = flatErrorCode(data)
+		}
+		if !outputCodes[se.Code] {
+			se.Code = ""
+		}
+		if known && se.Status == http.StatusConflict && se.Code == "offset_mismatch" {
+			return OutputAnswer{}, &OffsetMismatchError{NextOffset: *a.NextOffset}
+		}
+		se.Message = se.Code
+		return OutputAnswer{}, se
+	}
+	switch a.State {
+	case OutputOpen, OutputEnded, OutputCut:
+	default:
+		known = false
+	}
+	if !known {
+		return OutputAnswer{}, ErrOutputAnswer
+	}
+	if a.CutBy != CutByCommandCap && a.CutBy != CutByAccountCap {
+		a.CutBy = ""
+	}
+	return OutputAnswer{NextOffset: *a.NextOffset, State: a.State, CutBy: a.CutBy}, nil
 }

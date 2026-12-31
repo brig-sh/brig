@@ -1,0 +1,7 @@
+# Keep blank issues enabled so reports that fit neither template still have a
+# route; set this to false if every public issue should use a template.
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/brig-sh/brig/security/advisories/new
+    about: Do not open a public issue. Report privately here, or email security@brig.sh (see SECURITY.md).

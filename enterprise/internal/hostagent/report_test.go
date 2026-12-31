@@ -6,14 +6,17 @@ package hostagent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,6 +40,10 @@ type fakeRoom struct {
 	paths     []string
 	events    []controlroom.Event
 	sandboxes int
+	// hostFacts announces CapabilityHostFacts in the answer to a sandbox
+	// report; reports are the payloads of the reports taken.
+	hostFacts bool
+	reports   [][]byte
 	status    int    // if set, the status to answer events with
 	body      string // the body to answer events with
 	conflict  bool   // answer the first events post with a head mismatch
@@ -48,6 +55,14 @@ type fakeRoom struct {
 	pollStatus int
 	pollBody   string
 	polls      int
+	// pollWant is the poll body the agent must send, the laptop's when
+	// empty; pollBodies is each poll body as it came.
+	pollWant   string
+	pollBodies []string
+	// rawAnswers, when any is left, answers the next poll with the body as
+	// written, ahead of commands: a command env cannot be encoded through
+	// controlroom.Command, by design.
+	rawAnswers []string
 	// results are the result payloads by command id, in arrival order, and
 	// chain is every verified statement in arrival order, to check that a
 	// result continues the batch chain.
@@ -59,12 +74,16 @@ type fakeRoom struct {
 	// whose answer was lost, as one is when a test ends the agent mid-request,
 	// is answered as the deployment does: with success, storing nothing twice.
 	taken map[string]bool
+	// output is the streams of the execs' output.
+	output fakeOutput
 }
 
 // roomResult is one result the fake deployment took.
 type roomResult struct {
 	id      string
 	payload commandResult
+	// raw is the payload as it came.
+	raw string
 }
 
 func (f *fakeRoom) handler() http.Handler {
@@ -74,6 +93,10 @@ func (f *fakeRoom) handler() http.Handler {
 		f.paths = append(f.paths, r.URL.Path)
 		if r.URL.Path == controlroom.Base+"/agent/commands/poll" {
 			f.poll(w, r)
+			return
+		}
+		if id, ok := commandOutputID(r.URL.Path); ok {
+			f.output.serve(f.t, w, r, id)
 			return
 		}
 		if ct := r.Header.Get("Content-Type"); ct != hoststmt.ContentType {
@@ -109,7 +132,7 @@ func (f *fakeRoom) handler() http.Handler {
 			if err := json.Unmarshal(payload, &res); err != nil {
 				f.t.Errorf("a result payload does not parse: %v", err)
 			}
-			f.results = append(f.results, roomResult{id: id, payload: res})
+			f.results = append(f.results, roomResult{id: id, payload: res, raw: string(payload)})
 			if f.resultStatus != 0 {
 				w.WriteHeader(f.resultStatus)
 				_, _ = w.Write([]byte(`{"error":{"code":"invalid_request","message":"rejected"}}`))
@@ -122,7 +145,12 @@ func (f *fakeRoom) handler() http.Handler {
 		switch r.URL.Path {
 		case controlroom.Base + "/agent/sandboxes":
 			f.sandboxes++
+			f.reports = append(f.reports, payload)
 			f.taken[digest] = true
+			if f.hostFacts {
+				_, _ = w.Write([]byte(`{"capabilities":["host_facts"]}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{}`))
 		case controlroom.Base + "/agent/events":
 			if f.conflict && !f.did409 {
@@ -162,19 +190,129 @@ func (f *fakeRoom) poll(w http.ResponseWriter, r *http.Request) {
 		// A poll the agent gave up on part way through, as a batch can be.
 		return
 	}
-	if string(body) != `{"wait_s":25}` {
-		f.t.Errorf("the poll body = %s", body)
+	want := f.pollWant
+	if want == "" {
+		want = `{"wait_s":25}`
+	}
+	f.pollBodies = append(f.pollBodies, string(body))
+	if string(body) != want {
+		f.t.Errorf("the poll body = %s, want %s", body, want)
 	}
 	if f.pollStatus != 0 {
 		w.WriteHeader(f.pollStatus)
 		_, _ = w.Write([]byte(f.pollBody))
 		return
 	}
+	// A poll whose agent was stopped takes nothing: a command handed to it
+	// would reach no one, and the test would wait for its answer for good.
+	if pollerGone(r) {
+		return
+	}
+	if len(f.rawAnswers) > 0 {
+		var next string
+		next, f.rawAnswers = f.rawAnswers[0], f.rawAnswers[1:]
+		_, _ = w.Write([]byte(next))
+		return
+	}
 	var next []controlroom.Command
-	if len(f.commands) > 0 {
-		next, f.commands = f.commands[0], f.commands[1:]
+	if queued := f.commands; len(queued) > 0 {
+		next, f.commands = queued[0], queued[1:]
+		if pollerGone(r) {
+			f.commands = queued
+			return
+		}
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"commands": append([]controlroom.Command{}, next...)})
+}
+
+// clientContexts holds the context each request in flight was sent under, by
+// the number clientRequestHeader carries, for the test server to read. A
+// request no longer in it has returned to the agent.
+var (
+	clientContexts sync.Map
+	clientRequests atomic.Int64
+)
+
+const clientRequestHeader = "X-Test-Request"
+
+// contextTransport records the context of each request it sends, so that the
+// test server, in the same process, can tell a request whose agent was
+// stopped. The server's own context cannot tell it in time: it ends only once
+// the server has read the closed connection, which can be after the handler
+// has answered.
+type contextTransport struct{ next http.RoundTripper }
+
+func (c contextTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	id := strconv.FormatInt(clientRequests.Add(1), 10)
+	clientContexts.Store(id, r.Context())
+	defer clientContexts.Delete(id)
+	r = r.Clone(r.Context())
+	r.Header.Set(clientRequestHeader, id)
+	return c.next.RoundTrip(r)
+}
+
+// pollerGone reports whether the agent that sent r no longer waits for its
+// answer. An agent's run returns only after its requests have, so once a test
+// has waited for the run, no poll of that agent takes a command.
+func pollerGone(r *http.Request) bool {
+	if id := r.Header.Get(clientRequestHeader); id != "" {
+		ctx, waiting := clientContexts.Load(id)
+		if !waiting || ctx.(context.Context).Err() != nil {
+			return true
+		}
+	}
+	return r.Context().Err() != nil
+}
+
+// endsAfter is a context that is done from the call to Err after the first
+// alive of them.
+type endsAfter struct {
+	context.Context
+	alive int
+}
+
+func (e *endsAfter) Err() error {
+	if e.alive--; e.alive < 0 {
+		return context.Canceled
+	}
+	return nil
+}
+
+// A poll whose agent is gone takes no command, whether the agent went before
+// the command was popped or just after: the command stays first in the queue,
+// and the next poll gets it.
+func TestFakeRoomKeepsACommandForAPollThatIsGone(t *testing.T) {
+	poll := func(f *fakeRoom, ctx context.Context, header string) string {
+		r := httptest.NewRequestWithContext(ctx, http.MethodPost, controlroom.Base+"/agent/commands/poll", strings.NewReader(`{"wait_s":25}`))
+		r.Header.Set("Content-Type", "application/json")
+		if header != "" {
+			r.Header.Set(clientRequestHeader, header)
+		}
+		w := httptest.NewRecorder()
+		f.handler().ServeHTTP(w, r)
+		return w.Body.String()
+	}
+	for _, c := range []struct {
+		name   string
+		ctx    context.Context
+		header string
+	}{
+		{"gone before the pop", &endsAfter{context.Background(), 0}, ""},
+		{"gone after the pop", &endsAfter{context.Background(), 1}, ""},
+		{"returned to the agent", context.Background(), "returned"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fakeRoom{t: t, commands: [][]controlroom.Command{{{ID: "first"}}, {{ID: "second"}}}}
+			if got := poll(f, c.ctx, c.header); got != "" {
+				t.Errorf("a poll that is gone was answered %s", got)
+			}
+			for _, want := range []string{"first", "second"} {
+				if got := poll(f, context.Background(), ""); !strings.Contains(got, `"id":"`+want+`"`) {
+					t.Errorf("the next poll was answered %s, want %s", got, want)
+				}
+			}
+		})
+	}
 }
 
 // commandResultID returns the command id of a result route.
@@ -221,6 +359,8 @@ func startAgentRoom(t *testing.T) (*env, *fakeRoom, *httptest.Server) {
 // config builds a Config for e that posts to srv, with a live sandbox and the
 // cadence shortened.
 func (e *env) config(srv *httptest.Server, brig func() map[string]bool) Config {
+	client := *srv.Client()
+	client.Transport = contextTransport{client.Transport}
 	return Config{
 		Deployment: e.deployment,
 		StateDir:   func() (string, error) { return e.stateDir, nil },
@@ -229,7 +369,7 @@ func (e *env) config(srv *httptest.Server, brig func() map[string]bool) Config {
 		MachineID:  func() (string, error) { return testMachine, nil },
 		Getenv:     func(string) string { return "" },
 		Now:        func() time.Time { return testNow },
-		HTTPClient: srv.Client(),
+		HTTPClient: &client,
 		runtime:    func() (sandboxRuntime, error) { return brigRuntime(brig), nil },
 		// Every sandbox brig lists booted at testBoot, the boot journal writes.
 		boots: func() map[string]bootInfo {
@@ -612,9 +752,7 @@ func TestAnAgentRefusedAfterAReEnrollmentWritesNoStopMarker(t *testing.T) {
 	cfg.Heartbeat = 300 * time.Millisecond
 	done := make(chan struct{})
 	go func() { cfg.run(context.Background()); close(done) }()
-	for !hostlease.LockHeld(e.stateDir, e.deployment) {
-		time.Sleep(time.Millisecond)
-	}
+	waitUntilReporting(t, e, done)
 	e.rec.HostKey = "a-key-from-a-later-login"
 	e.save(t)
 	select {
@@ -640,14 +778,7 @@ func TestTheAgentSeesTheStopMarkerBetweenTicks(t *testing.T) {
 	cfg.ReportInterval = time.Hour
 	done := make(chan struct{})
 	go func() { cfg.run(context.Background()); close(done) }()
-	for !hostlease.LockHeld(e.stateDir, e.deployment) {
-		select {
-		case <-done:
-			log, _ := os.ReadFile(hostlease.ReportFilesFor(e.stateDir, e.deployment).Log)
-			t.Fatalf("the agent exited before the marker was written:\n%s", log)
-		case <-time.After(time.Millisecond):
-		}
-	}
+	waitUntilReporting(t, e, done)
 	if err := hostlease.WriteStopMarker(e.stateDir, e.deployment, "enrolled again", testNow); err != nil {
 		t.Fatal(err)
 	}
@@ -655,5 +786,125 @@ func TestTheAgentSeesTheStopMarkerBetweenTicks(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the agent did not see the stop marker before its next tick")
+	}
+}
+
+// waitUntilReporting waits for the agent's log to say it is reporting, which
+// it writes after it holds the lock and has read the host record.
+//
+// It reads the log rather than probing with hostlease.LockHeld. The probe takes
+// the agent's lock for a moment, and an agent whose TryLock lands in that
+// moment exits at once without a log line (#807).
+func waitUntilReporting(t *testing.T, e *env, done <-chan struct{}) {
+	t.Helper()
+	path := hostlease.ReportFilesFor(e.stateDir, e.deployment).Log
+	deadline := time.After(10 * time.Second)
+	for {
+		log, _ := os.ReadFile(path)
+		if strings.Contains(string(log), "reporting this host's sandboxes") {
+			return
+		}
+		select {
+		case <-done:
+			log, _ = os.ReadFile(path)
+			t.Fatalf("the agent exited before it started reporting:\n%s", log)
+		case <-deadline:
+			t.Fatalf("the agent did not start reporting in 10s:\n%s", log)
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+// failAfter returns an OpenStore over e's store that fails as a remote store
+// that is down does once *down is set.
+func failAfter(e *env, down *atomic.Bool) func(context.Context) (hostlease.Store, error) {
+	return func(context.Context) (hostlease.Store, error) {
+		if down.Load() {
+			return nil, errors.New("BRIG_SECRET_STORE=gcp-secret-manager: Secret Manager answered 503 UNAVAILABLE")
+		}
+		return e.store, nil
+	}
+}
+
+// A store that fails while the agent runs says nothing about the record. The
+// gate's recheck goes on with the record the agent holds, and says what
+// failed: before, one 503 stopped the agent and reverted its relaxations.
+func TestTheAgentGoesOnWhenTheStoreFailsAtARecheck(t *testing.T) {
+	e, _, srv := startAgentRoom(t)
+	defer srv.Close()
+	journal(t, e.stateDir, "brig-a", e.deployment)
+
+	var down atomic.Bool
+	cfg := e.config(srv, func() map[string]bool { return map[string]bool{"brig-a": true} })
+	cfg.OpenStore = failAfter(e, &down)
+	start := time.Now()
+	cfg.Now = func() time.Time { return testNow.Add(time.Since(start)) }
+	cfg.GateEvery = time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { cfg.run(ctx); close(done) }()
+	waitUntilReporting(t, e, done)
+	down.Store(true)
+	path := hostlease.ReportFilesFor(e.stateDir, e.deployment).Log
+	deadline := time.After(10 * time.Second)
+	for {
+		log, _ := os.ReadFile(path)
+		if strings.Contains(string(log), "could not be read from brig's secret store") &&
+			strings.Contains(string(log), "503") {
+			break
+		}
+		select {
+		case <-done:
+			t.Fatalf("the agent stopped on a store that failed:\n%s", log)
+		case <-deadline:
+			t.Fatalf("the agent did not say the store failed:\n%s", log)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	select {
+	case <-done:
+		log, _ := os.ReadFile(path)
+		t.Fatalf("the agent stopped on a store that failed:\n%s", log)
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancel()
+	<-done
+	if _, stopped := hostlease.ReadStopMarker(e.stateDir, e.deployment); stopped {
+		t.Error("a stop marker was written on a store that failed")
+	}
+}
+
+// A refusal while the store fails cannot be told from a refusal of a key a
+// login replaced, so the agent exits without the stop marker, as it does for
+// a re-enrollment: with it, the host stayed silent until the next login.
+func TestAnAgentRefusedWhileTheStoreFailsWritesNoStopMarker(t *testing.T) {
+	e, room, srv := startAgentRoom(t)
+	room.status = http.StatusUnauthorized
+	room.body = `{"errors":"Invalid API key"}`
+	defer srv.Close()
+	journal(t, e.stateDir, "brig-a", e.deployment)
+
+	var down atomic.Bool
+	cfg := e.config(srv, func() map[string]bool { return map[string]bool{"brig-a": true} })
+	cfg.OpenStore = failAfter(e, &down)
+	start := time.Now()
+	cfg.Now = func() time.Time { return testNow.Add(time.Since(start)) }
+	cfg.Heartbeat = 300 * time.Millisecond
+	done := make(chan struct{})
+	go func() { cfg.run(context.Background()); close(done) }()
+	waitUntilReporting(t, e, done)
+	down.Store(true)
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the agent did not stop after the refusal")
+	}
+	if reason, stopped := hostlease.ReadStopMarker(e.stateDir, e.deployment); stopped {
+		t.Fatalf("the stop marker %q was written while the store failed", reason)
+	}
+	log, _ := os.ReadFile(hostlease.ReportFilesFor(e.stateDir, e.deployment).Log)
+	if !strings.Contains(string(log), "without the stop marker") || !strings.Contains(string(log), "503") {
+		t.Errorf("the log does not say why no marker was written:\n%s", log)
 	}
 }

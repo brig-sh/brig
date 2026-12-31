@@ -4,9 +4,34 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
+
+// An error status the upstream sends reaches the guest as sent, and its
+// audit line carries that status and no check: the broker refused nothing.
+// A reader of the log tells it from the broker's own 400, 403 or 502 by the
+// check alone, which every refusal and failure of the broker's carries.
+func TestAuditLineOfAnUpstreamErrorHasNoCheck(t *testing.T) {
+	for _, status := range []int{
+		http.StatusBadRequest, http.StatusForbidden, http.StatusTooManyRequests,
+		http.StatusInternalServerError, http.StatusBadGateway,
+	} {
+		up := newUpstream(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) })
+		r := newRig(t, up, claudeRoutes(t, up))
+		resp, _ := r.do("POST", "/brig-a/r/anthropic/v1/messages", bearer(r.mint("brig-a", "anthropic")), "{}")
+		wantStatus(t, resp, status)
+		line := r.lastAudit()
+		wantAudit(t, line, "msg=broker", "workload=", "sandbox=brig-a", "route=anthropic", "path=/v1/messages",
+			"status="+strconv.Itoa(status))
+		for _, absent := range []string{"check=", "rule=", "policy="} {
+			if strings.Contains(line, absent) {
+				t.Errorf("the audit line of an upstream %d holds %q: %s", status, absent, line)
+			}
+		}
+	}
+}
 
 // Anything that reaches the broker's port can send a request without a
 // token. Its audit line carries the method, the status and the check, and

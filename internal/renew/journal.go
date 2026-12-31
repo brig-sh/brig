@@ -157,7 +157,8 @@ func (c *Cache) readJournal(ctx context.Context, name string) (journal, error) {
 	blob, err := secret.WithContext(rctx, c.store).Read(secret.JournalName(name))
 	if errors.Is(err, secret.ErrDamaged) {
 		// Half a journal: on macOS a key item whose sealed item never
-		// landed. It holds nothing to recover.
+		// landed, or in a remote store an id left with no value. It holds
+		// nothing to recover.
 		return journal{}, errBadJournal
 	}
 	if err != nil {

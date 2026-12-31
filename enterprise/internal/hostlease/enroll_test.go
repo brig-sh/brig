@@ -120,6 +120,76 @@ func TestEnrollSendsTheRequestAndReturnsTheRecord(t *testing.T) {
 	}
 }
 
+// The answer names every team of the person. An older server sends only
+// team, which is then the one team the record keeps; with neither, none. A
+// server that sends the list with an empty team still leaves Team set, so
+// status --json keeps its team field.
+func TestEnrollKeepsTheTeams(t *testing.T) {
+	tests := []struct {
+		name string
+		mod  func(m map[string]any)
+		team string
+		want []string
+	}{
+		{"teams", func(m map[string]any) {
+			m["connector"].(map[string]any)["teams"] = []string{"sre", "payments"}
+		}, "sre", []string{"sre", "payments"}},
+		{"teams with an empty team", func(m map[string]any) {
+			c := m["connector"].(map[string]any)
+			c["team"] = ""
+			c["teams"] = []string{"payments", "sre"}
+		}, "payments", []string{"payments", "sre"}},
+		{"only team, from an older server", nil, "sre", []string{"sre"}},
+		{"neither", func(m map[string]any) { delete(m["connector"].(map[string]any), "team") }, "", nil},
+		{"an empty list", func(m map[string]any) {
+			c := m["connector"].(map[string]any)
+			delete(c, "team")
+			c["teams"] = []string{}
+		}, "", nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pub := testPub(t)
+			d := serve(t, reply(200, answer(pub, tc.mod)))
+			rec, err := Enroll(context.Background(), testDeps(), d, testToken)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rec.Team != tc.team || len(rec.Teams) != len(tc.want) || strings.Join(rec.Teams, ",") != strings.Join(tc.want, ",") {
+				t.Errorf("team %q teams %q, want %q %q", rec.Team, rec.Teams, tc.team, tc.want)
+			}
+			// The record survives the keychain's JSON with the list intact.
+			b, err := json.Marshal(rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var back HostRecord
+			if err := json.Unmarshal(b, &back); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Join(back.TeamList(), ",") != strings.Join(tc.want, ",") {
+				t.Errorf("after a round trip TeamList = %q, want %q", back.TeamList(), tc.want)
+			}
+		})
+	}
+}
+
+// A record written before Brig kept the list has only Team.
+func TestTeamListOfAnOldRecord(t *testing.T) {
+	for _, tc := range []struct {
+		rec  HostRecord
+		want string
+	}{
+		{HostRecord{Team: "sre"}, "sre"},
+		{HostRecord{}, ""},
+		{HostRecord{Team: "sre", Teams: []string{"ops", "sre"}}, "ops,sre"},
+	} {
+		if got := strings.Join(tc.rec.TeamList(), ","); got != tc.want {
+			t.Errorf("TeamList of %+v = %q, want %q", tc.rec, got, tc.want)
+		}
+	}
+}
+
 func TestEnrollSendsAndKeepsTheHostSigningKey(t *testing.T) {
 	pub := testPub(t)
 	var sent struct {
@@ -210,6 +280,7 @@ func TestEnrollAnswers(t *testing.T) {
 		{"revoked flat code", reply(403, `{"code":"host_revoked"}`), ErrRevoked, ""},
 		{"contained", reply(403, `{"error":{"code":"host_revoked","message":"This host is contained. An admin can release it.","reason":"contained"}}`), ErrContained, ""},
 		{"contained flat code", reply(403, `{"code":"host_revoked","reason":"contained"}`), ErrContained, ""},
+		{"key off", reply(403, `{"error":{"code":"host_revoked","message":"This host's key is turned off. An owner or an admin can reinstate it.","reason":"key_off"}}`), ErrKeyOff, ""},
 		{"revoked, unknown reason", reply(403, `{"error":{"code":"host_revoked","reason":"paused"}}`), ErrRevoked, ""},
 		{"other 403", reply(403, `{"error":{"code":"nope"}}`), nil, "HTTP 403"},
 		{"401", reply(401, `{}`), ErrSignInInvalid, ""},
@@ -341,5 +412,37 @@ func TestEnrollConnectionFailureNamesNoToken(t *testing.T) {
 	_, err := Enroll(context.Background(), testDeps(), d, testToken)
 	if err == nil || strings.Contains(err.Error(), testToken) {
 		t.Errorf("err = %v", err)
+	}
+}
+
+// A run gets a lease only with a record it accepts: not revoked, not a managed
+// host's, pinned to the accepted algorithm and made on this machine. An id that
+// could not be read skips the machine check, as Decide does.
+func TestHostRecordRunnable(t *testing.T) {
+	ok := HostRecord{SigningAlgorithm: compsig.Algorithm, MachineID: "M1"}
+	for _, tc := range []struct {
+		name    string
+		edit    func(*HostRecord)
+		machine string
+		want    bool
+	}{
+		{"accepted", nil, "M1", true},
+		{"machine id not read", nil, "", true},
+		{"revoked", func(r *HostRecord) { r.Revoked = true }, "M1", false},
+		{"managed", func(r *HostRecord) { r.Managed = true }, "M1", false},
+		{"ed25519, empty field", func(r *HostRecord) { r.SigningAlgorithm = "" }, "M1", false},
+		{"another algorithm", func(r *HostRecord) { r.SigningAlgorithm = "ed25519" }, "M1", false},
+		{"another machine", nil, "M2", false},
+		{"a record with no machine id", func(r *HostRecord) { r.MachineID = "" }, "M1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := ok
+			if tc.edit != nil {
+				tc.edit(&r)
+			}
+			if got := r.Runnable(tc.machine); got != tc.want {
+				t.Errorf("Runnable(%q) = %v, want %v", tc.machine, got, tc.want)
+			}
+		})
 	}
 }

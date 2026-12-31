@@ -56,8 +56,13 @@ type ApprovalSubject struct {
 	Routes []PlanRoute `json:"routes"`
 	// MCP is every MCP server, with where it sends calls, which of your
 	// secrets it reads and which tools it allows. Omitted when empty, so a
-	// run without one keeps its digest.
+	// run without one keeps its digest. A server of a supplied set is here
+	// as the set declares it, with the deployment the set says it signs in
+	// at. See approvalMCP.
 	MCP []PlanMCP `json:"mcp,omitempty"`
+	// Plugins is every agent plugin brig installs in the guest, with the
+	// repository it comes from. Omitted when empty, as MCP is.
+	Plugins []profile.Plugin `json:"plugins,omitempty"`
 	// KeptOnHost are the secrets the routes and the MCP servers keep on the
 	// host.
 	KeptOnHost []string      `json:"keptOnHost"`
@@ -192,7 +197,8 @@ func (c *Config) ApprovalSubject(in ApprovalInput) (ApprovalSubject, bool) {
 			SHA256: jsonSHA256(digestProfile(c.Profile))},
 		Policies:    []ApprovalPolicy{},
 		Routes:      c.planRoutes(),
-		MCP:         c.planMCP(),
+		MCP:         c.approvalMCP(),
+		Plugins:     c.planPlugins(),
 		KeptOnHost:  sortedCopy(c.routeSkipped),
 		Image:       ApprovalImage{Ref: c.Image, Pinned: strings.Contains(c.Image, "@sha256:"), Pull: c.Pull},
 		Limits:      PlanLimits{Mem: c.Mem, CPUs: c.CPUs},
@@ -265,6 +271,11 @@ func digestProfile(p profile.Profile) profile.Profile {
 	for i := range p.Secrets {
 		p.Secrets[i].Hint = ""
 	}
+	// It runs only for a plugin. Without one, a build that ships or changes
+	// the script changes nothing about the run.
+	if len(p.Plugins) == 0 {
+		p.PluginInstall = ""
+	}
 	return p
 }
 
@@ -304,7 +315,12 @@ var approvalAgentSettings = []string{
 
 // approvalGlobalSettings are the settings read under BRIG_<KEY> alone, by the
 // runtime and the broker. Each names a program brig runs, the kernel it
-// boots, the shim that decides the boundary, or what reaches a command line.
+// boots, or what reaches a command line.
+//
+// CONTAINERD_RUNTIME named the shim of the nerdctl runtime. It is a removed
+// setting now, refused when it has a value, and it stays on this list: a run
+// that exports it empty still records it in the subject, and dropping it would
+// change the digest of every approval such a run was given.
 var approvalGlobalSettings = []string{
 	"BOOT_ASSETS", "BOOT_ASSETS_REF", "BROKER_BIN", "CONTAINERD_RUNTIME", "ENV_ARGV", "GATEWAY_SOCK",
 	"RUNTIME", "RUNTIME_BIN",
@@ -322,6 +338,11 @@ var approvalExempt = map[string]string{
 	"TEMPLATE_DIR":    "profile templates for brig agent new, which a run does not read",
 	"POLICY_DIR":      "the policies read from it are in the subject by their content",
 	"GATEWAY_DIR":     "where the gateway keeps its own state",
+	// The store is where secret values live, and an approval holds no value:
+	// it names the secrets a run uses, and storing one does not change it.
+	"SECRET_STORE":             "which store holds the secrets; an approval names secrets, never what a store holds",
+	"SECRET_STORE_GCP_PROJECT": "the project of that store, as above",
+	"SECRET_STORE_PREFIX":      "the ids the secrets have in that store, as above",
 }
 
 // approvalCredentials are the run's credential bindings as the profile
@@ -446,6 +467,9 @@ func ApprovalChanges(was, now ApprovalSubject) []string {
 			if !slices.Equal(a.Secrets, b.Secrets) {
 				add("%s reads your secret %s, and read %s", k, listOr(b.Secrets), listOr(a.Secrets))
 			}
+			if a.Granted != b.Granted {
+				add("%s %s", k, grantedChange(b.Granted))
+			}
 			if a.Policy != b.Policy || a.Preset != b.Preset || a.Mode != b.Mode || a.Vends != b.Vends {
 				add("%s changed its policy, preset or mode", k)
 			}
@@ -463,6 +487,9 @@ func ApprovalChanges(was, now ApprovalSubject) []string {
 			if !slices.Equal(a.Secrets, b.Secrets) {
 				add("%s reads your secret %s, and read %s", k, listOr(b.Secrets), listOr(a.Secrets))
 			}
+			if a.Granted != b.Granted {
+				add("%s %s", k, grantedChange(b.Granted))
+			}
 			if a.Source != b.Source {
 				add("%s takes its credential from %s, and took it from %s", k, sourceOr(b.Source),
 					sourceOr(a.Source))
@@ -472,9 +499,18 @@ func ApprovalChanges(was, now ApprovalSubject) []string {
 			if !slices.Equal(a.Tools, b.Tools) {
 				add("%s allows %s, and allowed %s", k, toolsText(b.Tools), toolsText(a.Tools))
 			}
+			if a.Deployment != b.Deployment {
+				add("%s signs in at %s, and signed in at %s", k, deploymentOr(b.Deployment), deploymentOr(a.Deployment))
+			}
 			if a.Policy != b.Policy || a.Preset != b.Preset {
 				add("%s changed its policy or preset", k)
 			}
+		})
+	diffKeyed(was.Plugins, now.Plugins, func(p profile.Plugin) string { return "plugin " + p.Name },
+		func(p profile.Plugin) string { return jsonSHA256(p) },
+		func(k string) { add("%s is new", k) }, func(k string) { add("%s is gone", k) },
+		func(k string, a, b profile.Plugin) {
+			add("%s comes from %s, and came from %s", k, printable(b.Source()), printable(a.Source()))
 		})
 	if !slices.Equal(was.KeptOnHost, now.KeptOnHost) {
 		add("the secrets kept on the host: %s, and were %s", listOr(now.KeptOnHost), listOr(was.KeptOnHost))
@@ -583,6 +619,27 @@ func sourceOr(label string) string {
 		return "no source"
 	}
 	return printable(label)
+}
+
+// deploymentOr is the deployment an MCP server of a supplied set signs in at
+// for a reader. An approval can name none: one given before approvals covered
+// the deployment, or one of a server that was not of a supplied set.
+func deploymentOr(deployment string) string {
+	if deployment == "" {
+		return "no named deployment"
+	}
+	return printable(deployment)
+}
+
+// grantedChange says, for a reader of an approval, that a route or an MCP
+// server now takes a credential granted at run time, or no longer does. The
+// change moves who can place the credential, from the store's owner to
+// whoever reaches the broker's control socket, so it is named on its own.
+func grantedChange(granted bool) string {
+	if granted {
+		return "now takes a credential granted at run time, and read a secret of yours or none before"
+	}
+	return "no longer takes a credential granted at run time"
 }
 
 func imageWords(i ApprovalImage) string {

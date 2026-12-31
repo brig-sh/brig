@@ -16,10 +16,10 @@ import (
 // image's own metadata, so that an image cannot nominate a file on the host --
 // which is what makes finding them brig's job rather than the image's.
 //
-// Both backends read the same two annotations: hull on its command line, and
-// urunc from the container's OCI spec on Linux, where nerdctl passes them
-// through with --annotation. So the pair below is the whole contract, and it
-// is spelled once. On Linux that takes the urunc the runtime bundle builds,
+// Both hulls read the same two annotations on their command line: hull on
+// macOS itself, and urunc from the container's OCI spec on Linux, where hull
+// passes them through with --annotation. So the pair below is the whole
+// contract, and it is spelled once. On Linux that takes the urunc the runtime bundle builds,
 // since no urunc release reads the pair (docs/runtimes.md).
 const (
 	annotationBootKernel = "com.urunc.unikernel.bootKernel"
@@ -59,6 +59,16 @@ func linuxMonitor(hv string) (string, error) {
 	}
 	return "", fmt.Errorf("hypervisor %q (BRIG_HYPERVISOR or the profile's hypervisor field) is not one urunc runs on Linux: "+
 		"use hvi, cloud-hypervisor, qemu or firecracker", hv)
+}
+
+// LinuxMonitorOpensVhostVsock reports whether the monitor that linuxMonitor
+// picks opens the host's /dev/vhost-vsock. Only qemu does: it backs the
+// guest's vhost-vsock device, over which urunc exec reaches the agent.
+// hvi, cloud-hypervisor and firecracker serve vsock in userspace behind a
+// host unix socket, and urunc asks for the device on qemu only.
+func LinuxMonitorOpensVhostVsock(hv string) bool {
+	monitor, err := linuxMonitor(hv)
+	return err == nil && monitor == "qemu"
 }
 
 // LinuxMonitorBinary is the program urunc looks up on PATH for the monitor
@@ -280,10 +290,7 @@ type BootResolver interface {
 // wrap finds a BootResolver through a type assertion, which an adapter whose
 // signature drifted fails without a word: the run then resolves inside Run,
 // after the checks. These fail the build instead.
-var (
-	_ BootResolver = (*hull)(nil)
-	_ BootResolver = (*nerdctl)(nil)
-)
+var _ BootResolver = (*hull)(nil)
 
 // resolveBootAssets is bootArtifacts in the shape BootResolver returns, for
 // the adapters' ResolveBootAssets.

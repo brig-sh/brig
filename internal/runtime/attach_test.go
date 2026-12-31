@@ -42,13 +42,13 @@ func TestReplaceAndAttachBuildTheSameCommand(t *testing.T) {
 			},
 		},
 		{
-			name: "nerdctl",
+			name: "hull on Linux",
 			replace: func() ([]string, []string) {
-				return captureHandover(t, func() { _ = (&nerdctl{bin: "/usr/bin/nerdctl"}).Replace(spec) },
+				return captureHandover(t, func() { _ = (&hull{bin: "/opt/hull", linux: true}).Replace(spec) },
 					func() (int, error) { return 0, nil })
 			},
 			attach: func() ([]string, []string) {
-				return captureAttach(t, func() { _, _ = (&nerdctl{bin: "/usr/bin/nerdctl"}).Attach(spec) })
+				return captureAttach(t, func() { _, _ = (&hull{bin: "/opt/hull", linux: true}).Attach(spec) })
 			},
 		},
 	} {

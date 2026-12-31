@@ -71,7 +71,11 @@ type Reporter struct {
 	// deployment admits on R21 alone. Registry still names the sandboxes the
 	// records are sent for.
 	SkipSandboxes bool
-	Sources       []Source
+	// HostFacts, when set, reads the facts of the host. They go with a
+	// snapshot once the control plane has announced CapabilityHostFacts: the
+	// first time, and again when a value changes.
+	HostFacts func() HostFacts
+	Sources   []Source
 	// Runtime is reported with each sandbox, e.g. "hull" or "kubernetes".
 	Runtime string
 	// State is a file that keeps, across restarts, how far each file was sent
@@ -107,6 +111,8 @@ type Reporter struct {
 
 	lastSnapshot   string    // the last full snapshot sent, as compared
 	lastSnapshotAt time.Time // when it was sent
+	takesHostFacts bool      // the last snapshot's answer announced them
+	lastHostFacts  string    // the last host facts sent, encoded; not kept in State
 }
 
 // Stats is what the reporter did.
@@ -326,15 +332,53 @@ func (r *Reporter) reportSnapshot(ctx context.Context, now time.Time) error {
 	sort.Slice(kept, func(i, j int) bool { return kept[i].Sandbox < kept[j].Sandbox })
 	key := fmt.Sprint(kept)
 	r.mu.Lock()
-	due := key != r.lastSnapshot || now.Sub(r.lastSnapshotAt) >= snapshotEvery
+	takes := r.takesHostFacts && r.HostFacts != nil
+	// Facts never sent do not wait for the next repeat.
+	due := key != r.lastSnapshot || now.Sub(r.lastSnapshotAt) >= snapshotEvery ||
+		takes && r.lastHostFacts == ""
+	sent := r.lastHostFacts
 	r.mu.Unlock()
+	// Between repeats a changed fact waits for the next snapshot.
 	if !due {
 		return nil
 	}
-	if err := r.Client.ReportSnapshot(ctx, kept); err != nil {
+	var host *HostFacts
+	var encoded string
+	if takes {
+		f := r.HostFacts()
+		b, err := json.Marshal(f)
+		if err != nil {
+			return err
+		}
+		if encoded = string(b); encoded != sent {
+			host = &f
+		}
+	}
+	announced, err := r.Client.reportHostSnapshot(ctx, kept, host)
+	if err != nil {
+		if host != nil {
+			// The control plane may have gone back to a version that refuses
+			// the block. The next report goes without it, and its answer
+			// says again whether to send it.
+			// A batch left pending still delivers this block later, so
+			// what the control plane holds is not known: the next block
+			// goes even if it equals the last one accepted.
+			r.mu.Lock()
+			r.takesHostFacts = false
+			r.lastHostFacts = ""
+			r.mu.Unlock()
+		}
 		return err
 	}
 	r.mu.Lock()
+	r.takesHostFacts = announced
+	switch {
+	case !announced:
+		// One that asks again, as after a rollback, may hold none.
+		r.lastHostFacts = ""
+	case host != nil:
+		r.lastHostFacts = encoded
+	}
 	r.lastSnapshot, r.lastSnapshotAt = key, now
 	r.stats.Sandboxes += len(kept)
 	r.mu.Unlock()
@@ -436,6 +480,11 @@ func (r *Reporter) send(ctx context.Context, src Source, batch []pending, now ti
 	r.stats.Accepted += res.Accepted
 	r.stats.Duplicates += res.Duplicates
 	r.stats.Rejected += res.Rejected
+	if probe && res.Rejected == len(evs) && res.Accepted == 0 && res.Duplicates == 0 && allNewForm(evs) {
+		// A deployment older than the form: the next line probes again.
+		r.probed[src.Kind] = false
+		return batch, nil
+	}
 	if probe && res.Rejected == len(evs) && res.Accepted == 0 && res.Duplicates == 0 {
 		// The probe was not stored as its kind, so this deployment
 		// does not take the kind. The offset stays, so nothing is
@@ -446,6 +495,17 @@ func (r *Reporter) send(ctx context.Context, src Source, batch []pending, now ti
 		return nil, nil
 	}
 	return batch, nil
+}
+
+// allNewForm reports whether every event is of a form a deployment that
+// takes its kind can still reject: Event.NewForm.
+func allNewForm(evs []Event) bool {
+	for _, e := range evs {
+		if !e.NewForm {
+			return false
+		}
+	}
+	return len(evs) > 0
 }
 
 // startAtEnd sets a file with no offset yet to its current end.

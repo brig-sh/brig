@@ -15,6 +15,7 @@ import (
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"github.com/brig-sh/brig/internal/creds"
 	"github.com/brig-sh/brig/internal/policy"
+	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/runtime"
 )
 
@@ -75,7 +76,7 @@ func (c *Config) Plan() PlanDocument {
 	// collides and backendRefusal refuses too, the run names the collision
 	// and the plan the backend. A runtime that is not there has nothing to
 	// answer for the backend, and the RUNTIME row already says it is missing.
-	refusal := c.sessionRefusal()
+	refusal := c.agentRefusal()
 	if refusal == nil && c.Runtime != nil {
 		refusal = c.backendRefusal(c.hypervisor())
 	}
@@ -87,7 +88,12 @@ func (c *Config) Plan() PlanDocument {
 	if refusal != nil {
 		d.Refused = &PlanRefusal{Reason: refusal.Error()}
 	}
-	if c.Project != "" {
+	switch {
+	case c.ProjectOnGuest:
+		// No host directory, so no host path. The agent writes /work as it
+		// would a mounted project.
+		d.Project = &PlanMount{Guest: c.GuestProject, Mode: "read-write"}
+	case c.Project != "":
 		d.Project = &PlanMount{Host: c.ProjectReal, Guest: c.GuestProject, Mode: "read-write"}
 	}
 	if c.projectRefused != nil {
@@ -108,6 +114,7 @@ func (c *Config) Plan() PlanDocument {
 	}
 	d.Broker = c.planBroker(routeStore)
 	d.MCP = c.planMCP()
+	d.Plugins = c.planPlugins()
 	d.Target = c.planTarget()
 	d.Credentials = []PlanCredential{}
 	for _, p := range creds.Preview(c.Profile, c.Env, stored, os.LookupEnv, creds.Options{
@@ -219,7 +226,10 @@ type PlanDocument struct {
 	Broker   *PlanBroker `json:"broker,omitempty"`
 	// MCP is each MCP server the run attaches, and absent when it has none,
 	// so the plan of a run without one is unchanged.
-	MCP         []PlanMCP        `json:"mcp,omitempty"`
+	MCP []PlanMCP `json:"mcp,omitempty"`
+	// Plugins is each agent plugin brig installs in the guest, and absent
+	// when the run has none.
+	Plugins     []profile.Plugin `json:"plugins,omitempty"`
 	Credentials []PlanCredential `json:"credentials"`
 	// ArgvExposed names what the Info payload's field of the same name
 	// names: the values BRIG_ENV_ARGV would put on the runtime's command
@@ -276,6 +286,12 @@ type PlanBroker struct {
 	Refused     string            `json:"refused,omitempty"`
 	Modes       []string          `json:"modes"`
 	Unavailable map[string]string `json:"unavailable,omitempty"`
+	// Granted names each route and each MCP server whose credential is
+	// granted at run time, as "route <name>" or "mcp <name>", sorted. The
+	// broker reads no secret of yours for them, so none is in KeptOnHost,
+	// and it refuses their requests while it holds no grant. Omitted when
+	// empty, so a run without one keeps its bytes and its digest.
+	Granted []string `json:"granted,omitempty"`
 	// Detail is each route in full, on the plan of a Brigfile target only. A
 	// policy the repository wrote can pair any https upstream with any secret
 	// name in your store, so the plan of a target names both for every route.
@@ -299,6 +315,10 @@ type PlanRoute struct {
 	// Secrets are the names of the secrets in your store the broker reads for
 	// the route: its credential, and the certificates of inject.tls.
 	Secrets []string `json:"secrets"`
+	// Granted is set on a route whose credential is granted at run time, on
+	// the broker's control socket. The broker reads no secret for it, and
+	// refuses each request while it holds no grant.
+	Granted bool `json:"granted,omitempty"`
 	// Vends is set on a route that answers the guest with cloud keys of its
 	// own instead of forwarding a request: the aws preset.
 	Vends bool `json:"vends"`
@@ -323,6 +343,9 @@ type PlanMCP struct {
 	// Secrets are the names of the secrets in your store the broker reads
 	// for the server: its credential.
 	Secrets []string `json:"secrets"`
+	// Granted is set on a server whose credential is granted at run time,
+	// as PlanRoute.Granted.
+	Granted bool `json:"granted,omitempty"`
 	// Tools is tools.allow as the policy wrote it, "*" included.
 	Tools []string `json:"tools,omitempty"`
 	// Source names the credential the build supplies in place of a secret,
@@ -330,6 +353,11 @@ type PlanMCP struct {
 	// broker passes the helper for it, so the approval covers them too.
 	Source     string   `json:"source,omitempty"`
 	SourceArgs []string `json:"sourceArgs,omitempty"`
+	// Deployment is where a server of a supplied set signs in, as the set
+	// names it (see PolicySet.Deployment). Empty for a server of yours or of
+	// a Brigfile, and omitted then, so a run with no supplied set keeps its
+	// approval digest.
+	Deployment string `json:"deployment,omitempty"`
 }
 
 // PlanTarget is the Brigfile target a plan is of: which file, which profile
@@ -413,7 +441,9 @@ func (c *Config) conflictRoutes() []PlanRoute {
 	out := []PlanRoute{}
 	for i, doc := range c.policyDocs {
 		from := doc.Metadata.Name
-		if i < len(c.policyOrigins) {
+		// A policy read from the policy directory has no origin, beside a
+		// supplied one that has.
+		if i < len(c.policyOrigins) && c.policyOrigins[i] != "" {
 			from = c.policyOrigins[i]
 		}
 		routes, err := policy.Routes([]policy.Policy{doc})
@@ -443,6 +473,7 @@ func planRoutesOf(routes []v1alpha1.Route, origin func(name string) string) []Pl
 			Mode:     mode,
 			Upstream: r.Upstream,
 			Secrets:  routeSecretNames(r),
+			Granted:  r.Credential.Granted(),
 			Vends:    r.Vends(),
 		}
 		if pr.Secrets == nil {
@@ -468,9 +499,27 @@ func planRoutesOf(routes []v1alpha1.Route, origin func(name string) string) []Pl
 	return out
 }
 
-// planMCP is every MCP server of this run, sorted by name, each with where
-// its policy came from, or nil for a run with none.
+// planMCP is every MCP server this run serves, sorted by name, each with
+// where its policy came from, or nil for a run with none.
 func (c *Config) planMCP() []PlanMCP {
+	origin := c.mcpOrigins()
+	var out []PlanMCP
+	for _, e := range c.mcp {
+		m := c.declaredMCP(e, origin)
+		if src := mcpSourceFor(e, c.mcpSources); src != nil {
+			m.Source, m.URL, m.SourceArgs = src.Label, src.URL, slices.Clone(src.Args)
+		} else if cr := e.Server.Credential; cr != nil && cr.SecretRef.Name != "" {
+			m.Secrets = append(m.Secrets, cr.SecretRef.Name)
+		}
+		out = append(out, m)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// mcpOrigins says where the policy of each MCP server of this run came from,
+// by server name.
+func (c *Config) mcpOrigins() map[string]string {
 	// By index, as routeOrigin: two documents from two places can carry one
 	// name. Server names are unique across the run, or c.mcp is empty, and
 	// policyDocs are the documents c.mcp was expanded from.
@@ -484,19 +533,62 @@ func (c *Config) planMCP() []PlanMCP {
 			origin[s.Name] = from
 		}
 	}
-	var out []PlanMCP
-	for _, e := range c.mcp {
-		m := PlanMCP{Name: e.Server.Name, Policy: origin[e.Server.Name], Preset: string(e.Server.Preset),
-			URL: e.Server.URL, Secrets: []string{}}
-		if src := mcpSourceFor(e, c.mcpSources); src != nil {
-			m.Source, m.URL, m.SourceArgs = src.Label, src.URL, slices.Clone(src.Args)
-		} else if cr := e.Server.Credential; cr != nil && cr.SecretRef.Name != "" {
-			m.Secrets = append(m.Secrets, cr.SecretRef.Name)
+	return origin
+}
+
+// declaredMCP is the server of e as its policy declares it: its name, where
+// the policy came from, its preset, its own URL and its tools, and nothing
+// of the secret or the source it is served with. That its credential is
+// granted at run time is the policy's word, so it is here. For a server of a
+// supplied set it is also where the set says the server signs in.
+func (c *Config) declaredMCP(e policy.MCPEntry, origin map[string]string) PlanMCP {
+	m := PlanMCP{Name: e.Server.Name, Policy: origin[e.Server.Name], Preset: string(e.Server.Preset),
+		URL: e.Server.URL, Secrets: []string{}, Granted: e.Server.Credential.Granted()}
+	if e.Server.Tools != nil {
+		m.Tools = slices.Clone(e.Server.Tools.Allow)
+	}
+	if slices.Contains(c.mcpSupplied, e.Server.Name) {
+		m.Deployment = c.mcpDeployment
+	}
+	return m
+}
+
+// approvalMCP is every MCP server of this run as an approval covers it,
+// sorted by name, or nil for a run with none.
+//
+// A server of the person's or of a Brigfile is covered as planMCP shows it,
+// with the secret or the credential source it is served with. A server of a
+// supplied set is covered as the set declares it, whether or not it is
+// served now, and without its credential source. The source is what the
+// build's credential hook answered for this run: when a deployment is
+// unreachable there is none, and the address it would name is not known. An
+// approval that covered it would be asked for again in every outage, for a
+// run that gets less than was approved. What the set declares is covered,
+// by the server here and by the set's document among the policies, so a set
+// that adds a tool or a server is still a new approval.
+//
+// Leaving the source out left out the one place that named the deployment
+// the person's sign-in is spent at. Another deployment can publish the same
+// scope, revision and document, and a target approved under the first would
+// be admitted under the second without a question. So the server is covered
+// with the deployment the set names (PolicySet.Deployment), which the source
+// of the set knows offline: the digest is the same through an outage, and
+// another one once the host is enrolled with another deployment.
+func (c *Config) approvalMCP() []PlanMCP {
+	origin := c.mcpOrigins()
+	out := c.planMCP()
+	for i, m := range out {
+		if !slices.Contains(c.mcpSupplied, m.Name) {
+			continue
 		}
-		if e.Server.Tools != nil {
-			m.Tools = slices.Clone(e.Server.Tools.Allow)
+		for _, e := range c.mcp {
+			if e.Server.Name == m.Name {
+				out[i] = c.declaredMCP(e, origin)
+			}
 		}
-		out = append(out, m)
+	}
+	for _, e := range c.mcpUnserved {
+		out = append(out, c.declaredMCP(e, origin))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
@@ -517,8 +609,19 @@ func (c *Config) planBroker(st routeStore) *PlanBroker {
 	for _, r := range c.routes {
 		b.Routes = append(b.Routes, r.Name)
 	}
+	for _, r := range c.routes {
+		if r.Credential.Granted() {
+			b.Granted = append(b.Granted, "route "+r.Name)
+		}
+	}
+	for _, e := range c.mcp {
+		if e.Server.Credential.Granted() {
+			b.Granted = append(b.Granted, "mcp "+e.Server.Name)
+		}
+	}
 	sort.Strings(b.Routes)
 	sort.Strings(b.Modes)
+	sort.Strings(b.Granted)
 	b.Missing, b.StoreError, b.Refused = c.routeStoreFacts(st)
 	if err := c.routeRefusal(); err != nil {
 		b.Refused = err.Error()
@@ -551,6 +654,11 @@ func (c *Config) planBrokerLine(b *PlanBroker) string {
 		st.err = errors.New(b.StoreError)
 	}
 	parts = append(parts, c.routeStoreLine(st)...)
+	// A granted credential is in no store, so the store's line says nothing
+	// of it. Without this the row would read as if the route sent nothing.
+	if len(b.Granted) > 0 {
+		parts = append(parts, "credential granted at run time, with no secret of yours: "+strings.Join(b.Granted, ", "))
+	}
 	// The modes are the routes'. An MCP server is reached at brig.internal
 	// whatever they are, and REFUSED says when it cannot be.
 	if len(b.Routes) > 0 {
@@ -660,7 +768,10 @@ func (c *Config) planRows(d PlanDocument) []envelopeRow {
 		envelopeRow{"ISOLATION", d.Isolation},
 		envelopeRow{"HOME", fmt.Sprintf("%s (%s, mounted at %s)", d.Home.Host, d.Home.Mode, d.Home.Guest)},
 	)
-	if d.Project != nil {
+	switch {
+	case d.Project != nil && d.Project.Host == "":
+		rows = append(rows, envelopeRow{"PROJECT", guestProjectLine(d.Project.Guest)})
+	case d.Project != nil:
 		rows = append(rows, envelopeRow{"PROJECT",
 			fmt.Sprintf("%s (%s, mounted at %s)", d.Project.Host, d.Project.Mode, d.Project.Guest)})
 	}
@@ -721,6 +832,17 @@ func (c *Config) planRows(d PlanDocument) []envelopeRow {
 			rows = append(rows, envelopeRow{"", mcpText(m)})
 		}
 	}
+	// A server that is declared and unserved is in no row above, and the
+	// approval of this run covers it. Shown, so a run approved in an outage
+	// is not approved for a server its prompt did not name.
+	origin := c.mcpOrigins()
+	for i, e := range c.mcpUnserved {
+		m := c.declaredMCP(e, origin)
+		rows = append(rows, envelopeRow{labelOnce(i, "MCP"), fmt.Sprintf("%s with %s, from %s%s: not served now (%s); "+
+			"an approval of this run covers it", printable(m.Name), toolsText(m.Tools), printable(m.Policy),
+			signsInAt(m), printable(c.mcpWhy[m.Name]))})
+	}
+	rows = append(rows, c.pluginRows(d.Plugins)...)
 	if len(d.Credentials) == 0 {
 		rows = append(rows, envelopeRow{"CREDENTIALS", "(none)"})
 	}
@@ -768,6 +890,11 @@ func labelOnce(i int, label string) string {
 	return ""
 }
 
+// grantedText is what a BROKER row says in place of a secret's name for a
+// credential that is granted at run time. No secret of yours is read for it,
+// and the row must not read as "no secret", which is a route that sends none.
+const grantedText = "a credential granted at run time, and no secret of yours"
+
 // routeText is one route of the BROKER rows: where it sends what, with which
 // secrets, and from which policy.
 func routeText(r PlanRoute) string {
@@ -776,7 +903,10 @@ func routeText(r PlanRoute) string {
 		dest = "to the Google APIs " + strings.Join(r.Services, ", ")
 	}
 	secrets := "no secret"
-	if len(r.Secrets) > 0 {
+	switch {
+	case r.Granted:
+		secrets = grantedText
+	case len(r.Secrets) > 0:
 		secrets = "your secret " + strings.Join(r.Secrets, ", ")
 	}
 	line := fmt.Sprintf("route %s %s with %s", r.Name, dest, secrets)
@@ -812,13 +942,27 @@ func routeText(r PlanRoute) string {
 func mcpText(m PlanMCP) string {
 	secrets := "no secret"
 	switch {
+	case m.Granted:
+		secrets = grantedText
 	case m.Source != "":
 		secrets = printable(m.Source)
 	case len(m.Secrets) > 0:
 		secrets = "your secret " + strings.Join(m.Secrets, ", ")
 	}
-	return fmt.Sprintf("mcp %s to %s with %s, %s, from %s", m.Name, printable(m.URL), secrets, toolsText(m.Tools),
-		m.Policy)
+	return fmt.Sprintf("mcp %s to %s with %s, %s, from %s%s", m.Name, printable(m.URL), secrets, toolsText(m.Tools),
+		m.Policy, signsInAt(m))
+}
+
+// signsInAt ends the row of a server of a supplied set with the deployment
+// the set says it signs in at, and is "" for any other server. The approval
+// covers that deployment, so the prompt shows it in the set's own words and
+// not only in the label a credential source chose, which an unserved server
+// has none of.
+func signsInAt(m PlanMCP) string {
+	if m.Deployment == "" {
+		return ""
+	}
+	return ", signing in at " + printable(m.Deployment)
 }
 
 // toolsText is a tools.allow list for a reader. "*" is every tool, and is

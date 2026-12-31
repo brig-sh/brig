@@ -10,8 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestLeaseStoreRoundTrip(t *testing.T) {
@@ -30,7 +32,7 @@ func TestLeaseStoreRoundTrip(t *testing.T) {
 		t.Fatal("no lease after Accept")
 	}
 	// What was stored verifies again, so it is never trusted from disk unverified.
-	back, err := VerifyLease(s.record(), got.Statement, got.Signature, got.KeyID, testNow, st.Floors(testDeployment))
+	back, err := VerifyLease(s.record(), got.Statement, got.Signature, got.KeyID, testNow, st.Floors(testDeployment), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,6 +217,28 @@ func TestLeaseStoreForget(t *testing.T) {
 	}
 }
 
+// A lease file is named by the hash of its deployment. One that names another
+// deployment was planted or copied, and must not put that name in a run's line.
+func TestLeaseStoreDeploymentsSkipsAMisnamedFile(t *testing.T) {
+	st := NewLeaseStore(t.TempDir())
+	const kept, planted = "https://one.example", "https://planted.example"
+	for _, d := range []string{kept, planted} {
+		if err := st.Accept(d, Lease{Signed: Signed{Statement: []byte("s"), Signature: []byte("g"), KeyID: "k"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := st.deployments(); !slices.Equal(got, []string{kept, planted}) {
+		t.Fatalf("deployments = %q, want both before the rename", got)
+	}
+	// The same bytes under the name of a third deployment's file.
+	if err := os.Rename(st.path("lease", planted), st.path("lease", "https://third.example")); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.deployments(); !slices.Equal(got, []string{kept}) {
+		t.Errorf("deployments = %q, want only %q", got, kept)
+	}
+}
+
 func TestDefaultLeaseStoreFollowsBrigStateDir(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("BRIG_STATE_DIR", dir)
@@ -392,5 +416,29 @@ func TestVerifiedReusesALeaseOnlyForWhatItVerifiedAgainst(t *testing.T) {
 	}
 	if _, err := st.Verified(s.record(), testNow); err == nil {
 		t.Error("an edited lease was served from the cache")
+	}
+}
+
+// A floor file written before issued_at was kept still loads: the floors are
+// read as before and every issued_at is the zero time, which refuses nothing.
+func TestAFloorFileWithNoIssuedAtStillLoads(t *testing.T) {
+	st := NewLeaseStore(t.TempDir())
+	if err := ensureDir(st.Dir()); err != nil {
+		t.Fatal(err)
+	}
+	blob := `{"v":1,"deployment":"` + testDeployment + `","floors":{"team":5}}`
+	if err := os.WriteFile(st.path("floor", testDeployment), []byte(blob), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if f := st.Floors(testDeployment); f["team"] != 5 || len(f) != 1 {
+		t.Errorf("floors = %v", f)
+	}
+	if got := st.FloorIssued(testDeployment); len(got) != 0 {
+		t.Errorf("issued_at = %v, want none", got)
+	}
+	s := newSigner(t)
+	l := s.verified(t, relaxedAt(testNow.Add(-time.Minute), true), testNow, nil)
+	if _, err := VerifyLease(s.record(), l.Statement, l.Signature, l.KeyID, testNow, st.Floors(testDeployment), st.FloorIssued(testDeployment)); err != nil {
+		t.Errorf("a relaxed lease at the floor of an old file: %v", err)
 	}
 }

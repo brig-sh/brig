@@ -17,7 +17,8 @@ import (
 // readBack is what a containment op found after it acted: the state it read
 // back from Brig's own records, whether that state shows the op took, and a
 // line for the deployment saying why when it does not. A confirmed op needs no
-// line: the agent words one from the state for every result that has none.
+// line, unless it left something behind: the agent words one from the state
+// for every result that has none.
 type readBack struct {
 	State     string
 	Confirmed bool
@@ -60,10 +61,7 @@ func detectRuntime() (sandboxRuntime, error) { return brigruntime.Detect() }
 func (k killer) kill(sandbox string) readBack {
 	rt := k.rt
 	if rt == nil {
-		if k.rtErr == nil || errors.Is(k.rtErr, brigruntime.ErrNoRuntime) {
-			return readBack{State: stateUnknown, Detail: "no runtime was found on this host, so the sandbox's state cannot be read back"}
-		}
-		return readBack{State: stateUnknown, Detail: "the runtime could not be used: " + cleanReason(k.rtErr)}
+		return noRuntime(k.rtErr)
 	}
 	revoke := k.revokeRoutes
 	if revoke == nil {
@@ -73,8 +71,13 @@ func (k killer) kill(sandbox string) readBack {
 	// stopped sandbox's routes go when brig next cleans up. The read-back is
 	// what decides.
 	_ = revoke(sandbox)
-	stopErr := rt.Stop(sandbox)
+	return readBackStopped(rt, sandbox, rt.Stop(sandbox))
+}
 
+// readBackStopped reads back a sandbox an op meant to stop, stopErr being
+// what the stop said. It confirms only a sandbox the runtime lists as
+// stopped, or does not list, and does not report running.
+func readBackStopped(rt sandboxRuntime, sandbox string, stopErr error) readBack {
 	list, err := rt.List()
 	if err != nil {
 		return readBack{State: stateUnknown, Detail: "the sandbox list could not be read back: " + cleanReason(err)}
@@ -108,7 +111,7 @@ func (k killer) kill(sandbox string) readBack {
 }
 
 // The states hull lists a sandbox in, the words the agent reads back and
-// reports in for either runtime.
+// reports in.
 const (
 	stateRunning = "running"
 	stateStopped = "stopped"
@@ -116,12 +119,14 @@ const (
 	statePaused  = "paused"
 )
 
-// runtimeState is a runtime's state for a sandbox in hull's words. hull lists
-// running, stopped, created or paused; nerdctl lists a status such as
-// "Up 3 minutes", "Exited (137) 2 minutes ago", "Created" or "Paused". Read
-// as it was, no nerdctl sandbox ever read back as stopped, so no kill on
-// Linux was confirmed, and the snapshot sent a state the deployment does not
-// know. A state of neither kind is kept as read.
+// runtimeState is a runtime's state for a sandbox in hull's words. hull on
+// macOS lists running, stopped, created or paused. The nerdctl runtime, which
+// brig no longer drives, listed a status such as "Up 3 minutes", "Exited (137)
+// 2 minutes ago", "Created" or "Paused", and read as it was, no sandbox on it
+// ever read back as stopped. Those words are still read: hull on Linux lists
+// its sandboxes from containerd, and which of the two forms its listing takes
+// has not been confirmed on a host, so a kill there is confirmed from either.
+// A state of neither kind is kept as read.
 func runtimeState(s string) string {
 	s = strings.TrimSpace(s)
 	switch lower := strings.ToLower(s); {

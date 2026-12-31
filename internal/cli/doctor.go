@@ -459,12 +459,12 @@ func runtimeCheck(agent *profile.Profile) (check, runtime.Runtime) {
 		}
 		finding = fmt.Sprintf("hull %s at %s", shortVersion(out), bin)
 	} else if v, verr := runtime.Version(bin); verr == nil && v != "" {
-		// Best-effort for nerdctl: one that will not answer --version is still
-		// a runtime, and brig holds it to no version, so the version is added
-		// when it is there and left out when it is not.
+		// Best-effort for a runtime other than hull: one that will not answer
+		// --version is still a runtime, and brig holds it to no version, so the
+		// version is added when it is there and left out when it is not.
 		finding = fmt.Sprintf("%s %s at %s", rt.Kind(), shortVersion(v), bin)
 	}
-	return check{Name: "runtime", State: statePass, Finding: finding + gatewayNote(rt) + notTheBundle(rt)}, rt
+	return check{Name: "runtime", State: statePass, Finding: finding + gatewayNote(rt)}, rt
 }
 
 // hullVersionCheck is the runtime row for a hull that brig holds to
@@ -728,8 +728,9 @@ func profilesCheck(loadErr error) check {
 	return check{Name: "profiles", State: statePass, Finding: finding}
 }
 
-// secretsCheck opens brig's secret store and closes it again, never reading a
-// value. A platform with no store at all is informational -- brig runs without
+// secretsCheck opens brig's secret store, makes the store's own check where it
+// has one (a remote store lists at most one name), and closes it again, never
+// reading a value. A platform with no store at all is informational -- brig runs without
 // one -- but a store that is there and will not open is a credential failure
 // this run would hit too, so it gates the exit status on the credentials code
 // (6), through the same class a run's own store failure joins.
@@ -739,13 +740,33 @@ func secretsCheck() check {
 		if errors.Is(err, secret.ErrUnsupported) {
 			return check{Name: "secrets", State: stateInfo, Finding: "no secret store on this platform"}
 		}
+		fix := "unlock your keychain, or check that brig can reach it"
+		var chosen *secret.SettingError
+		if errors.As(err, &chosen) {
+			// The store BRIG_SECRET_STORE names, which has no keychain to
+			// unlock. The finding says which setting is wrong.
+			fix = "correct BRIG_SECRET_STORE or the setting the finding names, or run brig where that store can be reached"
+		}
 		return check{Name: "secrets", State: stateFail,
 			Finding: "the secret store could not be opened: " + oneLine(err.Error()),
-			Fix:     "unlock your keychain, or check that brig can reach it",
+			Fix:     fix,
 			err:     &creds.StoreUnavailableError{Cause: err}}
 	}
 	if c, ok := store.(io.Closer); ok {
-		_ = c.Close()
+		defer func() { _ = c.Close() }()
+	}
+	if c, ok := store.(secret.Checker); ok {
+		// A remote store opens on the machine's identity alone, so one the
+		// provider refuses (no role, no access scope, the API disabled)
+		// opened cleanly and this row passed. Check makes one call of the
+		// kind every command makes, a list of at most one name, and reads no
+		// value. Its failure is what every command would hit.
+		if err := c.Check(); err != nil {
+			return check{Name: "secrets", State: stateFail,
+				Finding: store.Kind() + " opened, and refused a list: " + oneLine(err.Error()),
+				Fix:     "give the machine's identity the access the finding names, or correct BRIG_SECRET_STORE",
+				err:     &creds.StoreUnavailableError{Cause: err}}
+		}
 	}
 	return check{Name: "secrets", State: statePass, Finding: store.Kind() + " reachable"}
 }

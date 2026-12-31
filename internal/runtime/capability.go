@@ -24,10 +24,10 @@ type Property string
 // EgressPolicy is the egress rule set a policy puts on a sandbox.
 const EgressPolicy Property = "egress policy"
 
-// RunPath is one runtime with one backend: hull with vz, hvi or qemu, or
-// nerdctl or docker with its containerd shim. A property is enforced or not
-// by the pair, and hull alone says nothing: the same binary enforces a
-// policy on hvi and cannot on vz.
+// RunPath is one runtime with one backend: hull with vz, hvi or qemu on macOS,
+// or hull with its containerd shim on Linux. A property is enforced or not by
+// the pair, and hull alone says nothing: the same binary enforces a policy on
+// hvi and cannot on vz.
 type RunPath struct {
 	Runtime string
 	Backend string
@@ -54,16 +54,15 @@ type Record struct {
 }
 
 // anyBackend is a record's backend when the answer holds for every backend of
-// its runtime. On the nerdctl path the rules sit on the bridge the shim's
-// guest is attached to, so the shim makes no difference to the answer there.
+// its runtime. No record in this build holds one: a runtime brig cannot name
+// falls back on it, and a path no record answers is refused as unknown.
 const anyBackend = ""
 
-// records is the one table of answers. supports and the nerdctl adapter read
-// it, so the two refusals cannot come to different answers about the same
-// question. hvi and nerdctl read Enforced here, and a probe confirms it at
-// boot: the gateway probe against the binary that starts the gateway on hvi,
-// and an nft probe in the bridges' network namespace on nerdctl. See
-// gatewayEnforces and egressEnforces.
+// records is the one table of answers. supports and the refusal of hull on
+// Linux read it, so the two refusals cannot come to different answers about
+// the same question. hvi and hull on Linux read Enforced here, and the gateway
+// probe against the binary that starts the gateway confirms it at boot. See
+// gatewayEnforces.
 var records = []Record{
 	{EgressPolicy, RunPath{"hull", "hvi"}, Enforced,
 		"brig puts the rules on the user-mode network gateway that is this sandbox's only way out",
@@ -86,16 +85,7 @@ var records = []Record{
 	{EgressPolicy, linuxHullPath, Enforced,
 		"brig puts the rules on the hull network gateway that is this sandbox's only way out",
 		""},
-	{EgressPolicy, RunPath{"nerdctl", anyBackend}, Enforced,
-		"brig puts the rules in nftables on the bridge of the sandbox's own network, and answers its DNS",
-		""},
-	// The nerdctl adapter drives docker too, and names it. docker manages its
-	// own bridges and firewall, and brig does not put rules on them.
-	{EgressPolicy, RunPath{"docker", anyBackend}, CannotEnforce, dockerWhy,
-		"Use nerdctl (BRIG_RUNTIME_BIN=nerdctl), or detach the policy"},
 }
-
-const dockerWhy = "brig enforces a policy on nerdctl's container network, and does not filter docker's"
 
 // Records returns every answer brig holds for a property.
 func Records(p Property) []Record {

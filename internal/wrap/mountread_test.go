@@ -139,8 +139,31 @@ func TestEnsureRunningDoesNotRetryAMarkerReadThatTimedOut(t *testing.T) {
 		t.Errorf("a sandbox whose marker read timed out was restarted (%d boots, %d stops, %d removes)",
 			f.boots, f.stops, f.removes)
 	}
-	if f.reads != 1 {
-		t.Errorf("read the marker %d times after a timeout, want 1", f.reads)
+	// One read stands in for the probe, and it says nothing about a guest
+	// that may still be booting. The read after the probe is the one this
+	// rule is about, and no third read follows it.
+	if f.reads != 2 {
+		t.Errorf("read the marker %d times, want 2: one ahead of the probe, and one after it that is not retried", f.reads)
+	}
+}
+
+// The agent socket accepts before the guest's agent listens, so an exec into
+// a sandbox that is still booting runs into the deadline. That read must not
+// use up the attempts: the probe waits for the guest, and the read after it
+// is the answer.
+func TestEnsureRunningReadsAgainAfterATimeoutAheadOfTheProbe(t *testing.T) {
+	c, g := countingConfig(t, 1, true)
+	g.err = fmt.Errorf("the guest did not answer: %w (%v)", context.DeadlineExceeded, errors.New("signal: killed"))
+
+	if err := c.EnsureRunning(creds.Set{}); err != nil {
+		t.Fatalf("a guest that was still booting at the first read was refused: %v", err)
+	}
+	if g.reads != 2 || g.probes != 1 {
+		t.Errorf("made %d reads and %d probes, want 2 and 1", g.reads, g.probes)
+	}
+	if g.boots != 0 || g.stops != 0 || g.removes != 0 {
+		t.Errorf("a sandbox mounting this workspace was restarted (%d boots, %d stops, %d removes)",
+			g.boots, g.stops, g.removes)
 	}
 }
 
@@ -159,5 +182,79 @@ func TestEnsureRunningRestartsForAProjectWhateverTheMarkerRead(t *testing.T) {
 	}
 	if f.boots != 1 {
 		t.Errorf("booted %d times, want 1", f.boots)
+	}
+}
+
+// countingGuest counts the probes and the marker reads a run makes. The reads
+// go to flakyMarker, so a case can fail the first of them.
+type countingGuest struct {
+	*flakyMarker
+	probes int
+	// up is what a probe answers.
+	up bool
+}
+
+func (g *countingGuest) Probe(runtime.ExecSpec) bool { g.probes++; return g.up }
+
+func countingConfig(t *testing.T, failures int, up bool) (*Config, *countingGuest) {
+	t.Helper()
+	c, f := flakyConfig(t, failures)
+	g := &countingGuest{flakyMarker: f, up: up}
+	c.Runtime = g
+	return c, g
+}
+
+// A guest that reads its marker back has answered, so the read is also the
+// readiness check. Every exec into a running sandbox passes here, and a probe
+// ahead of the read was a second exec for the same answer.
+func TestEnsureRunningAsksAHealthyGuestOnce(t *testing.T) {
+	c, g := countingConfig(t, 0, true)
+
+	if err := c.EnsureRunning(creds.Set{}); err != nil {
+		t.Fatalf("a guest mounting this workspace was refused: %v", err)
+	}
+	if g.reads != 1 || g.probes != 0 {
+		t.Errorf("asked the guest with %d reads and %d probes, want 1 and 0", g.reads, g.probes)
+	}
+	if g.boots != 0 || g.stops != 0 || g.removes != 0 {
+		t.Errorf("a sandbox mounting this workspace was restarted (%d boots, %d stops, %d removes)",
+			g.boots, g.stops, g.removes)
+	}
+}
+
+// A read that failed has not shown the guest is up. The probe still decides
+// that, and a guest that does not answer it is restarted, as before.
+func TestEnsureRunningProbesAGuestWhoseFirstReadFailed(t *testing.T) {
+	c, rt := deadGuestConfig(t, true)
+
+	if err := c.EnsureRunning(creds.Set{}); err == nil {
+		t.Fatal("a guest that never answered became ready")
+	}
+	if rt.reads != 1 {
+		t.Errorf("read the marker %d times, want 1", rt.reads)
+	}
+	if rt.probes == 0 {
+		t.Error("a failed read was taken as an answer: the guest was never probed")
+	}
+	if rt.stops != 1 || rt.boots != 1 {
+		t.Errorf("a guest that answers nothing was not restarted (%d stops, %d boots)", rt.stops, rt.boots)
+	}
+}
+
+// The read that stands in for the probe is the first of the attempts. A
+// guest that is up and never answers the read gets no more of them than
+// before.
+func TestEnsureRunningCountsTheFirstReadAsAnAttempt(t *testing.T) {
+	c, g := countingConfig(t, -1, true)
+
+	if err := c.EnsureRunning(creds.Set{}); err == nil {
+		t.Fatal("a marker read that failed every time let the run go on")
+	}
+	if g.reads != mountReadAttempts || g.probes != 1 {
+		t.Errorf("made %d reads and %d probes, want %d and 1", g.reads, g.probes, mountReadAttempts)
+	}
+	if g.boots != 0 || g.stops != 0 || g.removes != 0 {
+		t.Errorf("a sandbox whose marker read failed was restarted (%d boots, %d stops, %d removes)",
+			g.boots, g.stops, g.removes)
 	}
 }

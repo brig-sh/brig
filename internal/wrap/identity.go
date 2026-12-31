@@ -5,8 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/brig-sh/brig/internal/policy"
+	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/runtime"
 )
 
@@ -75,9 +78,48 @@ func ProjectIdentity(root, target, slug, envAgent string) Identity {
 type PolicySet struct {
 	Docs []policy.Policy
 	// Origins says where each document came from, at the same index, for the
-	// plan: "brigfile <alias> (<source>)", "builtin profile <name>" or
-	// "attachment to <name>".
+	// plan: "brigfile <alias> (<source>)", OriginBuiltinProfile and a name,
+	// or OriginAttachment and a name.
+	//
+	// Under a supplied set the origin also says whose the document is. One
+	// that opens with OriginBuiltinProfile or OriginAttachment was read from
+	// your policy directory. Any other, and a document with no origin, is
+	// taken for the repository's. See hostOrigin.
 	Origins []string
+	// Deployment names the deployment the MCP servers of a supplied set sign
+	// in at, as the source knows it without asking anyone: for a host lease,
+	// the deployment of the host record the lease was verified against. A
+	// source whose set brings no such server, and a set a caller resolved,
+	// leave it empty.
+	//
+	// The documents of a set do not say it. Two deployments can hand out the
+	// same scope, revision and document, and the person's sign-in is spent
+	// at the one the host is enrolled with. So the approval of a target
+	// covers it with each MCP server of the set (see approvalMCP): a target
+	// approved under one deployment is asked again under another. It is
+	// known offline, so it does not change with an outage.
+	Deployment string
+	// Relaxation is what may apply beside a supplied set for a while, or nil.
+	// A set a caller resolved leaves it nil. See relaxation.go.
+	Relaxation *Relaxation
+}
+
+// The origins of a policy a caller read from your policy directory for a
+// target: one the profile brig ships names, and one you attached to it. Each
+// is followed by the profile's name.
+const (
+	OriginBuiltinProfile = "builtin profile "
+	OriginAttachment     = "attachment to "
+)
+
+// hostOrigin reports whether origin is of a policy the caller read from the
+// person's policy directory, and not of one a Brigfile declares. It lists the
+// origins that are the person's, so an origin it does not know, or none at
+// all, reads as the repository's: under a supplied set that is the narrower
+// run. A Brigfile cannot write either prefix, since the caller opens the
+// origin of each of its policies with "brigfile ".
+func hostOrigin(origin string) bool {
+	return strings.HasPrefix(origin, OriginBuiltinProfile) || strings.HasPrefix(origin, OriginAttachment)
 }
 
 // PolicyRun describes the run a PolicySource is asked about. It carries
@@ -101,15 +143,30 @@ type PolicyRun struct {
 	Verbosity Verbosity
 }
 
-// PolicySource lets a program that embeds brig choose the policies a run is
-// bound to. Load calls it once, before it resolves any policy of its own.
+// PolicySource lets a program that embeds brig supply policies for a run from
+// outside the host. Load calls it once, before it resolves any policy of its
+// own.
 //
-// Returning a set replaces the policies the profile, the attachments and a
-// Brigfile would bind: they are not merged with it, because a union could only
-// widen what the source meant to narrow. Returning nil with no error leaves
-// the local policies as they are. Returning an error stops the run before it
-// boots; a *PolicyRefusal carries a message written for the person running it.
-// An empty, non-nil set binds no policy.
+// A set it returns is laid over the policies the profile, the attachments
+// and a Brigfile bind. It owns what it carries: with egress, the egress of
+// the run is the set's and the local egress rules do not apply, because a
+// union could only widen what the source meant to narrow. For each MCP preset
+// it names, the local servers of that preset do not apply. The local routes,
+// the other local MCP servers, and the local egress when the set has none,
+// stay as in a run with no source, with one exception: under a set with
+// egress, the routes of a policy a Brigfile declares do not apply, and
+// neither do its MCP servers, preset or not. The broker would reach those
+// upstreams from the host, past the set's egress, on the word of a
+// repository. A set may hold egress and preset MCP servers with no
+// credential, and nothing else: one with a route, or with a server that
+// names an upstream or a secret, stops the run. See supplied.go. A set's
+// Relaxation lets routes the Brigfile declares apply all the same, by digest
+// and until a deadline. See relaxation.go.
+//
+// Returning nil with no error leaves the local policies as they are, and so
+// does an empty, non-nil set, which owns nothing. Returning an error stops
+// the run before it boots; a *PolicyRefusal carries a message written for the
+// person running it.
 type PolicySource func(ctx context.Context, run PolicyRun) (*PolicySet, error)
 
 // PolicyRefusal is the error a PolicySource returns to refuse a run with a
@@ -137,9 +194,13 @@ type Origins struct {
 type Target struct {
 	Name string
 	// Session is the session's name, or "" for the target's default session.
-	Session       string
-	Brigfile      string
-	Root          string
+	Session  string
+	Brigfile string
+	Root     string
+	// ProjectDir is the target's projectDir below Root, "" for Root itself,
+	// or none. The session index records it for the verbs that read no
+	// Brigfile.
+	ProjectDir    string
 	ProfileAlias  string
 	ProfileSource string
 	// BuiltIn says the profile is one brig ships, by the Brigfile's builtin:
@@ -160,9 +221,18 @@ type Target struct {
 }
 
 // ProjectConfig is the Config of a recorded session of a Brigfile target, for
-// the verbs that stop or remove its sandbox. It names the sandbox, the
-// runtime, the guest home and the project, and nothing a boot needs: those
-// verbs must reach a session whose Brigfile is gone or has lost the target.
+// the verbs that reach its sandbox without booting it: stop, rm, sh, exec,
+// info and logs. It names the sandbox, the runtime, the guest home and the
+// project, and nothing a boot needs: those verbs must reach a session whose
+// Brigfile is gone or has lost the target.
+//
+// A command run in the sandbox through it starts in the project, where a run
+// of a target mounts it, or in /work for a target with projectDir: none, and
+// gets BRIG_PROJECT and the HOME the entry recorded. It is handed no credential: the profile that names them is in
+// the Brigfile, which nothing here reads. What the sandbox's own environment
+// holds from its boot is the run's, and the runtime decides whether a command
+// sees it. An entry an older build wrote has no guest home, and HOME is then
+// the runtime's to set.
 func ProjectConfig(ps ProjectSession, rt runtime.Runtime, v Verbosity) *Config {
 	id := ProjectIdentity(ps.Root, ps.Target, ps.Session, "")
 	id.Sandbox = ps.Sandbox
@@ -171,21 +241,37 @@ func ProjectConfig(ps ProjectSession, rt runtime.Runtime, v Verbosity) *Config {
 	if err != nil {
 		home = ps.Home
 	}
-	return &Config{
+	project := ps.Root
+	if ps.ProjectDir != "" && ps.ProjectDir != projectDirNone {
+		project = filepath.Join(ps.Root, ps.ProjectDir)
+	}
+	c := &Config{
 		Runtime:       rt,
 		Slug:          ps.Session,
 		VMName:        ps.Sandbox,
 		Workspace:     home,
 		EphemeralHome: true,
-		Project:       ps.Root,
-		ProjectReal:   ps.Root,
+		Project:       project,
+		ProjectReal:   project,
+		GuestProject:  GuestProject(project),
+		GuestCwd:      GuestProject(project),
+		Profile:       profile.Profile{Name: ps.Profile, GuestHome: ps.GuestHome},
 		identity:      &id,
-		target:        &Target{Name: ps.Target, Session: ps.Session, Root: ps.Root, Brigfile: ps.Brigfile},
-		Out:           os.Stdout,
-		Err:           os.Stderr,
-		Progress:      os.Stderr,
-		Verbosity:     v,
+		target: &Target{Name: ps.Target, Session: ps.Session, Root: ps.Root, Brigfile: ps.Brigfile,
+			ProjectDir: ps.ProjectDir},
+		Out:       os.Stdout,
+		Err:       os.Stderr,
+		Progress:  os.Stderr,
+		Verbosity: v,
 	}
+	// A target with projectDir: none mounted no host directory, so none is
+	// named, and a command starts in /work, where its run started the agent.
+	if ps.ProjectDir == projectDirNone {
+		c.Project, c.ProjectReal = "", ""
+		c.ProjectOnGuest = true
+		c.GuestProject, c.GuestCwd = guestProjectRoot, guestProjectRoot
+	}
+	return c
 }
 
 // sessionRef is the key this session's entry in the session index is filed

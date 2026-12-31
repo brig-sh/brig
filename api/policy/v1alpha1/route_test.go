@@ -1083,6 +1083,19 @@ func TestGCPGuestEnvRefusesTheCAVariable(t *testing.T) {
 	}
 }
 
+// brig writes the gcloud token file variable for a gcp route, beside the file
+// it names. One in the route's own guest.env would point gcloud at a file
+// brig did not write.
+func TestGCPGuestEnvRefusesTheTokenFileVariable(t *testing.T) {
+	r := gcpRoute()
+	r.Guest.Env["CLOUDSDK_AUTH_ACCESS_TOKEN_FILE"] = "{session.token}"
+	err := r.Validate()
+	if err == nil || !strings.Contains(err.Error(),
+		"guest.env CLOUDSDK_AUTH_ACCESS_TOKEN_FILE: brig writes the gcloud token file variable itself") {
+		t.Fatalf("the token file variable in guest.env: err = %v", err)
+	}
+}
+
 func TestRouteDeepCopyClonesServices(t *testing.T) {
 	r := gcpRoute()
 	c := r.DeepCopy()
@@ -1197,5 +1210,76 @@ func TestRouteHostNeedsModeHost(t *testing.T) {
 	r.Mode = ModeHost
 	if err := r.Validate(); err != nil {
 		t.Fatalf("{route.host} on a host route: %v", err)
+	}
+}
+
+// rules replaces methods and paths. Each refusal names what to change, and
+// DeepCopy keeps an empty list empty, so the copy is refused too.
+func TestRequestAllowRulesRefusesAMalformedRule(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		allow RequestAllow
+		want  string
+	}{
+		{"empty rules", RequestAllow{Rules: []AllowRule{}}, "request.allow.rules is empty"},
+		{"methods beside rules", RequestAllow{Methods: []string{"GET"}, Rules: []AllowRule{{Paths: []string{"/a"}}}},
+			"move methods and paths into the rules"},
+		{"paths beside rules", RequestAllow{Paths: []string{"/a"}, Rules: []AllowRule{{Methods: []string{"GET"}}}},
+			"move methods and paths into the rules"},
+		// A rule with no list matches every request, so every other rule's
+		// paths would take every method.
+		{"a rule with no list", RequestAllow{Rules: []AllowRule{{Methods: []string{"GET"}}, {}}},
+			"request.allow.rules[1] lists no methods and no paths"},
+		{"a rule with empty methods", RequestAllow{Rules: []AllowRule{{Methods: []string{}, Paths: []string{"/a"}}}},
+			"request.allow.rules[0].methods is empty"},
+		{"a rule with empty paths", RequestAllow{Rules: []AllowRule{{Methods: []string{"GET"}, Paths: []string{}}}},
+			"request.allow.rules[0].paths is empty"},
+		{"a lower-case method", RequestAllow{Rules: []AllowRule{{Methods: []string{"get"}}}},
+			`request.allow.rules[0].methods "get" is not an HTTP method`},
+		{"a path without a slash", RequestAllow{Rules: []AllowRule{{Paths: []string{"a"}}}},
+			`request.allow.rules[0].paths "a" does not start with /`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := customRoute()
+			r.Request = &RequestPolicy{Allow: &tc.allow}
+			err := r.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want one with %q", err, tc.want)
+			}
+			if copied := r.DeepCopy(); copied.Validate() == nil {
+				t.Error("DeepCopy made the rules valid")
+			}
+		})
+	}
+}
+
+// rules is accepted on a route and in a gcp service, and decodes from YAML.
+func TestRequestAllowRulesDecodeAndValidate(t *testing.T) {
+	doc := `
+apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata: {name: gcs}
+spec:
+  routes:
+    - name: gcp
+      preset: gcp
+      credential: {secretRef: {name: gcp-creds}}
+      services:
+        - name: storage
+          request:
+            allow:
+              rules:
+                - methods: [GET]
+                  paths: [/storage/v1/b/bkt/o/*]
+                - methods: [POST, PUT]
+                  paths: [/upload/storage/v1/b/bkt/o]
+`
+	p, err := Decode([]byte(doc))
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	got := p.Spec.Routes[0].Services[0].Request.Allow.Rules
+	if len(got) != 2 || got[1].Methods[1] != "PUT" || got[1].Paths[0] != "/upload/storage/v1/b/bkt/o" {
+		t.Fatalf("rules = %+v", got)
 	}
 }

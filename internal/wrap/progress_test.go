@@ -87,7 +87,8 @@ func onTerminal(t *testing.T, c *Config) (said func() string) {
 }
 
 // settled waits for the terminal to show everything written to it, which has
-// ended once its output ends in suffix.
+// ended once its output ends in suffix. It fails the test when the output does
+// not end in suffix within 5s, so a suffix that never matches is not a sleep.
 func settled(t *testing.T, said func() string, suffix string) string {
 	t.Helper()
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
@@ -96,7 +97,8 @@ func settled(t *testing.T, said func() string, suffix string) string {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	return said()
+	t.Fatalf("the terminal did not end in %q within 5s: %q", suffix, said())
+	return ""
 }
 
 // noControl fails when out holds a control sequence or a spinner frame.
@@ -283,7 +285,11 @@ func TestTheImageCheckEndsItsPhaseBeforeItSpeaks(t *testing.T) {
 	if err := c.verifyImage(); err == nil {
 		t.Fatal("a failed check under require was not refused")
 	}
-	out := settled(t, said, "\n")
+	// The failed check's warning is the last thing written, and it ends in the
+	// check's detail. A bare newline is not enough: the stub runtime's digest
+	// alert comes first and ends in one too (#800). The terminal turns "\n"
+	// into "\r\n".
+	out := settled(t, said, "no matching signatures\r\n")
 	if strings.Join(during, ",") != "verifying ghcr.io/brig-sh/claude-code-stock:root" {
 		t.Errorf("the check ran under the phases %q", during)
 	}

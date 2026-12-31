@@ -154,10 +154,18 @@ permission error comes back, or containerd is down.
 
 ```json
 {"agent":"claude-code","sandbox":"brig-claude-code","workspace":"/Users/me/.brig/homes/brig-claude-code",
-  "running":false,"runningError":"nerdctl ps: exit status 1: cannot connect to containerd"}
+  "running":false,"runningError":"/opt/homebrew/bin/hull ps: exit status 1"}
 ```
 
 In a client, show this session as "cannot tell", not as stopped.
+
+A paused sandbox carries `paused` beside `running`, and `ensure` refuses it.
+brigd sets `paused` only when the runtime says so, and leaves it out otherwise.
+
+```json
+{"agent":"claude-code","sandbox":"brig-claude-code","workspace":"/Users/me/.brig/homes/brig-claude-code",
+  "running":true,"paused":true}
+```
 
 ### Warnings
 

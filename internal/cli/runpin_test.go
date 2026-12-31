@@ -104,6 +104,7 @@ func TestARunOfAProfileHandsTheRuntimeWhatItDid(t *testing.T) {
    "Image": "img",
    "Digest": "",
    "Pull": "missing",
+   "AnonymousPull": false,
    "Net": "isolated",
    "Mem": 1024,
    "CPUs": 1,
@@ -143,6 +144,7 @@ func TestARunOfAProfileHandsTheRuntimeWhatItDid(t *testing.T) {
    "RootfsMode": "",
    "Tmpfs": null,
    "GenericBoot": false,
+   "Ulimits": null,
    "BootAssets": {
     "Kernel": "",
     "Initrd": "",

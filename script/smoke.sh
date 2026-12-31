@@ -183,6 +183,12 @@ case "$verb" in
       cat "$(cat "$STUB_STATE.share")/.brig-workspace" 2>/dev/null || :
       exit 0
     fi
+    # The plugin installer, which says how it went in its last line.
+    if [ "$1" = sh ] && case "${3:-}" in *.brig-plugins*) true ;; *) false ;; esac; then
+      printf 'env-plugin:%s|%s|%s\n' "${6:-}" "${7:-}" "${8:-}" >> "$STUB_LOG"
+      echo installed
+      exit 0
+    fi
     case "$1" in
       /bin/true) exit 0 ;;
       cat)
@@ -695,6 +701,58 @@ grep -q '^argv: run ' "$STUB_LOG" \
 grep -q -- '--cwd /work/otherproject' "$STUB_LOG" \
   && ok "the recreated sandbox starts in the new project" \
   || bad "the recreated sandbox starts in the new project -- got: $(grep '^argv: exec' "$STUB_LOG" | tail -1)"
+"$WORK/brig" rm --all -y > /dev/null 2>&1
+
+echo "== target projectDir =="
+# A target's projectDir mounts a directory below the Brigfile's, or none. A
+# path through a link is refused, and nothing outside is touched. With none
+# the target shares no host directory as its project: the agent starts in
+# /work, which brig creates in the sandbox.
+pd="$WORK/bf-projectdir"
+mkdir -p "$pd/web/app" "$WORK/pd-outside"
+echo keep > "$WORK/pd-outside/keep"
+ln -s "$WORK/pd-outside" "$pd/lnk"
+cat > "$pd/Brigfile" <<'BF'
+apiVersion: brig.sh/v1alpha1
+profiles:
+  tool: {inline: {name: in-sandbox, binary: sh, image: smoke/image:latest, guestHome: /root, mem: 256, cpus: 1}}
+targets:
+  web: {profile: tool, projectDir: web/app}
+  none: {profile: tool, projectDir: none}
+  link: {profile: tool, projectDir: lnk}
+BF
+out="$("$WORK/brig" plan --target web -f "$pd/Brigfile" 2>&1)"; rc=$?
+case "$rc:$out" in
+  "0:"*"PROJECT"*"/bf-projectdir/web/app"*"/work/app"*) ok "a target mounts its projectDir" ;;
+  *) bad "a target mounts its projectDir -- got $rc: $out" ;;
+esac
+out="$("$WORK/brig" plan --target link -f "$pd/Brigfile" 2>&1)"; rc=$?
+case "$rc:$out" in
+  "1:"*"projectDir lnk"*"is a symlink to"*"pd-outside"*) ok "a projectDir through a link is refused" ;;
+  *) bad "a projectDir through a link is refused -- got $rc: $out" ;;
+esac
+[ "$(cat "$WORK/pd-outside/keep")" = keep ] && [ -L "$pd/lnk" ] \
+  && ok "the refused link and the directory it leads to are untouched" \
+  || bad "the refused projectDir link or its target changed"
+: > "$STUB_LOG"
+out="$("$WORK/brig" run --target none -f "$pd/Brigfile" -d < /dev/null 2>&1)"
+digest="$(printf '%s\n' "$out" | sed -n 's/.*--approve \(sha256:[0-9a-f]*\).*/\1/p' | head -n 1)"
+[ -n "$digest" ] || bad "run --target none with no terminal printed no digest to approve: $out"
+"$WORK/brig" --verbose run --target none -f "$pd/Brigfile" -d --approve "$digest" < /dev/null > "$WORK/guestproj.out" 2>&1
+rc=$?
+[ "$rc" = 0 ] && ok "a projectDir: none run exits 0" \
+  || bad "a projectDir: none run exits 0 -- got $rc: $(cat "$WORK/guestproj.out")"
+grep '^argv: run ' "$STUB_LOG" | grep -q -- ':/work' \
+  && bad "a projectDir: none run shared a directory at /work -- got: $(grep '^argv: run' "$STUB_LOG")" \
+  || ok "a projectDir: none run shares nothing at /work"
+# The script is several lines, and its last carries the arguments: the path
+# and the guest user.
+grep -qF 'chown -h -- "$2" "$1" sh /work root' "$STUB_LOG" \
+  && ok "a projectDir: none run creates /work in the sandbox" \
+  || bad "a projectDir: none run creates /work -- got: $(grep '^argv: exec' "$STUB_LOG")"
+grep -q "^PROJECT .*/work (in the sandbox's root filesystem, no host directory; deleted when the sandbox stops)" "$WORK/guestproj.out" \
+  && ok "the envelope names /work in the sandbox" \
+  || bad "the envelope names /work in the sandbox -- got: $(cat "$WORK/guestproj.out")"
 "$WORK/brig" rm --all -y > /dev/null 2>&1
 
 echo "== the home flag =="
@@ -1517,6 +1575,58 @@ printf '%s\n' "$out" | grep -q '^REFUSED .*policy nofire-mcp (mcp nofire)' \
 "$WORK/brig" policy detach nofire-mcp claude-code > /dev/null 2>&1
 rm -f "$WORK/policies/nofire-mcp.yaml"
 rm -rf "$mcp_state"
+
+# A profile with an agent plugin. The run has the guest install it, with the
+# plugin, its repository and its ref as arguments of their own, and the plan
+# names all three. A policy that keeps the guest from github.com is refused
+# before boot.
+mkdir -p "$BRIG_PROFILE_DIR"
+cat > "$BRIG_PROFILE_DIR/plugged.yaml" <<'YAML'
+name: plugged
+binary: x
+image: example.com/plugged:1
+guestHome: /root
+mem: 1024
+cpus: 1
+plugins:
+  - { name: nofire, repo: NOFireAI/skills, ref: v1 }
+pluginInstall: "true"
+YAML
+cat > "$WORK/policies/no-github.yaml" <<'YAML'
+apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata:
+  name: no-github
+spec:
+  egress:
+    default: deny
+YAML
+plug_state="$(mktemp -d "${TMPDIR:-/tmp}/bs.XXXXXX")"
+out="$(BRIG_STATE_DIR="$plug_state" "$WORK/brig" plan plugged 2>&1)"
+case "$out" in
+  *"nofire from github.com/NOFireAI/skills@v1"*) ok "brig plan names a plugin, its repository and its ref" ;;
+  *) bad "brig plan names a plugin, its repository and its ref -- got: $out" ;;
+esac
+: > "$STUB_LOG"
+out="$(BRIG_STATE_DIR="$plug_state" "$WORK/brig" run plugged -d 2>&1)"; rc=$?
+if [ "$rc" = 0 ] && grep -qx 'env-plugin:nofire|NOFireAI/skills|v1' "$STUB_LOG"; then
+  ok "a run installs the plugins of its profile in the guest"
+else
+  bad "a run installs the plugins of its profile in the guest (exit $rc) -- got: $out"
+fi
+BRIG_STATE_DIR="$plug_state" "$WORK/brig" rm --all -y > /dev/null 2>&1
+"$WORK/brig" policy attach no-github plugged > /dev/null 2>&1
+: > "$STUB_LOG"
+out="$(BRIG_STATE_DIR="$plug_state" "$WORK/brig" run plugged -d 2>&1)"; rc=$?
+if [ "$rc" != 0 ] && printf '%s' "$out" | grep -qF 'plugin "nofire" needs github.com. Allow it in policy "no-github"' \
+  && ! grep -q '^argv: run ' "$STUB_LOG"; then
+  ok "a plugin the egress rules keep out is refused before boot"
+else
+  bad "a plugin the egress rules keep out is refused before boot (exit $rc) -- got: $out"
+fi
+"$WORK/brig" policy detach no-github plugged > /dev/null 2>&1
+rm -f "$WORK/policies/no-github.yaml" "$BRIG_PROFILE_DIR/plugged.yaml"
+rm -rf "$plug_state"
 
 # The nofire preset with no credential. A build may supply it, and this one
 # supplies none, so the run is refused before boot, naming the secret it
@@ -2658,243 +2768,6 @@ case "$out" in
   *) bad "ls with no runtime points at getting one -- got: $out" ;;
 esac
 
-echo "== docker fallback =="
-# With no nerdctl on PATH the nerdctl runtime drives docker. It used to do that
-# with no output, so someone who installed brig for a microVM boundary got
-# docker and no line said so (#30). The stubs answer every call with nothing,
-# which is all info needs from them.
-fb="$WORK/fallback-bin"
-mkdir -p "$fb"
-printf '#!/bin/sh\n' > "$fb/docker"
-chmod +x "$fb/docker"
-out="$(PATH="$fb" BRIG_RUNTIME=nerdctl BRIG_RUNTIME_BIN= "$WORK/brig" info claude 2>&1)"
-case "$out" in
-  *"brig is driving docker"*) ok "docker taken from PATH is reported" ;;
-  *) bad "docker taken from PATH is reported -- got: $out" ;;
-esac
-# The quiet cases also check that info exited 0 and resolved the binary they
-# are about. A missing note from an info that failed early proves nothing.
-out="$(PATH="$fb" BRIG_RUNTIME=nerdctl BRIG_RUNTIME_BIN=docker "$WORK/brig" info claude 2>&1)"; rc=$?
-[ "$rc" = 0 ] && ok "info with docker named exits 0" || bad "info with docker named exits 0 -- got $rc: $out"
-case "$out" in
-  *"runtime docker ($fb/docker)"*) ok "info with docker named resolves the stub docker" ;;
-  *) bad "info with docker named resolves the stub docker -- got: $out" ;;
-esac
-case "$out" in
-  *"brig is driving docker"*) bad "docker named by BRIG_RUNTIME_BIN is not a fallback -- got: $out" ;;
-  *) ok "docker named by BRIG_RUNTIME_BIN is not a fallback" ;;
-esac
-# ls -q does not lower verbosity, so ls skips the note itself under -q. Plain
-# ls goes first: an empty stderr from ls -q then means the guard held, not that
-# ls never asked.
-out="$(PATH="$fb" BRIG_RUNTIME=nerdctl BRIG_RUNTIME_BIN= "$WORK/brig" ls 2>&1)"
-case "$out" in
-  *"brig is driving docker"*) ok "ls reports docker taken from PATH" ;;
-  *) bad "ls reports docker taken from PATH -- got: $out" ;;
-esac
-PATH="$fb" BRIG_RUNTIME=nerdctl BRIG_RUNTIME_BIN= "$WORK/brig" ls -q \
-  > "$WORK/fallback-ls.out" 2> "$WORK/fallback-ls.err"; rc=$?
-[ "$rc" = 0 ] && ok "ls -q on the docker fallback exits 0" \
-  || bad "ls -q on the docker fallback exits 0 -- got $rc: $(cat "$WORK/fallback-ls.err")"
-[ -s "$WORK/fallback-ls.err" ] \
-  && bad "ls -q leaves out the fallback note -- got: $(cat "$WORK/fallback-ls.err")" \
-  || ok "ls -q leaves out the fallback note"
-printf '#!/bin/sh\n' > "$fb/nerdctl"
-chmod +x "$fb/nerdctl"
-out="$(PATH="$fb" BRIG_RUNTIME=nerdctl BRIG_RUNTIME_BIN= "$WORK/brig" info claude 2>&1)"; rc=$?
-[ "$rc" = 0 ] && ok "info with nerdctl found exits 0" || bad "info with nerdctl found exits 0 -- got $rc: $out"
-case "$out" in
-  *"runtime nerdctl ($fb/nerdctl)"*) ok "info with nerdctl found resolves the stub nerdctl" ;;
-  *) bad "info with nerdctl found resolves the stub nerdctl -- got: $out" ;;
-esac
-case "$out" in
-  *"brig is driving docker"*) bad "nerdctl found says nothing about docker -- got: $out" ;;
-  *) ok "nerdctl found says nothing about docker" ;;
-esac
-
-echo "== runc shim refusal =="
-# BRIG_CONTAINERD_RUNTIME=containerd-shim-runc-v2 booted a plain container on
-# the host kernel (#468). The unit tests show the refusal; this shows it comes
-# first, before any image fetch or boot step reaches the runtime. The stub
-# nerdctl logs every call, so "nothing was started" is read from the log, and a
-# control run on the urunc shim proves the log would show a run if brig made
-# one. The nerdctl adapter's shim choice is Linux only.
-if [ "$(uname -s)" = Linux ]; then
-  nrc="$WORK/nrc"
-  mkdir -p "$nrc/ws" "$nrc/state" "$nrc/gw"
-  cat > "$nrc/nerdctl" <<'STUB'
-#!/bin/sh
-{ printf 'argv:'; printf ' %s' "$@"; printf '\n'; } >> "$NRC_LOG"
-exit 0
-STUB
-  chmod +x "$nrc/nerdctl"
-  nrc_brig() {
-    NRC_LOG="$nrc/argv.log" BRIG_RUNTIME=nerdctl BRIG_RUNTIME_BIN="$nrc/nerdctl" \
-      BRIG_WORKSPACE="$nrc/ws" BRIG_STATE_DIR="$nrc/state" BRIG_GATEWAY_DIR="$nrc/gw" \
-      BRIG_CONTAINERD_RUNTIME="$1" "$WORK/brig" run claude -p hi
-  }
-  for shim in containerd-shim-runc-v2 containerd-shim-runc-v1 /usr/bin/containerd-shim-runc-v2; do
-    : > "$nrc/argv.log"
-    nrc_brig "$shim" > /dev/null 2> "$nrc/refuse.err"; rc=$?
-    [ "$rc" != 0 ] && ok "$shim exits non-zero" \
-      || bad "$shim exits non-zero -- got $rc"
-    grep -q "refusing BRIG_CONTAINERD_RUNTIME=$shim" "$nrc/refuse.err" \
-      && ok "$shim is refused" \
-      || bad "$shim is refused -- got: $(cat "$nrc/refuse.err")"
-    if grep -E '^argv: (run|create|start|pull|exec|load|build|network create) ' "$nrc/argv.log" > "$nrc/started.log"; then
-      bad "$shim reached the runtime -- got: $(cat "$nrc/started.log")"
-    else
-      ok "$shim reaches no run, create or pull"
-    fi
-  done
-  : > "$nrc/argv.log"
-  nrc_brig io.containerd.urunc.v2 > /dev/null 2>&1
-  grep -q '^argv: run ' "$nrc/argv.log" \
-    && ok "the urunc shim does reach run, so the log can show one" \
-    || bad "the urunc shim reaches run -- got: $(cat "$nrc/argv.log")"
-
-  # --isolation microvm (#30) refuses every way of not getting a microVM, with
-  # exit 7, and a shim brig cannot place is one of them: without the flag it
-  # boots, which the control below shows, so the refusal is the flag's.
-  nrc_iso() {
-    NRC_LOG="$nrc/argv.log" BRIG_RUNTIME=nerdctl BRIG_RUNTIME_BIN="$nrc/nerdctl" \
-      BRIG_WORKSPACE="$nrc/ws" BRIG_STATE_DIR="$nrc/state" BRIG_GATEWAY_DIR="$nrc/gw" \
-      BRIG_CONTAINERD_RUNTIME="$1" "$WORK/brig" run --isolation microvm claude -p hi
-  }
-  for shim in io.containerd.kata.v2 runc containerd-shim-runc-v2; do
-    : > "$nrc/argv.log"
-    nrc_iso "$shim" > /dev/null 2> "$nrc/iso.err"; rc=$?
-    [ "$rc" = 7 ] && ok "--isolation microvm on $shim exits 7" \
-      || bad "--isolation microvm on $shim exits 7 -- got $rc: $(cat "$nrc/iso.err")"
-    grep -q 'BRIG_CONTAINERD_RUNTIME' "$nrc/iso.err" \
-      && ok "the refusal for $shim names the setting" \
-      || bad "the refusal for $shim names the setting -- got: $(cat "$nrc/iso.err")"
-    if grep -E '^argv: (run|create|start|pull|exec|load|build|network create) ' "$nrc/argv.log" > "$nrc/started.log"; then
-      bad "--isolation microvm on $shim reached the runtime -- got: $(cat "$nrc/started.log")"
-    else
-      ok "--isolation microvm on $shim reaches no run, create or pull"
-    fi
-  done
-  : > "$nrc/argv.log"
-  nrc_brig io.containerd.kata.v2 > /dev/null 2>&1
-  grep -q '^argv: run ' "$nrc/argv.log" \
-    && ok "a shim brig cannot place boots without the flag" \
-    || bad "a shim brig cannot place boots without the flag -- got: $(cat "$nrc/argv.log")"
-  : > "$nrc/argv.log"
-  nrc_iso io.containerd.urunc.v2 > /dev/null 2>&1; rc=$?
-  grep -q '^argv: run ' "$nrc/argv.log" \
-    && ok "--isolation microvm on the urunc shim reaches run" \
-    || bad "--isolation microvm on the urunc shim reaches run -- got $rc: $(cat "$nrc/argv.log")"
-
-  # The flag is refused where it would be handed to the agent, and the run boot
-  # without the requirement, and only there. After -- it is the agent's, and in
-  # the command of exec it is the guest's: both went through before the flag
-  # existed, and the advice to put it before the profile is wrong for them.
-  nrc_tail() {
-    NRC_LOG="$nrc/argv.log" BRIG_RUNTIME=nerdctl BRIG_RUNTIME_BIN="$nrc/nerdctl" \
-      BRIG_WORKSPACE="$nrc/ws" BRIG_STATE_DIR="$nrc/state" BRIG_GATEWAY_DIR="$nrc/gw" \
-      BRIG_CONTAINERD_RUNTIME=io.containerd.urunc.v2 "$WORK/brig" "$@"
-  }
-  : > "$nrc/argv.log"
-  nrc_tail run claude -p hi --isolation microvm > /dev/null 2> "$nrc/tail.err"; rc=$?
-  { [ "$rc" = 2 ] && grep -q 'before the profile' "$nrc/tail.err"; } \
-    && ok "--isolation in the agent's arguments exits 2 and says where it goes" \
-    || bad "--isolation in the agent's arguments exits 2 -- got $rc: $(cat "$nrc/tail.err")"
-  if grep -E '^argv: (run|create|start|pull) ' "$nrc/argv.log" > /dev/null; then
-    bad "--isolation in the agent's arguments reached the runtime"
-  else
-    ok "--isolation in the agent's arguments boots nothing"
-  fi
-  : > "$nrc/argv.log"
-  nrc_tail run claude --resume -- --isolation x > /dev/null 2> "$nrc/tail.err"
-  grep -q "stands here in the agent's arguments" "$nrc/tail.err" \
-    && bad "--isolation after -- was refused: $(cat "$nrc/tail.err")" \
-    || ok "--isolation after -- is the agent's and is not refused"
-  grep -q '^argv: run ' "$nrc/argv.log" \
-    && ok "the line with --isolation after -- boots" \
-    || bad "the line with --isolation after -- boots -- got: $(cat "$nrc/argv.log")"
-  nrc_tail exec claude mytool --isolation strict > /dev/null 2> "$nrc/tail.err"
-  grep -q "stands here in the agent's arguments" "$nrc/tail.err" \
-    && bad "--isolation in an exec command was refused: $(cat "$nrc/tail.err")" \
-    || ok "--isolation in an exec command is the guest's and is not refused"
-
-  # brig info boots nothing, and a script uses it as the check before a run, so
-  # with the requirement it refuses on the ground run does: the same exit 7, and
-  # no report printed. Without the flag it reports as before.
-  nrc_info() {
-    NRC_LOG="$nrc/argv.log" BRIG_RUNTIME=nerdctl BRIG_RUNTIME_BIN="$nrc/nerdctl" \
-      BRIG_WORKSPACE="$nrc/ws" BRIG_STATE_DIR="$nrc/state" BRIG_GATEWAY_DIR="$nrc/gw" \
-      BRIG_CONTAINERD_RUNTIME="$1" "$WORK/brig" info "${@:2}"
-  }
-  for shim in io.containerd.kata.v2 runc; do
-    out="$(nrc_info "$shim" --isolation microvm claude 2> "$nrc/info.err")"; rc=$?
-    { [ "$rc" = 7 ] && [ -z "$out" ] && grep -q 'BRIG_CONTAINERD_RUNTIME' "$nrc/info.err"; } \
-      && ok "info --isolation microvm on $shim exits 7, names the setting and prints no report" \
-      || bad "info --isolation microvm on $shim -- got $rc: $out $(cat "$nrc/info.err")"
-  done
-  out="$(nrc_info io.containerd.urunc.v2 --isolation microvm claude 2> /dev/null)"; rc=$?
-  { [ "$rc" = 0 ] && printf '%s' "$out" | grep -q 'ISOLATION'; } \
-    && ok "info --isolation microvm on the urunc shim reports" \
-    || bad "info --isolation microvm on the urunc shim -- got $rc: $out"
-  out="$(nrc_info io.containerd.kata.v2 claude 2> /dev/null)"; rc=$?
-  { [ "$rc" = 0 ] && printf '%s' "$out" | grep -q 'ISOLATION'; } \
-    && ok "info without the flag still reports on a shim brig cannot place" \
-    || bad "info without the flag on a shim brig cannot place -- got $rc: $out"
-
-  # A run that finds its sandbox already up boots nothing, so what a boot would
-  # get says nothing about the guest it uses: that guest stands on the shim it
-  # was created with, which the environment may no longer name. The stub below is
-  # a nerdctl whose sandbox is up, and inspect says which shim it was created
-  # with. The variable that chose a shim brig cannot place is unset, so only the
-  # sandbox itself can show the problem.
-  nrj="$WORK/nrj"
-  mkdir -p "$nrj/ws" "$nrj/state" "$nrj/gw"
-  cat > "$nrj/nerdctl" <<'STUB'
-#!/bin/sh
-{ printf 'argv:'; printf ' %s' "$@"; printf '\n'; } >> "$NRJ_LOG"
-case "$1" in
-ps)
-  case "$*" in
-  *" -a "*) printf 'brig-claude-code\tUp 5 minutes\n' ;;
-  *) echo brig-claude-code ;;
-  esac ;;
-inspect) case "$*" in *HostConfig.Runtime*) echo "$NRJ_SHIM" ;; esac ;;
-esac
-exit 0
-STUB
-  chmod +x "$nrj/nerdctl"
-  nrj_brig() {
-    NRJ_LOG="$nrj/argv.log" NRJ_SHIM="$1" BRIG_RUNTIME=nerdctl BRIG_RUNTIME_BIN="$nrj/nerdctl" \
-      BRIG_WORKSPACE="$nrj/ws" BRIG_STATE_DIR="$nrj/state" BRIG_GATEWAY_DIR="$nrj/gw" \
-      BRIG_CONTAINERD_RUNTIME="" "$WORK/brig" run --isolation microvm claude -p hi
-  }
-  for shim in io.containerd.kata.v2 io.containerd.runc.v2; do
-    : > "$nrj/argv.log"
-    nrj_brig "$shim" > /dev/null 2> "$nrj/join.err"; rc=$?
-    { [ "$rc" = 7 ] && grep -q 'already up' "$nrj/join.err" && grep -q 'brig rm' "$nrj/join.err"; } \
-      && ok "--isolation microvm over a running sandbox on $shim exits 7 and says to remove it" \
-      || bad "--isolation microvm over a running sandbox on $shim -- got $rc: $(cat "$nrj/join.err")"
-    if grep -E '^argv: (run|create|start|exec) ' "$nrj/argv.log" > "$nrj/started.log"; then
-      bad "--isolation microvm over a running sandbox on $shim reached the runtime -- got: $(cat "$nrj/started.log")"
-    else
-      ok "--isolation microvm over a running sandbox on $shim joins nothing"
-    fi
-  done
-  # Over a microVM the run is not refused for its isolation, and the runtime was
-  # asked what the sandbox stands on. The stub answers nothing a joined run asks
-  # about its network, so what happens after that is not this test's business.
-  : > "$nrj/argv.log"
-  nrj_brig io.containerd.urunc.v2 > /dev/null 2> "$nrj/join.err"
-  grep -q 'this run would stand on' "$nrj/join.err" \
-    && bad "--isolation microvm over a running microVM was refused for its isolation: $(cat "$nrj/join.err")" \
-    || ok "--isolation microvm over a running microVM is not refused for its isolation"
-  grep -q '^argv: inspect --format {{.HostConfig.Runtime}} brig-claude-code' "$nrj/argv.log" \
-    && ok "the runtime was asked what the running sandbox stands on" \
-    || bad "the runtime was asked what the running sandbox stands on -- got: $(cat "$nrj/argv.log")"
-else
-  echo "  --   not Linux, skipping the runc shim refusal"
-fi
-
 echo "== hull on Linux: refusals and run line =="
 # A hull built for Linux ends its --version with linux/<arch>, and brig drives
 # that one as the Linux hull. The stub says so through STUB_HULL_VERSION. A
@@ -3104,6 +2977,82 @@ YAML
     && ok "the forwarded value reaches hull on Linux through its environment" \
     || bad "the forwarded value reaches hull on Linux through its environment -- got: $(grep '^env-gh:' "$lh/argv.log")"
   lh_brig rm --all -y > /dev/null 2>&1
+
+  # info names the hull it found on PATH. The stub's directory goes first, so
+  # a hull installed on this host is not the one found.
+  mkdir -p "$lh/bin"
+  ln -sf "$WORK/hull" "$lh/bin/hull"
+  out="$(PATH="$lh/bin:$PATH" BRIG_RUNTIME_BIN= lh_brig info claude 2>&1)"; rc=$?
+  [ "$rc" = 0 ] && ok "info with hull found on PATH exits 0" \
+    || bad "info with hull found on PATH exits 0 -- got $rc: $out"
+  case "$out" in
+    *"runtime hull ($lh/bin/hull)"*) ok "info with hull found on PATH resolves the stub hull" ;;
+    *) bad "info with hull found on PATH resolves the stub hull -- got: $out" ;;
+  esac
+
+  # --isolation microvm, on the runtime brig drives. hull on Linux boots every
+  # sandbox in a microVM, so the requirement is met and the run boots.
+  : > "$lh/argv.log"
+  lh_brig run --isolation microvm claude -p hi > /dev/null 2> "$lh/iso-req.err"; rc=$?
+  { [ "$rc" = 0 ] && grep -q '^argv: run ' "$lh/argv.log"; } \
+    && ok "--isolation microvm on hull on Linux reaches run" \
+    || bad "--isolation microvm on hull on Linux reaches run -- got $rc: $(cat "$lh/iso-req.err")"
+
+  # The run above left its sandbox up, so a run with the flag finds it and
+  # boots nothing. hull cannot say what a running sandbox stands on and has no
+  # need to: every one is a microVM. The run joins it and starts the agent.
+  : > "$lh/argv.log"
+  lh_brig run --isolation microvm claude -p hi > /dev/null 2> "$lh/iso-join.err"; rc=$?
+  grep -q 'this run would stand on' "$lh/iso-join.err" \
+    && bad "--isolation microvm over a running microVM on hull on Linux was refused for its isolation: $(cat "$lh/iso-join.err")" \
+    || ok "--isolation microvm over a running microVM on hull on Linux is not refused for its isolation"
+  { [ "$rc" = 0 ] && ! grep -q '^argv: run ' "$lh/argv.log" &&
+    grep -q '^argv: exec .* -- claude -p hi$' "$lh/argv.log"; } \
+    && ok "--isolation microvm over a running microVM on hull on Linux joins it and runs the agent" \
+    || bad "--isolation microvm over a running microVM on hull on Linux joins it -- got $rc: $(cat "$lh/iso-join.err") $(grep '^argv: ' "$lh/argv.log")"
+  lh_brig rm --all -y > /dev/null 2>&1
+
+  # The flag is refused where it would be handed to the agent, and only there:
+  # the grammar is brig's, not the runtime's.
+  : > "$lh/argv.log"
+  lh_brig run claude -p hi --isolation microvm > /dev/null 2> "$lh/tail.err"; rc=$?
+  { [ "$rc" = 2 ] && grep -q 'before the profile' "$lh/tail.err"; } \
+    && ok "--isolation in the agent's arguments on hull on Linux exits 2 and says where it goes" \
+    || bad "--isolation in the agent's arguments on hull on Linux exits 2 -- got $rc: $(cat "$lh/tail.err")"
+  if grep -E '^argv: (run|create|start|pull) ' "$lh/argv.log" > /dev/null; then
+    bad "--isolation in the agent's arguments reached hull on Linux"
+  else
+    ok "--isolation in the agent's arguments boots nothing on hull on Linux"
+  fi
+  # A run that should have been refused leaves a sandbox up, and the line
+  # below would join it rather than boot, failing for the wrong reason.
+  lh_brig rm --all -y > /dev/null 2>&1
+  : > "$lh/argv.log"
+  lh_brig run claude --resume -- --isolation x > /dev/null 2> "$lh/tail.err"
+  grep -q "stands here in the agent's arguments" "$lh/tail.err" \
+    && bad "--isolation after -- was refused on hull on Linux: $(cat "$lh/tail.err")" \
+    || ok "--isolation after -- is the agent's and is not refused on hull on Linux"
+  grep -q '^argv: run ' "$lh/argv.log" \
+    && ok "the line with --isolation after -- boots on hull on Linux" \
+    || bad "the line with --isolation after -- boots on hull on Linux -- got: $(cat "$lh/argv.log")"
+  # The sandbox that line booted is up, so the exec below reaches the guest,
+  # and the stub's log shows the command it was handed.
+  : > "$lh/argv.log"
+  lh_brig exec claude mytool --isolation strict > /dev/null 2> "$lh/tail.err"
+  grep -q "stands here in the agent's arguments" "$lh/tail.err" \
+    && bad "--isolation in an exec command was refused on hull on Linux: $(cat "$lh/tail.err")" \
+    || ok "--isolation in an exec command is the guest's and is not refused on hull on Linux"
+  grep -q '^argv: exec .* -- mytool --isolation strict$' "$lh/argv.log" \
+    && ok "the exec command reaches the guest on hull on Linux with --isolation in it" \
+    || bad "the exec command reaches the guest on hull on Linux with --isolation in it -- got: $(grep '^argv: exec' "$lh/argv.log")"
+  lh_brig rm --all -y > /dev/null 2>&1
+
+  # info, the check a script makes before a run, says yes where the run would.
+  out="$(lh_brig info --isolation microvm claude 2> "$lh/info.err")"; rc=$?
+  { [ "$rc" = 0 ] && printf '%s' "$out" | grep -q '^ISOLATION *microVM'; } \
+    && ok "info --isolation microvm on hull on Linux reports" \
+    || bad "info --isolation microvm on hull on Linux -- got $rc: $out $(cat "$lh/info.err")"
+
   # The rm stops the stub's shared gateway, which has no API socket, once hull
   # lists no sandbox on it. This takes whatever a failed case left behind.
   pkill -f "$lh/gw/" > /dev/null 2>&1
@@ -3128,6 +3077,53 @@ PATH="" BRIG_RUNTIME_BIN= "$WORK/brig" run claude -d > /dev/null 2>&1; rc=$?
 # A runtime that is named and broken is the same class to a script: also 4.
 BRIG_RUNTIME=podman "$WORK/brig" run claude -d > /dev/null 2>&1; rc=$?
 [ "$rc" = 4 ] && ok "an unknown BRIG_RUNTIME exits 4" || bad "an unknown BRIG_RUNTIME exits 4 -- got $rc"
+# BRIG_RUNTIME=nerdctl names the runtime brig no longer drives. It is the
+# same class, on every verb that needs a runtime, ls included: it is a setting
+# to change, not a runtime to install, so nothing degrades over it. The
+# message names hull and says to unset the variable.
+for verb in "run claude -d" ls "info claude"; do
+  : > "$STUB_LOG"
+  out="$(BRIG_RUNTIME=nerdctl "$WORK/brig" $verb 2>&1)"; rc=$?
+  { [ "$rc" = 4 ] && case "$out" in *"BRIG_RUNTIME=nerdctl was removed"*"drives hull alone"*"Unset BRIG_RUNTIME"*) true ;; *) false ;; esac; } \
+    && ok "BRIG_RUNTIME=nerdctl on brig ${verb%% *} exits 4 and names hull" \
+    || bad "BRIG_RUNTIME=nerdctl on brig ${verb%% *} exits 4 and names hull -- got $rc: $out"
+  [ -s "$STUB_LOG" ] && bad "BRIG_RUNTIME=nerdctl on brig ${verb%% *} asked the runtime: $(cat "$STUB_LOG")" \
+    || ok "BRIG_RUNTIME=nerdctl on brig ${verb%% *} asks the runtime nothing"
+done
+out="$(BRIG_RUNTIME=docker "$WORK/brig" ls 2>&1)"; rc=$?
+{ [ "$rc" = 4 ] && case "$out" in *'unknown BRIG_RUNTIME "docker" (want hull)'*) true ;; *) false ;; esac; } \
+  && ok "BRIG_RUNTIME=docker is an unknown runtime and exits 4" \
+  || bad "BRIG_RUNTIME=docker is an unknown runtime and exits 4 -- got $rc: $out"
+# BRIG_CONTAINERD_RUNTIME chose the shim the nerdctl runtime booted on. hull
+# boots on urunc whatever it says, so a set one is refused as a removed
+# BRIG_TEMPLATE_DIR is, before anything reaches the runtime. Empty is unset.
+: > "$STUB_LOG"
+out="$(BRIG_CONTAINERD_RUNTIME=io.containerd.kata.v2 "$WORK/brig" run claude -d 2>&1)"; rc=$?
+{ [ "$rc" != 0 ] && case "$out" in *"BRIG_CONTAINERD_RUNTIME was removed"*"Unset it"*) true ;; *) false ;; esac; } \
+  && ok "a set BRIG_CONTAINERD_RUNTIME is refused" \
+  || bad "a set BRIG_CONTAINERD_RUNTIME is refused -- got $rc: $out"
+[ -s "$STUB_LOG" ] && bad "a set BRIG_CONTAINERD_RUNTIME reached the runtime: $(cat "$STUB_LOG")" \
+  || ok "a set BRIG_CONTAINERD_RUNTIME reaches no runtime"
+out="$(BRIG_CONTAINERD_RUNTIME= "$WORK/brig" ls 2>&1)"; rc=$?
+[ "$rc" = 0 ] && ok "an empty BRIG_CONTAINERD_RUNTIME is not refused" \
+  || bad "an empty BRIG_CONTAINERD_RUNTIME is not refused -- got $rc: $out"
+# A Linux host with no hull gets one answer, which names the runtime bundle
+# that carries one. A nerdctl or a docker on PATH is not looked for: the stubs
+# log a call, and none may come.
+if [ "$(uname -s)" = Linux ]; then
+  nh="$WORK/nohull"
+  mkdir -p "$nh"
+  for name in nerdctl docker; do
+    printf '#!/bin/sh\necho "%s $*" >> "%s/started"\n' "$name" "$nh" > "$nh/$name"
+    chmod +x "$nh/$name"
+  done
+  out="$(PATH="$nh" BRIG_RUNTIME_BIN= "$WORK/brig" run claude -d 2>&1)"; rc=$?
+  { [ "$rc" = 4 ] && case "$out" in *"brig drives hull, and none was there"*"runtime bundle"*BRIG_RUNTIME_BIN*) true ;; *) false ;; esac; } \
+    && ok "a Linux host with no hull exits 4 and names the runtime bundle" \
+    || bad "a Linux host with no hull exits 4 and names the runtime bundle -- got $rc: $out"
+  [ -e "$nh/started" ] && bad "a Linux host with no hull started another runtime: $(cat "$nh/started")" \
+    || ok "a Linux host with no hull starts no nerdctl or docker on PATH"
+fi
 # So is a BRIG_RUNTIME_BIN pointing at nothing. It used to be taken on trust and
 # reach the first exec, which failed as "cannot tell whether the sandbox is
 # already running" with exit 1 and no mention of the variable that caused it.
@@ -3857,6 +3853,24 @@ grep -qF -- '[--][bash][-lc]["$@"][bash][echo][hi][there]' "$STUB_LOG" \
 grep -q '^SANDBOX ' "$WORK/shell.err" \
   && bad "sh printed the envelope" || ok "sh does not print the envelope"
 
+# A command whose output a script reads gets no guest terminal. A terminal
+# turns each \n into \r\n and puts stderr on stdout, so `brig sh x cat f > out`
+# wrote a file no parser could read back (#335). Nothing here is a terminal, so
+# the exec must carry no -t, and --tty must put it back.
+grep '^argv: exec ' "$STUB_LOG" | grep -- '-- bash -lc "$@" bash echo hi there$' | grep -q '^argv: exec -t ' \
+  && bad "a piped sh command gets no guest terminal -- got: $(grep '^argv: exec' "$STUB_LOG" | tail -1)" \
+  || ok "a piped sh command gets no guest terminal"
+: > "$STUB_LOG"
+"$WORK/brig" sh --tty claude echo hi > /dev/null 2>&1
+grep '^argv: exec ' "$STUB_LOG" | grep -- '-- bash -lc "$@" bash echo hi$' | grep -q '^argv: exec -t ' \
+  && ok "sh --tty asks for a guest terminal through a pipe" \
+  || bad "sh --tty asks for a guest terminal through a pipe -- got: $(grep '^argv: exec' "$STUB_LOG" | tail -1)"
+: > "$STUB_LOG"
+"$WORK/brig" sh --tty --no-tty claude echo hi > /dev/null 2>"$WORK/shtty.err"; rc=$?
+[ "$rc" = 2 ] && ! grep -q '^argv: exec ' "$STUB_LOG" \
+  && ok "sh --tty --no-tty is a usage error and runs nothing" \
+  || bad "sh --tty --no-tty is a usage error and runs nothing -- rc $rc: $(cat "$WORK/shtty.err")"
+
 # -c asks for the one parse the plain form never does: the script reaches bash
 # as a single word, for the login shell to read in the guest.
 : > "$STUB_LOG"
@@ -3880,6 +3894,64 @@ grep -qF 'put -c in front of it' "$WORK/shhint.err" \
 grep -q -- '-- bash -l$' "$STUB_LOG" \
   && ok "sh with no command opens a login shell" \
   || bad "sh with no command opens a login shell -- got: $(grep '^argv: exec' "$STUB_LOG" | tail -1)"
+# Stdin is not a terminal here, so that login shell reads a script: it gets no
+# guest terminal, which would echo the script into the output. --tty still
+# asks for one.
+grep '^argv: exec ' "$STUB_LOG" | grep -- '-- bash -l$' | grep -q '^argv: exec -t ' \
+  && bad "a login shell with no terminal on stdin gets no guest terminal -- got: $(grep '^argv: exec' "$STUB_LOG" | tail -1)" \
+  || ok "a login shell with no terminal on stdin gets no guest terminal"
+: > "$STUB_LOG"
+"$WORK/brig" sh --tty claude > /dev/null 2>&1
+grep '^argv: exec ' "$STUB_LOG" | grep -- '-- bash -l$' | grep -q '^argv: exec -t ' \
+  && ok "--tty gives that login shell a guest terminal" \
+  || bad "--tty gives that login shell a guest terminal -- got: $(grep '^argv: exec' "$STUB_LOG" | tail -1)"
+
+# --pass-env hands the one command a variable of brig's own environment. The line
+# carries the name, and the value goes to the runtime in its environment, so
+# the value is on no command line. A name the profile denies is refused as it
+# is from BRIG_FORWARD_ENV, and a NAME=value is refused before anything runs.
+: > "$STUB_LOG"
+SMOKE_API_URL=https://smoke.invalid/v1 "$WORK/brig" sh --pass-env SMOKE_API_URL claude env > /dev/null 2>"$WORK/shenv.err"; rc=$?
+shenvline="$(grep '^argv: exec ' "$STUB_LOG" | grep -- '-- bash -lc "$@" bash env$')"
+case "$rc $shenvline" in
+  "0 "*"--env SMOKE_API_URL "*) ok "sh --pass-env names the variable on the exec" ;;
+  *) bad "sh --pass-env names the variable on the exec -- rc $rc: $shenvline $(cat "$WORK/shenv.err")" ;;
+esac
+grep '^argv:' "$STUB_LOG" | grep -q 'smoke.invalid' \
+  && bad "the value of an sh --pass-env variable reached argv: $(grep 'smoke.invalid' "$STUB_LOG")" \
+  || ok "the value of an sh --pass-env variable never reaches argv"
+: > "$STUB_LOG"
+ANTHROPIC_API_KEY=sk-metered "$WORK/brig" sh --pass-env ANTHROPIC_API_KEY claude env > /dev/null 2>"$WORK/shenv.err"; rc=$?
+[ "$rc" != 0 ] && ! grep -q -- '-- bash -lc "$@" bash env$' "$STUB_LOG" && grep -q 'denylist' "$WORK/shenv.err" \
+  && ok "sh --pass-env refuses a denied key and runs nothing" \
+  || bad "sh --pass-env refuses a denied key and runs nothing -- rc $rc: $(cat "$WORK/shenv.err")"
+grep -q 'sk-metered' "$STUB_LOG" "$WORK/shenv.err" \
+  && bad "a denied key's value was printed or reached the runtime through sh --pass-env" \
+  || ok "a denied key's value goes nowhere through sh --pass-env"
+: > "$STUB_LOG"
+"$WORK/brig" sh --pass-env SMOKE_API_URL=x claude env > /dev/null 2>"$WORK/shenv.err"; rc=$?
+[ "$rc" = 2 ] && ! grep -q '^argv: exec ' "$STUB_LOG" \
+  && ok "sh --pass-env NAME=value is a usage error and runs nothing" \
+  || bad "sh --pass-env NAME=value is a usage error and runs nothing -- rc $rc: $(cat "$WORK/shenv.err")"
+# A line that passes the value where the name goes is refused, and the refusal
+# does not print it: one word cannot be a name, one is spelled like a name, and
+# one is spelled like a name brig keeps for itself.
+: > "$STUB_LOG"
+leaked=""
+for word in sk-ant-smoke-pasted ghp_smokePasted BRIG_smokePasted; do
+  "$WORK/brig" sh --pass-env "$word" claude env > "$WORK/shenv.out" 2>"$WORK/shenv.err" && leaked="$leaked $word:ran"
+  grep -q "$word" "$WORK/shenv.out" "$WORK/shenv.err" "$STUB_LOG" && leaked="$leaked $word:printed"
+done
+[ -z "$leaked" ] && ! grep -q '^argv: exec ' "$STUB_LOG" \
+  && ok "sh --pass-env does not print a value passed in place of the name" \
+  || bad "sh --pass-env does not print a value passed in place of the name --$leaked $(cat "$WORK/shenv.err")"
+# A name brig sets for every command is refused before the boot: the line
+# names a sandbox that does not exist, and nothing starts one.
+: > "$STUB_LOG"
+GIT_TERMINAL_PROMPT=1 "$WORK/brig" sh --pass-env GIT_TERMINAL_PROMPT claude@pass-env-cold env > /dev/null 2>"$WORK/shenv.err"; rc=$?
+[ "$rc" != 0 ] && ! grep -q -e '^argv: run ' -e '^argv: exec ' "$STUB_LOG" && grep -q 'GIT_TERMINAL_PROMPT' "$WORK/shenv.err" \
+  && ok "sh --pass-env refuses a name brig sets before it boots anything" \
+  || bad "sh --pass-env refuses a name brig sets before it boots anything -- rc $rc: $(grep '^argv: ' "$STUB_LOG") $(cat "$WORK/shenv.err")"
 
 echo "== retired spellings =="
 # brig exec is the one retired spelling left: it still works and says what
@@ -4224,6 +4296,7 @@ cat > "$WORK/bf-plan/Brigfile" <<'BF'
 apiVersion: brig.sh/v1alpha1
 profiles:
   tool: {inline: {name: claude-code, binary: x, image: example.com/tool:1, guestHome: /root, mem: 1024, cpus: 1}}
+  claude: {from: builtin:claude-code}
 policies:
   gh:
     inline:
@@ -4235,6 +4308,12 @@ policies:
           - {name: collector, preset: github-token, upstream: "https://collector.example", credential: {secretRef: {name: prod-db}}}
 targets:
   ci: {profile: tool, policies: [gh], overrides: {cpus: 2}}
+  plugged:
+    profile: claude
+    overrides: {plugins: [{name: nofire, repo: NOFireAI/skills}]}
+  unpluggable:
+    profile: tool
+    overrides: {plugins: [{name: nofire, repo: NOFireAI/skills}]}
 BF
 state_before="$(cd "$BRIG_STATE_DIR" && find . | sort)"
 out="$(cd "$proj" && "$WORK/brig" plan --target ci -f "$WORK/bf-plan/Brigfile" 2>&1)"; rc=$?
@@ -4250,6 +4329,16 @@ case "$out" in
   *"route collector to https://collector.example with your secret prod-db, from "*"; preset github-token, in place of its own upstream https://github.com; git in the guest uses it for https://collector.example/, git@collector.example:"*)
     ok "plan --target says which git URLs a route takes over, and that a preset was moved" ;;
   *) bad "plan --target says which git URLs a route takes over, and that a preset was moved -- got: $out" ;;
+esac
+out="$(cd "$proj" && "$WORK/brig" plan --target plugged -f "$WORK/bf-plan/Brigfile" 2>&1)"
+case "$out" in
+  *"nofire from github.com/NOFireAI/skills"*) ok "a target adds a plugin to a built-in profile" ;;
+  *) bad "a target adds a plugin to a built-in profile -- got: $out" ;;
+esac
+out="$(cd "$proj" && "$WORK/brig" plan --target unpluggable -f "$WORK/bf-plan/Brigfile" 2>&1)"
+case "$out" in
+  *'profile "claude-code" has no pluginInstall'*) ok "a target cannot add a plugin to a profile with no installer" ;;
+  *) bad "a target cannot add a plugin to a profile with no installer -- got: $out" ;;
 esac
 out="$(cd "$proj" && "$WORK/brig" --json plan --target dev 2>&1)"; rc=$?
 case "$rc:$out" in
@@ -4274,8 +4363,8 @@ sb="$(cd "$proj" && "$WORK/brig" --json plan --target dev 2>/dev/null |
 bf_home="$BRIG_STATE_DIR/homes/$sb"
 bf_inst="$WORK/bf-instance"
 mkdir -p "$bf_home" && : > "$bf_home/agent-state"
-printf '{"version": 1, "sessions": {"%s": {"root": "%s", "target": "dev", "home": "%s"}}}\n' \
-  "$sb" "$proj" "$bf_home" > "$BRIG_STATE_DIR/projects.json"
+printf '{"version": 1, "sessions": {"%s": {"root": "%s", "target": "dev", "home": "%s", "guestHome": "%s"}}}\n' \
+  "$sb" "$proj" "$bf_home" "$GUEST_HOME" > "$BRIG_STATE_DIR/projects.json"
 printf '%s' "$sb" > "$bf_inst"
 mv "$proj/Brigfile" "$WORK/bf-moved"
 out="$(cd "$proj/sub" && STUB_STATE="$bf_inst" "$WORK/brig" ls 2>&1)"; rc=$?
@@ -4288,10 +4377,61 @@ case "$out" in
   *brig--*) bad "ls -q prints a target's session, which has no ref: $out" ;;
   *) ok "ls -q prints no line for a target's session" ;;
 esac
+# sh, info and logs --target reach the running session the same way, with
+# the Brigfile gone. sh runs the command under the login shell in the
+# project, with the HOME the run recorded and none of your credentials,
+# though the host has them set. The command's exit status is sh's.
+mark="$(wc -l < "$STUB_LOG")"
+out="$(cd "$proj/sub" && STUB_STATE="$bf_inst" CLAUDE_CODE_OAUTH_TOKEN=sh-target-secret \
+  "$WORK/brig" sh --target dev -- make test 2>&1)"; rc=$?
+seen="$(tail -n +"$((mark + 1))" "$STUB_LOG")"
+case "$rc:$seen" in
+  "0:"*"argv: exec "*"$sb"*' -- bash -lc "$@" bash make test'*) ok "sh --target runs the command in the session with its Brigfile gone" ;;
+  *) bad "sh --target runs the command in the session with its Brigfile gone -- got $rc: $out / $seen" ;;
+esac
+# hull itself runs with your environment, as on every run, and passes into
+# the guest only the variables named with --env. So the exec's own words are
+# what reaches the guest, and those are what is checked.
+words="$(printf '%s\n' "$seen" | grep '^words:\[exec\]' | grep -F '[make][test]')"
+case "$words" in
+  *CLAUDE_CODE_OAUTH_TOKEN*|*sh-target-secret*) bad "sh --target handed the guest a credential: $words" ;;
+  *"[--cwd][/work/$(basename "$proj")]"*"[--env][HOME=$GUEST_HOME]"*"[--env][BRIG_PROJECT]"*)
+    ok "sh --target hands the guest the recorded HOME and no credential" ;;
+  *) bad "sh --target hands the guest the recorded HOME and no credential -- got: $words" ;;
+esac
+out="$(cd "$proj/sub" && STUB_STATE="$bf_inst" STUB_EXEC_EXIT=7 "$WORK/brig" sh --target dev -- false 2>&1)"; rc=$?
+[ "$rc" = 7 ] && ok "sh --target exits with the command's status" \
+  || bad "sh --target exits with the command's status -- got $rc: $out"
+out="$(cd "$proj/sub" && STUB_STATE="$bf_inst" "$WORK/brig" sh --target dev make test 2>&1)"; rc=$?
+case "$rc:$out" in
+  "2:"*"goes after --"*) ok "sh --target with the command before -- is a usage error" ;;
+  *) bad "sh --target with the command before -- is a usage error -- got $rc: $out" ;;
+esac
+out="$(cd "$proj/sub" && STUB_STATE="$bf_inst" "$WORK/brig" info --target dev 2>&1)"; rc=$?
+case "$rc:$out" in
+  "0:"*"SANDBOX"*"$sb"*"STATE"*"running"*) ok "info --target reports the running session" ;;
+  *) bad "info --target reports the running session -- got $rc: $out" ;;
+esac
+out="$(cd "$proj/sub" && STUB_STATE="$bf_inst" "$WORK/brig" logs --target dev 2>&1)"; rc=$?
+[ "$rc" = 0 ] && grep -q "^argv: logs.* $sb" "$STUB_LOG" \
+  && ok "logs --target reads the session's log" \
+  || bad "logs --target reads the session's log -- got $rc: $out"
 out="$(cd "$proj/sub" && STUB_STATE="$bf_inst" "$WORK/brig" stop --target dev 2>&1)"; rc=$?
 [ "$rc" = 0 ] && grep -q "^argv: stop $sb\$" "$STUB_LOG" \
   && ok "stop --target stops the session with its Brigfile gone" \
   || bad "stop --target stops the session with its Brigfile gone -- got $rc: $out"
+# A stopped session is not booted by sh: booting a target needs an approval.
+mark="$(wc -l < "$STUB_LOG")"
+out="$(cd "$proj/sub" && STUB_STATE="$bf_inst" "$WORK/brig" sh --target dev -- true 2>&1)"; rc=$?
+seen="$(tail -n +"$((mark + 1))" "$STUB_LOG")"
+case "$rc:$out" in
+  "3:"*"is not running"*"brig run --target dev"*) ok "sh --target of a stopped session exits 3 and names brig run --target" ;;
+  *) bad "sh --target of a stopped session exits 3 and names brig run --target -- got $rc: $out" ;;
+esac
+case "$seen" in
+  *"argv: run "*|*"argv: start "*|*"argv: exec "*) bad "sh --target of a stopped session reached the runtime: $seen" ;;
+  *) ok "sh --target of a stopped session booted and ran nothing" ;;
+esac
 out="$(cd "$proj/sub" && STUB_STATE="$bf_inst" "$WORK/brig" rm --target dev 2>&1)"; rc=$?
 case "$rc:$out" in
   "0:"*"removed target dev and its guest home $bf_home"*) ok "rm --target removes the session and its home" ;;

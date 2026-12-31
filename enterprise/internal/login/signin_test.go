@@ -50,7 +50,7 @@ func TestAccessTokenSaysWhenTheStoredLoginHasExpired(t *testing.T) {
 				c.tok.URL = a.String()
 				m.items[a.String()] = c.tok
 			}
-			tok, v, timedOut, expired := AccessToken(a, KeyringWait)
+			tok, v, timedOut, expired, _ := AccessToken(a, KeyringWait)
 			if expired != c.wantExpired || timedOut || v != "" || (c.wantExpired && tok != "") {
 				t.Errorf("token %q, unaccepted %q, timedOut %v, expired %v; want expired %v and no token", tok, v, timedOut, expired, c.wantExpired)
 			}
@@ -60,7 +60,7 @@ func TestAccessTokenSaysWhenTheStoredLoginHasExpired(t *testing.T) {
 	clear(m.items)
 	b := parseDeployment(t, "https://b.example")
 	expiredLogin(m, b.String())
-	if _, _, _, expired := AccessToken(a, KeyringWait); expired {
+	if _, _, _, expired, _ := AccessToken(a, KeyringWait); expired {
 		t.Error("an expired login for b read as expired for a")
 	}
 }
@@ -121,7 +121,7 @@ func TestSignInReplacesAnExpiredLoginWithTheFlowBrigLoginPicks(t *testing.T) {
 			if len(issued) != 1 {
 				t.Fatalf("issued %d tokens", len(issued))
 			}
-			if got, _, _, expired := AccessToken(d, KeyringWait); got != issued[0] || expired {
+			if got, _, _, expired, _ := AccessToken(d, KeyringWait); got != issued[0] || expired {
 				t.Errorf("AccessToken = %q, expired %v; want the new token", got, expired)
 			}
 			if time.Until(m.items[s.URL].ExpiresAt) < 6*24*time.Hour {

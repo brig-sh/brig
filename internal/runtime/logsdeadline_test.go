@@ -16,7 +16,7 @@ func TestLogsStopsAtTheDeadline(t *testing.T) {
 	if err := os.WriteFile(bin, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for name, rt := range map[string]Runtime{"nerdctl": &nerdctl{bin: bin}, "hull": &hull{bin: bin}} {
+	for name, rt := range map[string]Runtime{"hull": &hull{bin: bin}, "hull on Linux": &hull{bin: bin, linux: true}} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 			defer cancel()

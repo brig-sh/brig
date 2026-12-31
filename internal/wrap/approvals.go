@@ -177,7 +177,7 @@ func (c *Config) admission() error {
 // a run that would be refused is nothing to approve. The error keeps its
 // class, so the exit status is the one the run would have.
 func (c *Config) Refusal() error {
-	if err := c.sessionRefusal(); err != nil {
+	if err := c.agentRefusal(); err != nil {
 		return err
 	}
 	if c.Runtime != nil {

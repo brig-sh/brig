@@ -45,6 +45,10 @@ type run struct {
 	n      int
 }
 
+// shortDrain is the drain limit for a run whose deployment never answers, so
+// that its end does not hold the test for the limit newRun sets.
+const shortDrain = 100 * time.Millisecond
+
 func newRun(t *testing.T) *run {
 	t.Helper()
 	f := newFake(t)
@@ -53,7 +57,10 @@ func newRun(t *testing.T) *run {
 	r := &run{t: t, f: f, clk: clk, dir: t.TempDir(), notice: &bytes.Buffer{}, sl: &sleeps{}}
 	p := beginParams(f, r.dir)
 	p.Now, p.Sleep, p.Notice = clk.Now, r.sl.sleep, r.notice
-	p.DrainTimeout = 100 * time.Millisecond
+	// Real time, not the clock above. It is long because a busy CI runner can
+	// take longer than 100ms over a drain that works, and the run then keeps
+	// its files. A test that waits the limit out sets shortDrain.
+	p.DrainTimeout = 10 * time.Second
 	s, err := Begin(context.Background(), p)
 	if err != nil || s == nil {
 		t.Fatalf("begin: %v %v", s, err)
@@ -909,6 +916,7 @@ func leftoverRun(t *testing.T) (*run, []byte) {
 	r.f.FailNextPuts(503, 503, 503)
 	r.f.FailNextCloses(503, 503, 503)
 	r.s.up.Sleep = blockUntilDone
+	r.s.p.DrainTimeout = shortDrain
 	spool := r.end()
 	r.f.ClearFailures() // the deployment is back
 	return r, spool
@@ -926,6 +934,7 @@ func TestRunEndingWithTheDeploymentUnreachablePrintsTheLeftoverLineOnce(t *testi
 	r.f.FailNextPuts(503, 503, 503)
 	r.f.FailNextCloses(503, 503, 503)
 	r.s.up.Sleep = blockUntilDone // every wait lasts until the drain bound ends it
+	r.s.p.DrainTimeout = shortDrain
 	start := time.Now()
 	r.end()
 	if el := time.Since(start); el > 3*time.Second {

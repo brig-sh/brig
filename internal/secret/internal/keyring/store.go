@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 )
@@ -98,6 +99,19 @@ type ContextStore interface {
 	WithContext(ctx context.Context) Store
 }
 
+// Checker is a Store that can prove it is usable with one cheap call that
+// reads no value, as every command would use it.
+//
+// Optional, like Annotator. Opening a remote store asks only for the
+// machine's identity, so a store whose every call the provider would refuse
+// opened cleanly and brig doctor passed it. brig doctor calls Check; no other
+// command does, so opening a store for one costs no extra request.
+type Checker interface {
+	Store
+	// Check makes the call and returns its error, or nil.
+	Check() error
+}
+
 // Config names the keychain service a store works in.
 type Config struct {
 	// Service is the namespace every item carries. It is a label, not an
@@ -106,12 +120,18 @@ type Config struct {
 	// Label is the label shown for every item in the keyring UI. Empty keeps
 	// the per-item label built from the secret's name.
 	Label string
+	// Segment sets this service's ids apart in a remote store, where there is
+	// no service attribute: an id is the configured prefix, `-`, the segment,
+	// `-`, then the name (see select.go). It is one of the Segment constants,
+	// so two services cannot share one. The system keyring ignores it.
+	Segment string
 }
 
-// Open returns the store for this host. The platform files supply open(),
-// which is the whole of the backend auto-detection: a host has one system
-// keyring, and brig uses it.
-func Open(c Config) (Store, error) { return open(c) }
+// Open returns the store for this host. BRIG_SECRET_STORE picks it, and
+// Select is the whole of that decision. Unset, it is the system keyring: the
+// platform files supply open(), which is the whole of the backend
+// auto-detection, because a host has one system keyring and brig uses it.
+func Open(c Config) (Store, error) { return Select(c, os.Getenv, open) }
 
 // JournalSuffix ends the name of a renewal journal: `<name>.journal` holds
 // the refresh of name that is in flight, so a refresh the provider answered

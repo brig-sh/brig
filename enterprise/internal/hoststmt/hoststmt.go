@@ -33,7 +33,11 @@
 // claimed. It still binds the batch to the key and orders the chain, so a
 // server can tell one host's stream from another's and refuse a gap or a
 // replay. A hardware or os-protected grade is a stronger claim about where the
-// key lives; the grade is the host's own word for it, recorded, not proven.
+// key lives; the grade is the host's own word for it, recorded, not proven. At
+// hardware, one half of the composite key, the ECDSA P-384 half, is held by
+// the machine's TPM and cannot be copied off it, so a copy of what the host
+// keeps on disk does not sign; the ML-DSA-87 half is software. The whole key is
+// not in hardware, and the grade does not say it is.
 package hoststmt
 
 import (

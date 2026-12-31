@@ -86,6 +86,11 @@ func (c Client) call(method, path string, body, out any) error {
 
 // callWithin is call with its own bound on the answer.
 func (c Client) callWithin(timeout time.Duration, method, path string, body, out any) error {
+	return c.callHeader(timeout, method, path, nil, body, out)
+}
+
+// callHeader is callWithin with headers of its own on the request.
+func (c Client) callHeader(timeout time.Duration, method, path string, header http.Header, body, out any) error {
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", c.Socket)
@@ -104,6 +109,9 @@ func (c Client) callWithin(timeout time.Duration, method, path string, body, out
 	req, err := http.NewRequest(method, "http://broker"+path, payload)
 	if err != nil {
 		return err
+	}
+	for k, v := range header {
+		req.Header[k] = v
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -131,6 +139,14 @@ func (c Client) callWithin(timeout time.Duration, method, path string, body, out
 			ref.Kind = RefusalCredential
 		case RefusalRevoked:
 			ref.Kind = RefusalRevoked
+		case RefusalStore:
+			ref.Kind = RefusalStore
+		case RefusalMCPSource:
+			ref.Kind = RefusalMCPSource
+		case RefusalRouteEnded:
+			ref.Kind = RefusalRouteEnded
+		case RefusalNoRoute:
+			ref.Kind = RefusalNoRoute
 		}
 		return ref
 	}
@@ -146,8 +162,11 @@ type RefusedError struct {
 	Status  int
 	Message string
 	// Kind is "credential" for a refusal the user fixes by fixing a
-	// credential on the host, such as an expired AWS login, and "revoked"
-	// for a sandbox whose broker access is revoked.
+	// credential on the host, such as an expired AWS login, "revoked" for a
+	// sandbox whose broker access is revoked, "mcp-source" for an MCP
+	// registration that may not keep the credential source the broker holds,
+	// "route-ended" for a mint for a route that has ended, and "no-route" for
+	// the end of a route the sandbox is not registered with.
 	Kind string
 }
 
@@ -162,6 +181,28 @@ const RefusalCredential = "credential"
 // RefusalRevoked is the RefusalHeader value of a registration refused
 // because the sandbox's broker access is revoked.
 const RefusalRevoked = "revoked"
+
+// RefusalStore is the RefusalHeader value of a registration refused because
+// it carried secret store settings that select another store than the
+// broker's (see SecretStoreMismatch). The message is that function's.
+const RefusalStore = "store"
+
+// RefusalMCPSource is the RefusalHeader value of an MCP registration refused
+// because it would keep a credential source that is not its own: it names a
+// supplied set for a server and carries no source, and the source the broker
+// holds for that server was registered for a server of the person's or for
+// another deployment. See MCPServer.Supplied.
+const RefusalMCPSource = "mcp-source"
+
+// RefusalRouteEnded is the RefusalHeader value of a mint refused because the
+// route reached its NotAfter or was ended by EndRoutes.
+const RefusalRouteEnded = "route-ended"
+
+// RefusalNoRoute is the RefusalHeader value of the 404 to EndRoutes for a
+// route that a registered sandbox does not have. The status alone does not say
+// it: a sandbox that is not registered gets a 404 too, and may register again
+// with the route.
+const RefusalNoRoute = "no-route"
 
 func (e *RefusedError) Error() string { return "the credential broker refused: " + e.Message }
 
@@ -200,6 +241,20 @@ func (c Client) Add(s Sandbox) (AddResponse, error) {
 	return out, err
 }
 
+// add is Add with header on the request: storeHeader, which the broker
+// refuses when its settings select another store than its own.
+func (c Client) add(s Sandbox, header http.Header) (AddResponse, error) {
+	var out AddResponse
+	err := c.callHeader(addTimeoutFor(s), http.MethodPost, "/sandboxes", header, s, &out)
+	return out, err
+}
+
+// storeHeader is the header that carries the secret store settings store,
+// all three of them, an unset one empty.
+func storeHeader(store map[string]string) http.Header {
+	return http.Header{http.CanonicalHeaderKey(SecretStoreHeader): {EncodeSecretStore(store)}}
+}
+
 // RemoveSandbox stops serving the sandbox id. Its tokens are refused from
 // the next request on.
 func (c Client) RemoveSandbox(id string) (RemoveResponse, error) {
@@ -213,6 +268,16 @@ func (c Client) RemoveSandbox(id string) (RemoveResponse, error) {
 func (c Client) Revoke(id string, r RevokeRequest) (RevokeResponse, error) {
 	var out RevokeResponse
 	err := c.call(http.MethodPost, "/sandboxes/"+id+"/revoke", r, &out)
+	return out, err
+}
+
+// EndRoutes ends the named routes of the registered sandbox id now. Its other
+// routes and their tokens keep working. A route that is not registered, or
+// that has no NotAfter, is an error, and then none is ended. A broker without
+// the call answers 404.
+func (c Client) EndRoutes(id string, r EndRoutesRequest) (EndRoutesResponse, error) {
+	var out EndRoutesResponse
+	err := c.call(http.MethodPost, "/sandboxes/"+id+"/routes/end", r, &out)
 	return out, err
 }
 
@@ -299,8 +364,13 @@ func (c Client) Mint(r MintRequest) (string, error) {
 // bare 404 that names no cause. That refusal is returned with the cause and
 // the fix, still wrapping the broker's answer.
 func (c Client) AddMCP(s MCPSandbox) (AddResponse, error) {
+	return c.addMCP(s, nil)
+}
+
+// addMCP is AddMCP with header on the request, as add.
+func (c Client) addMCP(s MCPSandbox, header http.Header) (AddResponse, error) {
 	var out AddResponse
-	err := c.call(http.MethodPost, "/mcp/sandboxes", s, &out)
+	err := c.callHeader(callTimeout, http.MethodPost, "/mcp/sandboxes", header, s, &out)
 	var ref *RefusedError
 	if errors.As(err, &ref) && ref.Status == http.StatusNotFound && ref.Message == unroutedMessage {
 		return out, fmt.Errorf("the credential broker running now does not serve MCP servers, since an older brig "+
@@ -319,6 +389,53 @@ func (c Client) MintMCP(r MCPMintRequest) (string, error) {
 		return "", errors.New("the credential broker minted an empty mcp token")
 	}
 	return out.Token, nil
+}
+
+// GrantRoute places g as the credential of route of the registered sandbox
+// id, in the broker's memory alone. The route's policy must set
+// credential.grant: required. A grant already placed for the route is
+// replaced in one step.
+func (c Client) GrantRoute(id, route string, g GrantRequest) (GrantResponse, error) {
+	return c.grant("/sandboxes/", id, route, g)
+}
+
+// GrantMCP places g as the credential of the MCP server of the sandbox id,
+// as GrantRoute does for a route.
+func (c Client) GrantMCP(id, server string, g GrantRequest) (GrantResponse, error) {
+	return c.grant("/mcp/sandboxes/", id, server, g)
+}
+
+// grant sends one grant. The sandbox, the target and the grant id are
+// checked here as the broker checks them, so the request names no other
+// path and a mistake is refused before the value leaves this process.
+func (c Client) grant(prefix, id, target string, g GrantRequest) (GrantResponse, error) {
+	var out GrantResponse
+	if err := validID(id); err != nil {
+		return out, err
+	}
+	if target == "" || strings.ContainsAny(target, "/?#%") {
+		return out, fmt.Errorf("the target %q of a grant is not one route or mcp server name", target)
+	}
+	if err := ValidGrantID(g.GrantID); err != nil {
+		return out, err
+	}
+	err := c.call(http.MethodPut, prefix+id+"/grants/"+target, g, &out)
+	return out, err
+}
+
+// Ungrant revokes the grant grantID of the sandbox id, whichever target it
+// was placed for. The broker answers once the requests that used it have
+// ended and its upstream connections are closed.
+func (c Client) Ungrant(id, grantID string) (UngrantResponse, error) {
+	var out UngrantResponse
+	if err := validID(id); err != nil {
+		return out, err
+	}
+	if err := ValidGrantID(grantID); err != nil {
+		return out, err
+	}
+	err := c.call(http.MethodDelete, "/sandboxes/"+id+"/grants/"+grantID, nil, &out)
+	return out, err
 }
 
 // Status asks the broker what it serves.

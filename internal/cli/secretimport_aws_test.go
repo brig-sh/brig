@@ -862,3 +862,48 @@ func TestImportScopePolicyNeedsAWSSource(t *testing.T) {
 		t.Errorf("stored %v", store.items)
 	}
 }
+
+// fromCommandThatLeavesAMark is a --from-command whose running is visible: it
+// creates marker before it prints a value. A refused line must not get as far
+// as running the user's command, and the marker is how a test tells.
+func fromCommandThatLeavesAMark(t *testing.T) (command, marker string) {
+	t.Helper()
+	marker = filepath.Join(t.TempDir(), "ran")
+	return "touch '" + marker + "'; printf %s from-the-command", marker
+}
+
+// --from-command stores what the command prints and builds no pointer, so an
+// aws flag beside it would be dropped without a word -- on a secret that does
+// have an aws source, where checkCloudFlags is satisfied. --policy-arns is the
+// one that costs most: the user believes the session is narrowed. Each flag is
+// refused by name, nothing is stored, and neither the command nor aws runs.
+func TestImportAWSFlagsRefuseFromCommand(t *testing.T) {
+	awsProfiles(t)
+	store := newAnnotating(t)
+	useHost(t, nil)
+	log := fakeAWS(t, "eu-west-1")
+	command, marker := fromCommandThatLeavesAMark(t)
+	for flag, value := range map[string]string{
+		"--aws-profile":      "dev",
+		"--role-arn":         roleARN,
+		"--source-identity":  "me",
+		"--session-duration": "30m",
+		"--policy-arns":      "arn:aws:iam::aws:policy/ReadOnlyAccess",
+		"--scope-policy":     scopeFile(t, scopeDoc),
+	} {
+		err := importSecrets(&bytes.Buffer{}, []string{"devbox", "aws-creds", "--from-command", command, flag, value})
+		want := flag + " does not combine with --from-command"
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %q", flag, err, want)
+		}
+	}
+	if len(store.items) != 0 || len(store.calls) != 0 {
+		t.Errorf("stored %v (calls %v)", store.items, store.calls)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("the command ran for a refused import (stat: %v)", err)
+	}
+	if got := calls(t, log); got != "" {
+		t.Errorf("aws ran for a refused import: %q", got)
+	}
+}

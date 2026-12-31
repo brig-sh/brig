@@ -68,6 +68,11 @@ func (c *Config) digest(withPolicies bool) string {
 	// Without its prose, and with the image and the size covered below as
 	// resolved. See digestProfile.
 	p := digestProfile(c.Profile)
+	// Plugins are installed by an exec once the sandbox is up, so they are
+	// not part of what boots. Kept, a changed ref would be refused as a
+	// sandbox booted with another configuration, before it is asked about.
+	// The approval covers them.
+	p.Plugins, p.PluginInstall = nil, ""
 	policies := c.policyDocs
 	if !withPolicies {
 		// A build with a PolicySource binds each run to what the source
@@ -137,6 +142,11 @@ func (c *Config) ProjectSession() (ProjectSession, bool) {
 		Home:         c.Workspace,
 		ConfigDigest: c.ConfigDigest(),
 		Brigfile:     c.target.Brigfile,
+		GuestHome:    c.Profile.GuestHome,
+		Profile:      c.Profile.Name,
+		// Named here: the verbs that rebuild the session read no
+		// Brigfile.
+		ProjectDir: c.target.ProjectDir,
 	}, true
 }
 
@@ -157,6 +167,9 @@ func (c *Config) Recreate() error {
 	if _, ok := LookupProject(c.VMName); !ok {
 		return fmt.Errorf("brig has no record of the session of %s, so a recreate would leave its "+
 			"guest home to be deleted as an orphan", c.VMName)
+	}
+	if err := PausedRefusal(c.Runtime, c.VMName); err != nil {
+		return err
 	}
 	c.forgetRoutes()
 	_ = c.Runtime.Stop(c.VMName)

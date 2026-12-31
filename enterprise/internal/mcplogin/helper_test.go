@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -67,11 +68,22 @@ func signedIn(t *testing.T, o fakeas.Options) *deployment {
 func stored(t *testing.T, url, token, unaccepted string, timedOut, expired bool) {
 	t.Helper()
 	old := accessToken
-	accessToken = func(d nofireauth.Deployment, _ time.Duration) (string, string, bool, bool) {
+	accessToken = func(d nofireauth.Deployment, _ time.Duration) (string, string, bool, bool, error) {
 		if d.String() != url {
-			return "", "", false, false
+			return "", "", false, false, nil
 		}
-		return token, unaccepted, timedOut, expired
+		return token, unaccepted, timedOut, expired, nil
+	}
+	t.Cleanup(func() { accessToken = old })
+}
+
+// storeFails makes the login seam answer as login.AccessToken does for a
+// login store that fails, such as a remote one that answered 403.
+func storeFails(t *testing.T, err error) {
+	t.Helper()
+	old := accessToken
+	accessToken = func(nofireauth.Deployment, time.Duration) (string, string, bool, bool, error) {
+		return "", "", false, false, err
 	}
 	t.Cleanup(func() { accessToken = old })
 }
@@ -141,6 +153,26 @@ func TestHelperNoLoginSignIn(t *testing.T) {
 				t.Errorf("the deployment was asked %q", got)
 			}
 		})
+	}
+}
+
+// A login store that fails is not a missing login. brig login reads and
+// writes the same store and would fail the same way, so the helper reports the
+// store's failure and does not answer with the sign-in line, and the
+// deployment is not asked.
+func TestHelperReportsAFailingLoginStore(t *testing.T) {
+	d := signedIn(t, fakeas.Options{MCPResource: mcpResource})
+	before := len(d.s.Requests())
+	storeFails(t, errors.New("Secret Manager answered 403 PERMISSION_DENIED"))
+	out, err := helper(t, d.url, mcpResource)
+	if err == nil || !strings.Contains(err.Error(), "secret store") || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("out %q, err %v, want the store's failure", out, err)
+	}
+	if out != "" || strings.Contains(err.Error(), "brig login") {
+		t.Errorf("out %q, err %v; want no answer and no brig login", out, err)
+	}
+	if got := d.s.Requests()[before:]; len(got) != 0 {
+		t.Errorf("the deployment was asked %q", got)
 	}
 }
 
@@ -246,9 +278,9 @@ func TestHelperDeploymentMismatch(t *testing.T) {
 	d := signedIn(t, fakeas.Options{MCPResource: mcpResource})
 	asked := false
 	old := accessToken
-	accessToken = func(nofireauth.Deployment, time.Duration) (string, string, bool, bool) {
+	accessToken = func(nofireauth.Deployment, time.Duration) (string, string, bool, bool, error) {
 		asked = true
-		return d.login, "", false, false
+		return d.login, "", false, false, nil
 	}
 	t.Cleanup(func() { accessToken = old })
 	before := len(d.s.Requests())

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -47,7 +46,7 @@ func journal(t *testing.T, stateDir, sandbox, deployment string) {
 func journalBoot(t *testing.T, stateDir, sandbox, deployment, bootedAt string) {
 	t.Helper()
 	e := hostlease.JournalEntry{V: 1, StartedAt: testNow.Format("2006-01-02T15:04:05Z"), Sandbox: sandbox,
-		Deployment: deployment, BootedAt: bootedAt, LeaseState: "current"}
+		Deployment: deployment, BootedAt: bootedAt, LeaseState: "current", PolicyScope: relaxScope}
 	if err := hostlease.AppendJournal(stateDir, e); err != nil {
 		t.Fatal(err)
 	}
@@ -143,6 +142,30 @@ func TestRegistryHoldsOnlyThisDeploymentsLiveSandboxes(t *testing.T) {
 	got := v.Running()
 	if len(got) != 2 || got["brig-a"] != "brig-a" || got["brig-booting"] != "brig-booting" {
 		t.Fatalf("running = %v, want brig-a and brig-booting: not another deployment's, a removed or a stopped one", got)
+	}
+}
+
+// RunningScopes names the policy scope each live sandbox booted under, from
+// the journal line that bound its boot. A line of a run that attached binds
+// nothing and leaves it, and a boot under no lease policy has none.
+func TestRunningScopesIsThePolicyEachBootRanUnder(t *testing.T) {
+	dir := t.TempDir()
+	journal(t, dir, "brig-a", testDeployment)
+	e := hostlease.JournalEntry{V: 1, StartedAt: testNow.Format(time.RFC3339), Sandbox: "brig-b",
+		Deployment: testDeployment, BootedAt: hostlease.FormatBootedAt(testBoot), LeaseState: "none"}
+	if err := hostlease.AppendJournal(dir, e); err != nil {
+		t.Fatal(err)
+	}
+	e.BootedAt, e.PolicyScope = "", "policy:other"
+	if err := hostlease.AppendJournal(dir, e); err != nil {
+		t.Fatal(err)
+	}
+	rt := &fakeRuntime{list: []string{"brig-a running", "brig-b running"}}
+	v := newSandboxView(dir, testDeployment, rt, bootsListed(rt))
+	v.refresh()
+	got := v.RunningScopes()
+	if len(got) != 2 || got["brig-a"] != relaxScope || got["brig-b"] != "" {
+		t.Errorf("scopes = %v, want brig-a under %s and brig-b under none", got, relaxScope)
 	}
 }
 
@@ -378,10 +401,10 @@ type kindedRuntime struct {
 func (k kindedRuntime) Kind() string { return k.kind }
 
 // A sandbox is reported under the runtime the agent lists it with, whatever
-// the platform: hull on a Linux host that carries it was reported as nerdctl,
-// and nerdctl on a Mac as hull. With no runtime the platform's default stands.
+// the platform. With no runtime it is reported under hull, the one runtime
+// brig drives, on Linux as on a Mac.
 func TestSandboxesAreReportedUnderTheRuntimeThatListsThem(t *testing.T) {
-	for _, kind := range []string{"hull", "nerdctl", "docker"} {
+	for _, kind := range []string{"hull"} {
 		dir := t.TempDir()
 		journal(t, dir, "brig-a", testDeployment)
 		rt := kindedRuntime{&fakeRuntime{list: []string{"brig-a running"}}, kind}
@@ -392,11 +415,7 @@ func TestSandboxesAreReportedUnderTheRuntimeThatListsThem(t *testing.T) {
 			t.Errorf("%s: snapshot = %+v (%t), want brig-a under %s", kind, got, ok, kind)
 		}
 	}
-	want := "nerdctl"
-	if runtime.GOOS == "darwin" {
-		want = "hull"
-	}
-	if got := runtimeName(nil); got != want {
+	if got, want := runtimeName(nil), "hull"; got != want {
 		t.Errorf("with no runtime the sandboxes are reported under %q, want %q", got, want)
 	}
 }
@@ -509,5 +528,25 @@ func TestAnAttachLineDoesNotChangeTheBoundRef(t *testing.T) {
 	v.refresh()
 	if sb := snapshotOf(t, v); sb.Ref != "claude-code@first" {
 		t.Fatalf("ref = %q, want claude-code@first: an attach line with no booted_at keeps the bound ref", sb.Ref)
+	}
+}
+
+// RunningRelaxations is each live sandbox whose boot line names a
+// relaxation, with that boot. A sandbox whose line names none is left out.
+func TestRunningRelaxationsIsWhatEachBootLineNames(t *testing.T) {
+	dir := t.TempDir()
+	journal(t, dir, "brig-a", testDeployment)
+	e := hostlease.JournalEntry{V: 1, StartedAt: testNow.Format(time.RFC3339), Sandbox: "brig-b",
+		Deployment: testDeployment, BootedAt: hostlease.FormatBootedAt(testBoot), LeaseState: "current",
+		PolicyScope: relaxScope, RelaxationID: relaxID}
+	if err := hostlease.AppendJournal(dir, e); err != nil {
+		t.Fatal(err)
+	}
+	rt := &fakeRuntime{list: []string{"brig-a running", "brig-b running"}}
+	v := newSandboxView(dir, testDeployment, rt, bootsListed(rt))
+	v.refresh()
+	got := v.RunningRelaxations()
+	if len(got) != 1 || got["brig-b"].ID != relaxID || !got["brig-b"].Boot.Equal(testBoot) {
+		t.Errorf("relaxations = %v, want brig-b's %s only", got, relaxID)
 	}
 }

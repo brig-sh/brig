@@ -66,7 +66,7 @@
           "pattern": "^https://[^?@#]+$"
         },
         "credential": {
-          "description": "The secret that inject sends upstream. It is never delivered to the guest. A preset server needs one unless the build supplies its credential.",
+          "description": "The secret that inject sends upstream, as secretRef, or grant: required for a credential that is placed with the broker at run time and names no secret. Neither is delivered to the guest. A preset server needs one unless the build supplies its credential.",
           "type": "object"
         },
         "inject": {

@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -184,7 +185,27 @@ func Marker(dir string) (string, error) {
 // however long it has been running, so the whole of it goes through one
 // [workspaceRoot] rather than through paths joined onto c.Workspace. See
 // rootio.go for what that buys.
+//
+// It refuses a guest home that holds a cloud identity, as a boot does. See
+// prepareWorkspace for the run that attaches to a sandbox already up.
 func (c *Config) PrepareWorkspace() error {
+	return c.prepareWorkspace(nil)
+}
+
+// prepareWorkspace is PrepareWorkspace, except that a guest home that holds
+// a cloud identity is let through when attachable says the run may attach to
+// the sandbox up on it. The checks are about what a new guest's SDK reads at
+// boot, and an identity that appeared in the home after the boot passed them
+// is one the guest wrote itself, with `aws configure` or `gcloud auth login`,
+// not one the host handed it. Refusing it here refused every later sh and
+// exec on the sandbox. A recreate of that sandbox is a boot, and
+// EnsureRunning refuses it there. See attachableHome for when the run may
+// attach.
+//
+// attachable is asked only for a home the checks refuse, so a run on any
+// other home asks the runtime nothing before the place it always has. An
+// error is taken as no: the home is refused, as it would be at a boot.
+func (c *Config) prepareWorkspace(attachable func() (bool, error)) error {
 	if strings.ContainsAny(c.Workspace, " \t") {
 		return fmt.Errorf("workspace path must not contain spaces: %s", c.Workspace)
 	}
@@ -194,12 +215,16 @@ func (c *Config) PrepareWorkspace() error {
 	}
 	defer func() { _ = r.Close() }()
 
-	// Before anything is seeded, so a refused run writes nothing.
-	if err := c.awsWorkspaceRefusal(r); err != nil {
-		return err
-	}
-	if err := c.gcpWorkspaceRefusal(r); err != nil {
-		return err
+	// Before anything is seeded, so a refused run writes nothing. The one
+	// home let through is the one the running sandbox booted on, which its
+	// own runs have been writing all along.
+	if err := c.workspaceRefusal(r); err != nil {
+		if attachable == nil {
+			return err
+		}
+		if ok, askErr := attachable(); askErr != nil || !ok {
+			return err
+		}
 	}
 	if err := c.seedHostConfig(r); err != nil {
 		return err
@@ -219,6 +244,82 @@ func (c *Config) PrepareWorkspace() error {
 		return err
 	}
 	return r.writeIfChanged(markerFile, marker+"\n", 0o644)
+}
+
+// workspaceRefusal refuses a boot whose guest home holds an AWS or gcloud
+// identity file that a route of this run would lose to. See
+// awsWorkspaceRefusal and gcpWorkspaceRefusal.
+func (c *Config) workspaceRefusal(r *workspaceRoot) error {
+	if err := c.awsWorkspaceRefusal(r); err != nil {
+		return err
+	}
+	return c.gcpWorkspaceRefusal(r)
+}
+
+// homeChecks names the checks of workspaceRefusal that apply to this run:
+// "aws" with a route that vends, "gcp" with a gcp route. The boot record
+// keeps them, so a later run can tell whether the home passed them at boot.
+func (c *Config) homeChecks() []string {
+	var checks []string
+	if c.vends() {
+		checks = append(checks, "aws")
+	}
+	if c.gcpRoute() {
+		checks = append(checks, "gcp")
+	}
+	return checks
+}
+
+// attachableHome reports whether this run may attach to a sandbox that is
+// up despite an identity in its guest home. It holds only when all three
+// hold:
+//
+//   - the sandbox is running;
+//   - this run's home is the one the sandbox booted on. Its name does not
+//     depend on the home, so a run that names another one, such as --home ~,
+//     finds it up all the same. That home has passed no check, and a refused
+//     run writes nothing to it;
+//   - the boot passed every check this run makes. A policy attached since the
+//     boot, such as a gcp route that adds no egress rule and so recreates
+//     nothing, brings a check the home never passed, and an identity there may
+//     be one the host left before the boot. A sandbox an older release booted
+//     has no record of its checks, and is refused the same way.
+//
+// The home and the checks are what brig recorded at boot (rememberSession
+// and recordBoot), in brig's state directory, which the guest cannot reach.
+func (c *Config) attachableHome() (bool, error) {
+	// A paused sandbox reads as running, and is not one to attach to.
+	if err := PausedRefusal(c.Runtime, c.VMName); err != nil {
+		return false, err
+	}
+	running, err := c.Runtime.Running(c.VMName)
+	if err != nil || !running {
+		return false, err
+	}
+	home, _ := rememberedWorkspace(c.sessionRef(), c.VMName)
+	if home == "" || filepath.Clean(home) != filepath.Clean(c.Workspace) {
+		return false, nil
+	}
+	booted := BootRecords()[c.VMName].HomeChecks
+	for _, check := range c.homeChecks() {
+		if !slices.Contains(booted, check) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// bootRefusal is workspaceRefusal through a root of its own, for the moment
+// EnsureRunning knows it boots. prepareWorkspace let a home with an identity
+// through for a sandbox that was up, which the run may recreate, or which may
+// have stopped by the time the run decides to boot.
+func (c *Config) bootRefusal() error {
+	r, err := c.openWorkspace()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = r.Close() }()
+	return c.workspaceRefusal(r)
 }
 
 // seedOnboarding makes a fresh workspace usable without an interactive login,
@@ -410,6 +511,12 @@ func TrustKey(cwd, workspace, guestHome string) string {
 // path whether or not it is a git repository. Routed through TrustKey anyway,
 // so one function decides what a trust key is.
 func (c *Config) trustKey() string {
+	// The agent starts in /work, which brig made empty for it. What the
+	// agent later clones there is its own doing; profiles.md says to clone
+	// below /work so a clone's agent settings are not loaded at start.
+	if c.ProjectOnGuest {
+		return guestProjectRoot
+	}
 	if c.Project != "" {
 		return TrustKey(c.Project, c.Project, c.GuestProject)
 	}

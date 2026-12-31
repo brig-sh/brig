@@ -3,7 +3,9 @@
 Brig v0.5.0 removed the retired spellings, with two exceptions. `brig exec`
 stays until `brig sh` can pipe the output of a command, and its notice says
 that instead of a release. v0.7.0 removed the flat form of a
-[policy document](#policy-documents). `brig run` is never removed.
+[policy document](#policy-documents). v0.8.0 removed the
+[nerdctl runtime](#the-nerdctl-runtime), and no release before it printed a
+notice. `brig run` is never removed.
 [Stability](stability.md#retired-spellings) has the rule.
 
 Brig refuses a removed command or subcommand as a usage error, with exit code
@@ -21,7 +23,7 @@ To find removed spellings in a script, run
 [`script/check-retired-spellings.sh`](../script/check-retired-spellings.sh)
 over it.
 
-Four changes are not spellings:
+Five changes are not spellings:
 
 - A word on the `brig run` line
   [changed meaning](#one-word-whose-meaning-changed), and Brig prints no
@@ -31,6 +33,8 @@ Four changes are not spellings:
   typed as one quoted word does not run. See
   [A quoted script on `brig sh`](#a-quoted-script-on-brig-sh).
 - The [boot bundle moved](#boot-assets) to another repository.
+- Brig drives hull alone. [The nerdctl runtime](#the-nerdctl-runtime) says
+  what to do before and after that upgrade.
 
 ## Verbs
 
@@ -67,9 +71,14 @@ brig: `brig exec` is now `brig sh`
 
 When stderr is not a terminal, both lines start with `brig:`.
 
-`brig exec` runs its command without a guest pty, and `brig sh` does not yet
-([#335](https://github.com/brig-sh/brig/issues/335)). Until it does, use
-`brig exec` to pipe the output of a command cleanly.
+`brig sh <ref> <cmd>` pipes the output of a command cleanly. `brig exec`
+reads `--tty` and `--no-tty` too. See [A command on `brig sh` without a terminal](#a-command-on-brig-sh-without-a-terminal).
+Two differences remain:
+
+- `sh` runs the command under a login shell, and `exec` does not.
+- `exec` decides the guest terminal on stdin alone. Typed at a terminal with
+  stdout redirected, `brig exec` still gives the command a guest terminal, and
+  `brig sh` does not.
 
 ## Subverbs
 
@@ -204,16 +213,8 @@ A first word that starts with `-` is a command name, and the line exits 127
 when no such command exists. The exception is `-c`, alone or combined as in
 `-ec`. It runs the next word as a script.
 
-Two differences from `brig exec` remain. `sh` runs the command under a login
-shell, and `exec` does not. `sh` always asks for a terminal in the guest, and
-`exec` asks for one only when Brig's own stdin is a terminal. As a result,
-output piped or redirected from `sh` depends on the runtime:
-
-| Runtime | Effect |
-| --- | --- |
-| hull | the output comes through that terminal: lines end in CRLF, and stderr is mixed into stdout |
-| docker | refuses the terminal when Brig's stdin is not a terminal. The command then does not run |
-| nerdctl | refuses the terminal when none of Brig's stdin, stdout and stderr is a terminal. The command then does not run |
+One difference from `brig exec` remains. `sh` runs the command under a login
+shell, and `exec` does not.
 
 <details><summary>Login profiles that change the command</summary>
 
@@ -230,6 +231,50 @@ Move the `shift` or `set --` into a function, where bash scopes it to the
 call. See [Guest image](guest-image.md).
 
 </details>
+
+## A command on `brig sh` without a terminal
+
+`brig sh <ref> <command...>` runs the command on a guest terminal only when
+Brig's stdin and stdout are both terminals. Older releases always used a
+guest terminal. On hull, that terminal changed the output on its way out:
+each line ended in CRLF, and stderr arrived on stdout.
+
+| Line | Guest terminal |
+| --- | --- |
+| `brig sh claude vim f`, typed at a terminal | yes |
+| `brig sh claude cat f > out` | no |
+| `brig sh claude ls \| less` | no |
+| `echo data \| brig sh claude wc -c` | no |
+| `brig sh claude`, with no command, typed at a terminal | yes |
+| `brig sh claude < script.sh`, with no command | no |
+
+Without a guest terminal, stdout and stderr stay separate, the bytes arrive
+unchanged, and the command sees the end of its stdin when Brig's stdin
+closes. A script that removed `\r` from the output of `brig sh`, or that
+separated stderr from stdout itself, no longer needs to.
+
+A run of a `kind: shell` profile such as `ubuntu` follows the same rule, and
+so does `--json` on each.
+
+`--tty` asks for a guest terminal whatever Brig is attached to. `--no-tty`
+runs the command without one. Both stand between the verb and the ref.
+
+`--tty` through a pipe runs the command, and its output comes through that
+guest terminal: lines end in CRLF, and stderr arrives on stdout.
+
+## An agent run through a pipe
+
+An agent run follows the same rule as a command on `brig sh`. Older releases
+checked stdin only, so `brig run claude -p 'x' > out` wrote CRLF line endings
+on hull.
+
+A line that pipes the output of an interactive agent now runs it without a
+guest terminal. Add `--tty` to keep the terminal:
+
+```bash
+brig run claude 2>&1 | tee log          # no guest terminal
+brig run --tty claude 2>&1 | tee log    # the terminal session, as before
+```
 
 ## Profile names
 
@@ -447,12 +492,18 @@ routes:
 | --- | --- | --- |
 | 0.2.0 | `BRIG_CREDENTIALS_CMD` | declare the credential under `secrets:`, then run `brig secret import <agent> <name> --from-command '<command>'` |
 | 0.5.0 | `BRIG_TEMPLATE_DIR` | `BRIG_PROFILE_DIR` |
+| 0.8.0 | `BRIG_RUNTIME=nerdctl` | unset `BRIG_RUNTIME`, or set it to `hull`. See [The nerdctl runtime](#the-nerdctl-runtime) |
+| 0.8.0 | `BRIG_RUNTIME=docker` | unset `BRIG_RUNTIME`, or set it to `hull` |
+| 0.8.0 | `BRIG_CONTAINERD_RUNTIME` | unset it. `io.containerd.urunc.v2` is still accepted. hull boots every sandbox through `io.containerd.urunc.v2` |
 
 Brig refuses to start while `BRIG_TEMPLATE_DIR` is set and
 `BRIG_PROFILE_DIR` is not, rather than read the built-in profiles in place of
 the directory it named. Set `BRIG_PROFILE_DIR` to the same directory. Beside
 `BRIG_PROFILE_DIR`, which always won, it is ignored. Brig refuses a run that
-still sets `BRIG_CREDENTIALS_CMD`.
+still sets `BRIG_CREDENTIALS_CMD`. While `BRIG_RUNTIME` names `nerdctl` or
+`docker`, it refuses every verb that needs a runtime. While
+`BRIG_CONTAINERD_RUNTIME` names a shim other than `io.containerd.urunc.v2`, it
+refuses every verb.
 
 ## Boot assets
 
@@ -471,6 +522,165 @@ The boot bundle moved from `ghcr.io/nofireai/hull-assets` to
   `brew upgrade --cask hull` for a hull Homebrew installed. See
   [hull is older than this Brig needs](troubleshooting.md#hull-is-older-than-this-brig-needs).
   `hull assets show` names the repository a hull boots.
+
+## The nerdctl runtime
+
+v0.8.0 removed the nerdctl runtime, and docker with it. Brig drives hull on
+macOS and on Linux. On Linux, hull boots each sandbox through containerd and
+the urunc shim `io.containerd.urunc.v2`. With one runtime everywhere, the
+network and run paths are written, tested and documented once. No release
+before v0.8.0 printed a notice of this removal. See
+[Stability](stability.md#retired-spellings).
+
+### Before you upgrade
+
+Do these steps with the Brig that you have now, which still drives nerdctl.
+
+1. List the sandboxes that nerdctl booted:
+
+   ```bash
+   BRIG_RUNTIME=nerdctl brig ls
+   ```
+
+   On a host with no nerdctl on `PATH`, that Brig took docker, and the same
+   command lists the sandboxes of docker.
+
+2. Remove each one:
+
+   ```bash
+   BRIG_RUNTIME=nerdctl brig rm <ref>
+   ```
+
+   `brig rm` removes the container with its network and, for a sandbox under
+   an egress policy, its nftables table and resolver. After the upgrade,
+   nothing removes them for you.
+
+3. Unset `BRIG_RUNTIME` if it says `nerdctl`, and unset
+   `BRIG_CONTAINERD_RUNTIME`. Take both out of your shell profile.
+
+4. Upgrade, and install the current runtime bundle with Brig. Run
+   `install.sh` again, as [Linux](install.md#linux) describes. Runtime
+   bundles up to v0.1.0-rc23 set `BRIG_RUNTIME=nerdctl` from their launcher,
+   so under one of them v0.8.0 refuses to run even when you set nothing.
+
+### After the upgrade
+
+v0.8.0 refuses `BRIG_RUNTIME=nerdctl` on every verb that needs a runtime,
+`brig ls` included, with exit code 4:
+
+```
+brig: runtime unavailable: BRIG_RUNTIME=nerdctl was removed in v0.8.0, and brig drives hull alone. Unset BRIG_RUNTIME. If you did not set it, your runtime bundle did: install the current one (https://github.com/brig-sh/brig/blob/main/docs/install.md#linux)
+```
+
+`BRIG_RUNTIME=docker` is refused as an unknown value:
+`unknown BRIG_RUNTIME "docker" (want hull)`. A `BRIG_CONTAINERD_RUNTIME` that
+names a shim other than `io.containerd.urunc.v2` is refused too, on every verb
+and with exit code 4:
+
+```
+brig: runtime unavailable: BRIG_CONTAINERD_RUNTIME was removed in v0.8.0 with the nerdctl runtime: hull boots every sandbox through io.containerd.urunc.v2. Unset it
+```
+
+If you upgraded before you removed your nerdctl sandboxes, `brig ls` still
+lists each session, as `on nerdctl` in place of its state. In
+`brig --json ls`, its `state` is `other-runtime` and its `recordedRuntime` is
+`nerdctl`. A session that docker booted reads `docker` in the same places.
+hull cannot reach that sandbox, and Brig does not boot a second one on the
+same guest home, so there is nothing to reattach to. A run, `brig sh`,
+`brig stop` and `brig rm <ref>` of the session are refused with exit code 1.
+`brig plan` prints the same refusal and exits 0, as it does for every run that
+would be refused:
+
+```
+brig: the sandbox brig-ubuntu-x1 was booted on nerdctl, which brig no longer drives. If it still runs, remove it with nerdctl itself first. Then `brig rm <ref> --forget` forgets the session. It touches no sandbox, but the next run of the ref deletes a guest home that brig created
+```
+
+To clear the session, forget it:
+
+```bash
+brig rm <ref> --forget
+```
+
+`--forget` works under hull, on a host with no runtime at all, and for a
+session whose profile you deleted. It keeps the guest home. For a guest home
+that Brig created for that session alone, the next run of the ref deletes it.
+If the nerdctl sandbox still runs on that home, the run deletes it underneath
+the sandbox, so remove the sandbox first.
+
+### What `--forget` leaves on the host
+
+`--forget` touches no sandbox, and Brig no longer cleans up after nerdctl.
+These stay until you remove them:
+
+- The container. Its name is the `SANDBOX` column of `brig ls`, such as
+  `brig-ubuntu-x1`.
+- Its network, under the same name, for a sandbox that had a network of its
+  own.
+- For a sandbox under an egress policy, or one that reached
+  `brig.internal`: an nftables table `inet brig_egress_<name>`, where
+  `<name>` is the sandbox name without `brig-`, and a resolver process,
+  `brig __egress-resolver --table brig_egress_<name> ...`. The resolver does
+  not remove its table when it exits.
+- The records of that resolver, in `~/.brig/egress`, or in the `egress`
+  directory under `BRIG_GATEWAY_DIR` when that is set: `<sandbox>.pid`,
+  `<sandbox>.spec`, `<sandbox>.log`, the lock file `<sandbox>`, and the
+  control socket `ctl/<sandbox>.api`.
+
+The runtime bundle still carries nerdctl, though Brig does not use it.
+`brig-ctl env` prints the environment that the bundle's launcher sets: its
+`bin` directory on `PATH`, `CONTAINERD_NAMESPACE=brig`, and the address of
+its containerd. Remove the container and its network:
+
+```bash
+eval "$(brig-ctl env)"
+nerdctl ps -a --filter name=^brig-
+nerdctl rm -f brig-ubuntu-x1
+nerdctl network rm brig-ubuntu-x1
+```
+
+For a sandbox that docker booted, run `docker rm -f` and `docker network rm`
+in place of the two nerdctl commands.
+
+Stop the resolver, then delete its table. Run these as the user that ran
+Brig. On a root install the table is in the host's network namespace:
+
+```bash
+pkill -f -- '__egress-resolver --table brig_egress_ubuntu-x1 '
+nft list tables | grep brig_egress_
+nft delete table inet brig_egress_ubuntu-x1
+```
+
+On a rootless install the table is in the network namespace of the rootless
+containerd. Enter it as Brig did:
+
+```bash
+d="${ROOTLESSKIT_STATE_DIR:-$XDG_RUNTIME_DIR/containerd-rootless}"
+nsenter -U --preserve-credentials -t "$(cat "$d/child_pid")" -n -- \
+    nft delete table inet brig_egress_ubuntu-x1
+```
+
+If `$d/netns` exists, pass
+`--net=/proc/<child_pid>/root$d/netns` in place of `-n`.
+
+Then remove the records:
+
+```bash
+cd ~/.brig/egress
+rm -f brig-ubuntu-x1.pid brig-ubuntu-x1.spec brig-ubuntu-x1.log brig-ubuntu-x1 ctl/brig-ubuntu-x1.api
+```
+
+### What hull on Linux does not do
+
+Brig passed these runs to nerdctl. hull on Linux refuses them, or they do not
+boot. See
+[Limitations of hull on Linux](runtimes.md#limitations-of-hull-on-linux).
+
+- hull refuses an image whose `USER` is a name. Build the image with
+  `USER 0`.
+- An image with a numeric non-root `USER` does not boot with a network.
+- A run with a network boots only on the `hvi` monitor.
+- A run on `firecracker` is refused.
+- No other containerd shim can be chosen.
 
 ## The words `agent` and `profile`
 

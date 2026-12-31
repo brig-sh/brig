@@ -32,7 +32,7 @@ func (e *sourceEnv) hold(t *testing.T, m map[string]any) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l, err := VerifyLease(e.rec, sg.Statement, sg.Signature, sg.KeyID, issued, nil)
+	l, err := VerifyLease(e.rec, sg.Statement, sg.Signature, sg.KeyID, issued, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestPolicySourceExpiredLeaseRenewsWhenTheDeploymentAnswers(t *testing.T) {
 	if !ok {
 		t.Fatal("no lease kept")
 	}
-	l, err := VerifyLease(e.rec, held.Statement, held.Signature, held.KeyID, testNow, nil)
+	l, err := VerifyLease(e.rec, held.Statement, held.Signature, held.KeyID, testNow, nil, nil)
 	if err != nil || !l.ExpiresAt.Equal(testNow.Add(time.Hour)) {
 		t.Errorf("kept lease expires %v (%v), want the fresh one", l.ExpiresAt, err)
 	}
@@ -131,7 +131,7 @@ func TestPolicySourceRenewsALeasePastHalfBeforeBoot(t *testing.T) {
 		t.Fatalf("%d lease requests before the boot, want 1", e.hits.Load())
 	}
 	held, _ := e.leases.Load(e.srv.URL)
-	l, err := VerifyLease(e.rec, held.Statement, held.Signature, held.KeyID, testNow, nil)
+	l, err := VerifyLease(e.rec, held.Statement, held.Signature, held.KeyID, testNow, nil, nil)
 	if err != nil || !l.ExpiresAt.Equal(testNow.Add(time.Hour)) {
 		t.Errorf("kept lease expires %v (%v), want the renewed one", l.ExpiresAt, err)
 	}

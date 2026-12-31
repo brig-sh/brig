@@ -12,20 +12,27 @@ import (
 // versionTimeout bounds the one question Version asks the binary, the same 5s
 // PinsDigest gives `--version`: the binary is on the host and normally answers
 // at once, so a bound this generous only ever fires on one that has wedged.
-const versionTimeout = 5 * time.Second
+// A var for tests.
+var versionTimeout = 5 * time.Second
 
 // Version runs `<bin> --version` and returns what it prints, trimmed.
 //
 // A package-level helper rather than a Runtime method on purpose. The Runtime
-// interface is being changed by another issue in parallel, and brig doctor is
-// the only caller that wants the version string, so a free function keeps the
-// two from colliding -- and PinsDigest already shells the same command for a
-// bool, so nothing new is learned about the binary that was not learned before.
+// interface is being changed by another issue in parallel, and only brig
+// doctor and the host agent's host facts want the version string, so a free
+// function keeps the two from colliding -- and PinsDigest already shells the
+// same command for a bool, so nothing new is learned about the binary that was
+// not learned before. The host agent is long-lived and calls this in the
+// background, so a change to the timeout or the output affects it too.
 func Version(bin string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), versionTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "--version")
 	cmd.Env = mergeEnv(telemetryEnv(false))
+	// Without WaitDelay a child the runtime left behind holds the output
+	// pipe, and Output waits on it long after the deadline. See
+	// agentCallWaitDelay.
+	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
 	if err != nil {
 		return "", err
@@ -44,7 +51,7 @@ var versionWord = regexp.MustCompile(`^v?([0-9]+\.[0-9]+\.[0-9]+\S*)$`)
 // up to 0.1.0-rc28 printed `hull version 0.1.0-rc28`, with the version last.
 // From the release that reports its build it prints `hull v0.1.0-rc29
 // (4f5b4cb, 2026-09-24, go1.26.5, darwin/arm64)`, where the last word is the
-// platform. nerdctl prints `nerdctl version 2.3.5`. A build from source can
+// platform. A build from source can
 // print `hull dev (...)`, which has no version word, and whose date must not
 // be read as one.
 func VersionToken(out string) string {
@@ -90,8 +97,8 @@ var doctorAssetDirTimeout = 5 * time.Second
 
 // assetLocatorFor is the question a run with rt would ask, with doctor's
 // deadline on it: hull's `assets dir` for a hull on macOS, and none for
-// anything else, the same as nerdctl's run path passes. hull on Linux
-// resolves as nerdctl does; see hull's ResolveBootAssets.
+// anything else. hull on Linux resolves the bundle's files without asking;
+// see hull's ResolveBootAssets.
 func assetLocatorFor(rt Runtime) assetLocator {
 	if h, ok := rt.(*hull); ok && !h.linux {
 		return func() (string, error) { return h.assetDirWithin(doctorAssetDirTimeout) }

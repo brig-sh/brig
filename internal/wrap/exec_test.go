@@ -28,19 +28,31 @@ func (r *recordingRuntime) Attach(spec runtime.ExecSpec) (int, error) {
 	return 0, nil
 }
 
-// Shell forces a pty on because a login shell wants one, even when brig is
-// driven from a script. Whether anyone can answer the consent question is not
-// the guest's pty: brig asks that itself, from its own terminal, before
-// anything boots.
+// Shell gives the guest the terminal its caller decided on, and decides
+// nothing itself. It used to force one on, so `brig sh x cat f > out` wrote
+// CRLF line endings and the command's stderr into the file. Whether anyone can
+// answer the consent question is not the guest's pty: brig asks that itself,
+// from its own terminal, before anything boots.
 func TestShellSeparatesPtyFromConsent(t *testing.T) {
-	rec := &recordingRuntime{}
-	c := &Config{VMName: "vm", Runtime: rec}
+	for _, tty := range []bool{true, false} {
+		rec := &recordingRuntime{}
+		c := &Config{VMName: "vm", Runtime: rec}
 
-	if err := c.Shell(creds.Set{}, []string{"ls"}); err != nil {
-		t.Fatalf("shell: %v", err)
-	}
-	if !rec.spec.TTY {
-		t.Error("shell dropped the guest pty")
+		if err := c.Shell(creds.Set{}, []string{"ls"}, tty); err != nil {
+			t.Fatalf("shell: %v", err)
+		}
+		if rec.spec.TTY != tty {
+			t.Errorf("Shell ran with TTY %v, was asked for %v", rec.spec.TTY, tty)
+		}
+
+		rec = &recordingRuntime{}
+		c = &Config{VMName: "vm", Runtime: rec}
+		if _, err := c.ShellAttached(creds.Set{}, []string{"ls"}, tty); err != nil {
+			t.Fatalf("shell attached: %v", err)
+		}
+		if rec.spec.TTY != tty {
+			t.Errorf("ShellAttached ran with TTY %v, was asked for %v", rec.spec.TTY, tty)
+		}
 	}
 }
 
@@ -55,7 +67,7 @@ func TestShellPassesWordsThrough(t *testing.T) {
 
 	rec := &recordingRuntime{}
 	c := &Config{VMName: "vm", Runtime: rec}
-	if err := c.Shell(creds.Set{}, command); err != nil {
+	if err := c.Shell(creds.Set{}, command, true); err != nil {
 		t.Fatalf("shell: %v", err)
 	}
 	if !slices.Equal(rec.spec.Cmd, want) {
@@ -64,7 +76,7 @@ func TestShellPassesWordsThrough(t *testing.T) {
 
 	rec = &recordingRuntime{}
 	c = &Config{VMName: "vm", Runtime: rec}
-	if _, err := c.ShellAttached(creds.Set{}, command); err != nil {
+	if _, err := c.ShellAttached(creds.Set{}, command, true); err != nil {
 		t.Fatalf("shell attached: %v", err)
 	}
 	if !slices.Equal(rec.spec.Cmd, want) {
@@ -77,7 +89,7 @@ func TestShellPassesWordsThrough(t *testing.T) {
 func TestShellWithoutCommandIsLoginShell(t *testing.T) {
 	rec := &recordingRuntime{}
 	c := &Config{VMName: "vm", Runtime: rec}
-	if err := c.Shell(creds.Set{}, nil); err != nil {
+	if err := c.Shell(creds.Set{}, nil, true); err != nil {
 		t.Fatalf("shell: %v", err)
 	}
 	if want := []string{"bash", "-l"}; !slices.Equal(rec.spec.Cmd, want) {
@@ -162,7 +174,7 @@ func TestShellRunsABuiltin(t *testing.T) {
 func TestShellScriptFlag(t *testing.T) {
 	rec := &recordingRuntime{}
 	c := &Config{VMName: "vm", Runtime: rec}
-	if err := c.Shell(creds.Set{}, []string{"-c", "ls /work | wc -l"}); err != nil {
+	if err := c.Shell(creds.Set{}, []string{"-c", "ls /work | wc -l"}, true); err != nil {
 		t.Fatalf("shell: %v", err)
 	}
 	if want := []string{"bash", "-lc", "ls /work | wc -l"}; !slices.Equal(rec.spec.Cmd, want) {
@@ -237,10 +249,10 @@ func TestShellScriptFlagNeedsAScript(t *testing.T) {
 		}
 		rec := &recordingRuntime{}
 		c := &Config{VMName: "vm", Runtime: rec}
-		if err := c.Shell(creds.Set{}, command); err == nil {
+		if err := c.Shell(creds.Set{}, command, true); err == nil {
 			t.Errorf("Shell(%q) ran %q, want a refusal", command, rec.spec.Cmd)
 		}
-		if _, err := c.ShellAttached(creds.Set{}, command); err == nil {
+		if _, err := c.ShellAttached(creds.Set{}, command, true); err == nil {
 			t.Errorf("ShellAttached(%q) ran, want a refusal", command)
 		}
 	}
@@ -248,5 +260,37 @@ func TestShellScriptFlagNeedsAScript(t *testing.T) {
 		if err := ShellCommandError(command); err != nil {
 			t.Errorf("ShellCommandError(%q) = %v, want nil", command, err)
 		}
+	}
+}
+
+// --user and --workdir of the line reach the runtime on the exec, on both the
+// handover and the child path, and nothing else about the exec moves: the
+// command, and HOME, are the session's whoever runs it. Without them the exec
+// starts where the session does and as the image's own user.
+func TestExecCarriesTheLinesUserAndCwd(t *testing.T) {
+	rec := &recordingRuntime{}
+	c := &Config{VMName: "vm", Runtime: rec, GuestCwd: "/work/p", ExecUser: "65534:65534", ExecCwd: "/tmp/run"}
+	if err := c.Shell(creds.Set{}, []string{"id"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if rec.spec.User != "65534:65534" || rec.spec.Cwd != "/tmp/run" {
+		t.Errorf("Shell ran as %q in %q, want 65534:65534 in /tmp/run", rec.spec.User, rec.spec.Cwd)
+	}
+	rec = &recordingRuntime{}
+	c.Runtime = rec
+	if _, err := c.ExecAttached(creds.Set{}, []string{"id"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if rec.spec.User != "65534:65534" || rec.spec.Cwd != "/tmp/run" {
+		t.Errorf("ExecAttached ran as %q in %q, want 65534:65534 in /tmp/run", rec.spec.User, rec.spec.Cwd)
+	}
+
+	rec = &recordingRuntime{}
+	c = &Config{VMName: "vm", Runtime: rec, GuestCwd: "/work/p"}
+	if err := c.Shell(creds.Set{}, []string{"id"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if rec.spec.User != "" || rec.spec.Cwd != "/work/p" {
+		t.Errorf("with no flags Shell ran as %q in %q, want the image's user in /work/p", rec.spec.User, rec.spec.Cwd)
 	}
 }

@@ -25,6 +25,12 @@ import (
 type binding struct {
 	at  time.Time
 	ref string
+	// scope is the policy_scope of the line that bound the boot: the scope of
+	// the lease policy the sandbox booted under, or "" for none.
+	scope string
+	// relaxation is the relaxation_id of that line: the relaxation the run
+	// that booted the sandbox swapped in, or was about to, or "".
+	relaxation string
 }
 
 // runJournal is the boot of each sandbox the run journal binds to one
@@ -63,6 +69,8 @@ func (j *runJournal) read() map[string]binding {
 			Deployment string  `json:"deployment"`
 			BootedAt   *string `json:"booted_at"`
 			Ref        string  `json:"ref"`
+			Scope      string  `json:"policy_scope"`
+			Relaxation string  `json:"relaxation_id"`
 		}
 		if json.Unmarshal(line, &e) != nil || !controlroom.ValidName(e.Sandbox) {
 			return true
@@ -73,7 +81,7 @@ func (j *runJournal) read() map[string]binding {
 		case e.BootedAt == nil:
 		default:
 			if at, ok := hostlease.ParseBootedAt(*e.BootedAt); ok {
-				j.set[e.Sandbox] = binding{at: at, ref: e.Ref}
+				j.set[e.Sandbox] = binding{at: at, ref: e.Ref, scope: e.Scope, relaxation: e.Relaxation}
 			} else {
 				delete(j.set, e.Sandbox)
 			}
@@ -118,6 +126,17 @@ type sandboxView struct {
 	// owned is each sandbox of this deployment with the boot that makes it so,
 	// as the last refresh read them.
 	owned map[string]time.Time
+	// scopes is the policy scope each owned sandbox booted under.
+	scopes map[string]string
+	// relaxations is the relaxation the run that booted each owned sandbox
+	// journaled, for the sandboxes whose line names one.
+	relaxations map[string]string
+	// relaxed is each owned sandbox whose boot record names routes a
+	// relaxation let it start with.
+	relaxed map[string]relaxedBoot
+	// up is every sandbox the last listing had as not stopped, this
+	// deployment's or not, with its current boot.
+	up map[string]time.Time
 	// listed is this deployment's sandboxes as the last listing that read
 	// them, each in hull's words, and fresh says whether the last refresh read
 	// one. A listing that fails keeps the one before: a runtime that cannot be
@@ -137,10 +156,17 @@ func (v *sandboxView) refresh() {
 	defer v.mu.Unlock()
 	bound := v.journal.read()
 	boots := v.boots()
-	v.owned = map[string]time.Time{}
+	v.owned, v.scopes, v.relaxations = map[string]time.Time{}, map[string]string{}, map[string]string{}
+	v.relaxed = map[string]relaxedBoot{}
 	for name, b := range bound {
 		if rec, ok := boots[name]; ok && !rec.BootedAt.IsZero() && rec.BootedAt.Equal(b.at) {
-			v.owned[name] = b.at
+			v.owned[name], v.scopes[name] = b.at, b.scope
+			if b.relaxation != "" {
+				v.relaxations[name] = b.relaxation
+			}
+			if rec.Relaxation != nil && len(rec.Relaxation.Routes) > 0 {
+				v.relaxed[name] = relaxedBoot{at: b.at, relax: *rec.Relaxation}
+			}
 		}
 	}
 	v.fresh = false
@@ -152,7 +178,11 @@ func (v *sandboxView) refresh() {
 		return
 	}
 	listed := []controlroom.Sandbox{}
+	v.up = map[string]time.Time{}
 	for _, in := range list {
+		if !stoppedState(runtimeState(in.State)) {
+			v.up[in.Name] = boots[in.Name].BootedAt
+		}
 		if _, ok := v.owned[in.Name]; !ok {
 			continue
 		}
@@ -206,6 +236,66 @@ func (v *sandboxView) Running() map[string]string {
 		out[name] = name
 	}
 	return out
+}
+
+// RunningScopes is Running with each sandbox's value the policy scope of the
+// lease its journaled boot ran under, "" for a boot under no lease policy.
+// The relaxer swaps a lease's relaxation only into a sandbox that booted
+// under that lease's policy.
+func (v *sandboxView) RunningScopes() map[string]string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	out := map[string]string{}
+	for name := range v.running() {
+		out[name] = v.scopes[name]
+	}
+	return out
+}
+
+// journaledRelaxation is the relaxation the run that booted a sandbox
+// journaled, and that boot.
+type journaledRelaxation struct {
+	ID   string
+	Boot time.Time
+}
+
+// RunningRelaxations is each live sandbox of this deployment whose journaled
+// boot line names a relaxation, with that relaxation and the boot. A run
+// writes the line before it swaps the relaxation in, so a sandbox left out
+// here holds no relaxation a run put in force.
+func (v *sandboxView) RunningRelaxations() map[string]journaledRelaxation {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	out := map[string]journaledRelaxation{}
+	for name, at := range v.running() {
+		if id := v.relaxations[name]; id != "" {
+			out[name] = journaledRelaxation{ID: id, Boot: at}
+		}
+	}
+	return out
+}
+
+// RelaxedBoots is each live sandbox of this deployment that a relaxation let
+// start with routes of its Brigfile.
+func (v *sandboxView) RelaxedBoots() map[string]relaxedBoot {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	out := map[string]relaxedBoot{}
+	for name := range v.running() {
+		if b, ok := v.relaxed[name]; ok {
+			out[name] = b
+		}
+	}
+	return out
+}
+
+// Up reports whether the runtime last listed sandbox as not stopped, and its
+// boot record held the boot at boot.
+func (v *sandboxView) Up(sandbox string, boot time.Time) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	at, ok := v.up[sandbox]
+	return ok && at.Equal(boot)
 }
 
 // running is each live sandbox of this deployment with the boot that makes it

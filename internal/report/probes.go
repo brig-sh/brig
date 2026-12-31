@@ -119,6 +119,9 @@ func ask(ctx context.Context, rt runtime.Runtime, in Input, p Probe) Probe {
 }
 
 func (r *Report) probesBody() string {
+	if r.in.Paused != "" {
+		return "nothing was asked of the guest: " + r.in.Paused
+	}
 	if !r.in.mayRun() {
 		return "not running: nothing was asked of the guest"
 	}

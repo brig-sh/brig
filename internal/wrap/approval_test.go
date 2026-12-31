@@ -1,6 +1,7 @@
 package wrap
 
 import (
+	"context"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -222,4 +223,49 @@ func TestApprovalAsksAgainWhenMCPAdded(t *testing.T) {
 	now := subjectOf(t, approvalConfig(t, routePolicy("gh", "https://api.github.com", "gh-token"),
 		mcpPolicy("https://mcp.nofire.ai/mcp", "search")))
 	approvalChangeNamed(t, was, now, "mcp nofire is new")
+}
+
+// noSetSubject is the subject of a target's run with no supplied set: a
+// route, an MCP server with an upstream and a secret of its own, and egress,
+// each from the Brigfile or from a policy attached on the host. The guest
+// home is under a temporary directory and the settings are the host's, so
+// both are set to fixed values and the rest is what Load resolved.
+func noSetSubject(t *testing.T, source PolicySource) ApprovalSubject {
+	t.Helper()
+	id := ProjectIdentity("/src/a", "dev", "", "")
+	tg := repoTarget()
+	tg.Root, tg.Brigfile = "/src/a", "/src/a/Brigfile"
+	gh := routePolicy("gh", "https://api.github.com", "gh-token")
+	gh.Spec.Egress = &policy.Egress{Default: "deny", Allow: []policy.Rule{{Host: "api.github.com"}}}
+	set := &PolicySet{
+		Docs:    []policy.Policy{gh, mcpPolicy("https://mcp.nofire.ai/mcp", "search")},
+		Origins: []string{"brigfile gh (file:.brig/gh.yaml)", "attachment to claude-code"},
+	}
+	c, err := Load(repoClaude(t), Options{Identity: &id, Target: tg, Policies: set, PolicySource: source}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := subjectOf(t, c)
+	if len(s.Mounts) != 1 {
+		t.Fatalf("the subject mounts %+v, want the guest home alone", s.Mounts)
+	}
+	s.Mounts[0].Host, s.Settings = "/home/u/ws", []ApprovalSetting{}
+	return s
+}
+
+// An approval given before a supplied set was laid over a run's policies
+// stays valid for a run with no such set: with no policy source, and with one
+// that has no opinion, the subject of the run is the one it was, so its
+// digest is the one pinned here from before that change.
+func TestApprovalDigestUnchangedWithNoSuppliedSet(t *testing.T) {
+	digestHost(t)
+	const want = "sha256:8215a57433a4b5586ede074ed470d6baa0b190c5151032538262e792889e2281"
+	if got := ApprovalDigest(noSetSubject(t, nil)); got != want {
+		t.Errorf("the digest of a run with no policy source is %s, want %s", got, want)
+	}
+	asked := 0
+	none := func(context.Context, PolicyRun) (*PolicySet, error) { asked++; return nil, nil }
+	if got := ApprovalDigest(noSetSubject(t, none)); got != want || asked != 1 {
+		t.Errorf("the digest of a run whose source has no opinion is %s after %d asks, want %s after one", got, asked, want)
+	}
 }

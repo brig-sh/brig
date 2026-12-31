@@ -43,6 +43,13 @@ type JournalEntry struct {
 	PolicyRevision string `json:"policy_revision"`
 	LeaseState     string `json:"lease_state"`
 	LeaseExpiresAt string `json:"lease_expires_at"`
+	// RelaxationID is the id of the lease's relaxation when the run was to
+	// put it in force on its sandbox. The line is written before the swap, so
+	// it names the relaxation even when the swap then failed. It names it
+	// too when the sandbox started with routes of the relaxation and this
+	// run did not relax its egress. It is left out when the run had none to put in force, so the line
+	// of a run with no relaxation is the line it was before relaxations.
+	RelaxationID string `json:"relaxation_id,omitempty"`
 }
 
 // NewJournalEntry is the line for a run that started at now, under d. The
@@ -52,8 +59,17 @@ func NewJournalEntry(now time.Time, sandbox, ref, imageDigest string, d Decision
 		Deployment: d.Deployment, Ref: ref, ImageDigest: imageDigest, LeaseState: d.LeaseState()}
 	if d.Lease != nil {
 		e.LeaseExpiresAt = d.Lease.ExpiresAt.UTC().Format(time.RFC3339)
-		if d.Lease.Policy != nil {
-			e.PolicyScope, e.PolicyRevision = d.Lease.Policy.Scope, strconv.FormatInt(d.Lease.Policy.Revision, 10)
+		if p := d.Lease.Policy; p != nil {
+			e.PolicyRevision = strconv.FormatInt(p.Revision, 10)
+			// An Empty policy binds nothing, so the run went under the local
+			// rules, not the lease's base. Its scope is left out: the agent
+			// swaps a relaxation only into a sandbox journaled under the
+			// lease's scope, and a later revision of the same scope that is
+			// not Empty would otherwise swap over the local rules and report
+			// it applied.
+			if !p.Empty {
+				e.PolicyScope = p.Scope
+			}
 		}
 	}
 	return e
@@ -94,12 +110,45 @@ func AppendJournal(stateDir string, e JournalEntry) error {
 // it, under the rules hoststmt keeps for every host file: no symlink is
 // written through and nothing but a regular file is opened, since the host
 // directory is the user's and a link or a FIFO can be planted in it.
+//
+// A journal cut short in its last line, as by a full disk or a power loss,
+// gets a newline first. Written onto the fragment, line would not parse and
+// would be lost. A journal whose end cannot be read takes the line as it is: a
+// line that may join a fragment is worth more than none.
 func AppendLine(path string, line []byte) error {
 	dir, name := filepath.Split(path)
 	if err := ensureDir(dir); err != nil {
 		return err
 	}
-	return hoststmt.AppendFile(dir, name, append(line[:len(line):len(line)], '\n'))
+	var data []byte
+	if cut, err := EndsMidLine(path); err == nil && cut {
+		data = append(data, '\n')
+	}
+	data = append(data, line...)
+	return hoststmt.AppendFile(dir, name, append(data, '\n'))
+}
+
+// EndsMidLine reports whether the journal at path is not empty and its last
+// byte is not a newline. A missing journal is an empty one.
+func EndsMidLine(path string) (bool, error) {
+	dir, name := filepath.Split(path)
+	f, err := hoststmt.OpenRead(dir, name)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.Size() == 0 {
+		return false, err
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], fi.Size()-1); err != nil {
+		return false, err
+	}
+	return last[0] != '\n', nil
 }
 
 // ErrJournalCut is ScanLines finding the journal shorter than the offset it
@@ -109,10 +158,13 @@ var ErrJournalCut = errors.New("the journal is shorter than the offset to scan f
 
 // ScanLines calls fn with each complete line of the JSONL journal at path from
 // offset from on, until fn returns false, and returns the offset after the
-// last line it passed to fn. The line is fn's only for the call. A missing journal has no lines. A last line with
-// no newline yet is still being written and is left for a later scan. The
-// journal is opened under the rules AppendLine writes it by, so a symlink or
-// a FIFO planted at the path is refused rather than read or waited on.
+// last line it passed to fn. The line is fn's only for the call. A missing
+// journal has no lines. A last line with no newline yet is still being written
+// and is left for a later scan. A read that fails partway is an error, with
+// the offset reached: taken as the end, the lines after it would read as never
+// written. The journal is opened under the rules AppendLine writes it by, so
+// a symlink or a FIFO planted at the path is refused rather than read or
+// waited on.
 func ScanLines(path string, from int64, fn func(line []byte) bool) (int64, error) {
 	dir, name := filepath.Split(path)
 	f, err := hoststmt.OpenRead(dir, name)
@@ -133,7 +185,12 @@ func ScanLines(path string, from int64, fn func(line []byte) bool) (int64, error
 	if _, err := f.Seek(from, io.SeekStart); err != nil {
 		return from, err
 	}
-	r := bufio.NewReaderSize(f, 64<<10)
+	return ScanReader(f, from, fn)
+}
+
+// ScanReader is ScanLines over a journal already open, with src at offset from.
+func ScanReader(src io.Reader, from int64, fn func(line []byte) bool) (int64, error) {
+	r := bufio.NewReaderSize(src, 64<<10)
 	var line []byte
 	var n int64
 	for {
@@ -145,8 +202,11 @@ func ScanLines(path string, from int64, fn func(line []byte) bool) (int64, error
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
 		}
-		if err != nil {
+		if errors.Is(err, io.EOF) {
 			return from, nil
+		}
+		if err != nil {
+			return from, err
 		}
 		from += n
 		// A line longer than the bound is no line this build writes, and it is

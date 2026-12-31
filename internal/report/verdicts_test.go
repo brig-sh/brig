@@ -169,7 +169,6 @@ func TestVerdictUnresponsiveOnALaterProbe(t *testing.T) {
 func TestVerdictGatewayPidFileUnreadable(t *testing.T) {
 	in := running()
 	in.GatewayPIDFile = t.TempDir() // a directory: reading it fails
-	in.GatewayAlways = true
 	r := Collect(context.Background(), answering("", nil), in, io.Discard)
 	v := verdictNamed(t, r, "gateway")
 	if strings.Contains(v.Fix, "is not running") || !strings.Contains(v.Fix, "could not be read") {
@@ -184,18 +183,15 @@ func TestVerdictNone(t *testing.T) {
 	}
 }
 
-// hull runs a gateway for every isolated sandbox; nerdctl only when a policy
-// filters egress. A missing pid file is a fault on the first and normal on
-// the second.
+// hull runs a gateway for every isolated sandbox, so a missing pid file is a
+// fault.
 func TestVerdictGateway(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		always bool
-		want   bool
-	}{{"hull", true, true}, {"nerdctl", false, false}} {
+		name string
+		want bool
+	}{{"hull", true}} {
 		in := running()
 		in.GatewayPIDFile = filepath.Join(t.TempDir(), "absent.pid")
-		in.GatewayAlways = tc.always
 		r := Collect(context.Background(), answering("", nil), in, io.Discard)
 		got := false
 		for _, v := range r.Verdicts {
@@ -241,7 +237,6 @@ func TestVerdictGatewayPidReused(t *testing.T) {
 	in := running()
 	in.GatewayPIDFile = filepath.Join(t.TempDir(), "gw.pid")
 	writeFile(t, in.GatewayPIDFile, fmt.Sprintf("%d\n", os.Getpid()))
-	in.GatewayAlways = true
 	in.GatewayOwns = func(int) bool { return false }
 	r := Collect(context.Background(), answering("", nil), in, io.Discard)
 	if v := verdictNamed(t, r, "gateway"); !strings.Contains(v.Evidence, "another process") {

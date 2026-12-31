@@ -42,9 +42,9 @@ ASSETS_VERSION=0.2.1
 )
 
 // hullLinuxSuite is a suite on Linux that boots the bundle's hull, under the
-// environment the bundle's brig-env.sh sets. That environment says nerdctl
-// unless the shell said hull first, so it says nerdctl here: the suite has to
-// put hull back.
+// environment the bundle's brig-env.sh sets. An older bundle's environment
+// says BRIG_RUNTIME=nerdctl unless the shell said hull first, so it says that
+// here: the suite has to put hull back.
 func hullLinuxSuite(t *testing.T) (*fakeBrig, *suite) {
 	t.Helper()
 	f := newFake(t)
@@ -98,8 +98,8 @@ func TestHullLinuxRunIsFiledUnderTheBundle(t *testing.T) {
 		}
 	}
 	// hull's gateway enforces the policy here, so brig's nftables table and
-	// the bundle's nerdctl and monitors play no part, and a row for any of
-	// them would say they did.
+	// the nerdctl and monitors an older bundle ships play no part, and a row
+	// for any of them would say they did.
 	for _, not := range []string{"| nftables |", "| nerdctl |", "| monitors |"} {
 		if strings.Contains(out, not) {
 			t.Errorf("the hull on Linux record has a %s row:\n%s", not, out)
@@ -110,20 +110,20 @@ func TestHullLinuxRunIsFiledUnderTheBundle(t *testing.T) {
 			t.Errorf("the suite asked nft on hull on Linux: %q", c)
 		}
 	}
-	// The digest is hull's answer, as on hvi, not nerdctl's.
+	// The digest is hull's answer, as on hvi.
 	if !slices.ContainsFunc(f.calls, func(c []string) bool {
 		return slices.Equal(c, []string{"hull", "inspect", sandboxName})
 	}) {
 		t.Errorf("hull inspect was not asked for the digest: %q", f.calls)
 	}
 	if n := len(f.brigCalls("exec")); n != 0 {
-		t.Errorf("%d probes went through brig exec, which only nerdctl needs", n)
+		t.Errorf("%d probes went through brig exec", n)
 	}
 }
 
-// The bundle's environment says BRIG_RUNTIME=nerdctl, and brig refuses a
-// BRIG_RUNTIME_BIN that is hull while it drives nerdctl. So every brig the
-// suite runs is told hull, once, and no hypervisor.
+// An older bundle's environment says BRIG_RUNTIME=nerdctl, which brig
+// refuses. So every brig the suite runs is told hull, once, and no
+// hypervisor.
 func TestHullLinuxRunsBrigAsHull(t *testing.T) {
 	f, s := hullLinuxSuite(t)
 	if rep := run(t, s); rep.failed() {
@@ -180,10 +180,15 @@ func TestAHullThatIsNotTheBundlesIsFiledUnderNoRecord(t *testing.T) {
 		"a hull that names no commit": {
 			"hull v0.1.0-rc22 (go1.26.8, linux/amd64)", fakeHullPins, 0, "which names no commit"},
 		"nerdctl where hull should be": {
-			fakeNerdctl, fakeHullPins, 0, "which names no commit"},
+			"nerdctl version 2.3.5", fakeHullPins, 0, "which names no commit"},
 		"a bundle that ships no hull": {
 			fakeLinuxHull, strings.Replace(fakeHullPins, "HULL_REF="+fakeHullRef, "HULL_REF=", 1), 0,
 			"pins no HULL_REF"},
+		// The variant is in the record's name, so a pin that is missing
+		// reads as neither variant.
+		"no rootless pin": {
+			fakeLinuxHull, strings.Replace(fakeHullPins, "ROOTLESS=true\n", "", 1), 0,
+			`ROOTLESS=""`},
 		"a rootless pin of maybe": {
 			fakeLinuxHull, strings.Replace(fakeHullPins, "ROOTLESS=true", "ROOTLESS=maybe", 1), 0,
 			`ROOTLESS="maybe"`},
@@ -265,6 +270,9 @@ func TestHullLinuxRootlessAndPlainBundlesAreFiledApart(t *testing.T) {
 		f.pinsOut = strings.Replace(fakeHullPins, "ROOTLESS=true", "ROOTLESS="+rootless, 1)
 		rep := run(t, s)
 		paths[name] = recordPath(s.backend, rep.version(), rep.variant())
+		if strings.Contains(rep.markdown(), "v0.1.0-rc22, rootless\n") != (name == "rootless") {
+			t.Errorf("%s: the title says rootless %v", name, name != "rootless")
+		}
 	}
 	if paths["rootless"] != "docs/manual-tests/egress-conformance-hull-linux-v0.1.0-rc22-rootless.md" ||
 		paths["plain"] != "docs/manual-tests/egress-conformance-hull-linux-v0.1.0-rc22.md" {
@@ -297,7 +305,87 @@ func TestHullLinuxGivesHullsUnprovenReason(t *testing.T) {
 	if !strings.Contains(row, "unproven") || !strings.Contains(row, "hull's gateway resets every connection to 169.254.0.0/16") {
 		t.Errorf("the metadata row does not give hull's reason:\n%s", row)
 	}
-	if strings.Contains(row, "no metadata service") {
-		t.Errorf("the hull on Linux record gives the nerdctl reason:\n%s", row)
+}
+
+// Negative: every brig the hull-linux backend runs is told BRIG_RUNTIME=hull
+// once, whatever the shell exported, and not only brig run. brig refuses any
+// other BRIG_RUNTIME, so a call told anything else would fail.
+func TestTheHullLinuxBackendNamesHullToBrig(t *testing.T) {
+	for name, inherited := range map[string][]string{
+		"none in the shell":    nil,
+		"nerdctl in the shell": {"BRIG_RUNTIME=nerdctl"},
+		"hull in the shell":    {"BRIG_RUNTIME=hull"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, s := hullLinuxSuite(t)
+			s.env = slices.DeleteFunc(s.env, func(kv string) bool { return strings.HasPrefix(kv, "BRIG_RUNTIME=") })
+			s.env = append(s.env, inherited...)
+			run(t, s)
+			n := 0
+			for i, c := range f.calls {
+				if c[0] != "brig" || c[1] == "version" {
+					continue
+				}
+				n++
+				if got := brigRuntimeOf(f.envs[i]); len(got) != 1 || got[0] != "hull" {
+					t.Fatalf("brig %s ran with BRIG_RUNTIME %q, want hull alone", c[1], got)
+				}
+			}
+			if n == 0 {
+				t.Fatal("brig never ran")
+			}
+		})
+	}
+}
+
+// On hull on Linux the status brig exits with is the one a probe is checked
+// against, so a probe that disagrees with it is reported as it is, and a line
+// on stderr that gives another status does not explain it away.
+func TestHullLinuxDoesNotReadNerdctlsExitLine(t *testing.T) {
+	f, s := hullLinuxSuite(t)
+	f.lostExit = "time=\"2026-10-23T01:48:44+03:00\" level=fatal msg=\"exec failed with exit code %d\"\n"
+	f.answer = func(string, []string, []string, int) outcome { return probeError }
+	rep := run(t, s)
+	if len(rep.rows) == 0 {
+		t.Fatalf("no case ran: %v", rep.problems)
+	}
+	for _, r := range rep.rows {
+		if !strings.Contains(r.with.invalid, "which exits 3, and brig exited 1") {
+			t.Errorf("%s: a probe whose status disagreed was read as %q", r.c.id, r.with.invalid)
+		}
+	}
+}
+
+// Without BRIG_BOOT_ASSETS brig fetches the boot assets with oras and writes
+// provenance.json beside them. That file is the record of what booted. hull's own answer is not asked: brig chose the
+// files, and the directory, under the user's home, stays out of the record.
+func TestHullLinuxAssetsFromWhatBrigFetched(t *testing.T) {
+	f, s := hullLinuxSuite(t)
+	s.env = slices.DeleteFunc(s.env, func(kv string) bool { return strings.HasPrefix(kv, "BRIG_BOOT_ASSETS=") })
+	data := t.TempDir()
+	s.env = append(s.env, "XDG_DATA_HOME="+data)
+	dir := filepath.Join(data, "brig", "assets")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rec := `{"ref":"ghcr.io/brig-sh/boot-assets:linux-amd64","digest":"sha256:aa","verifiedDigest":"sha256:aa","files":{}}`
+	if err := os.WriteFile(filepath.Join(dir, "provenance.json"), []byte(rec), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rep := run(t, s)
+	if rep.failed() {
+		t.Fatalf("a well-behaved guest failed: %v", rep.problems)
+	}
+	out := rep.markdown()
+	if !strings.Contains(out, "| boot assets | `ghcr.io/brig-sh/boot-assets:linux-amd64, verified sha256:aa` |") {
+		t.Errorf("the record does not name what brig fetched:\n%s", out)
+	}
+	if strings.Contains(out, data) {
+		t.Errorf("the record carries the asset directory:\n%s", out)
+	}
+	for _, c := range f.calls {
+		if c[0] == "hull" && c[1] == "assets" {
+			t.Errorf("the suite asked hull for the assets: %q", c)
+		}
 	}
 }

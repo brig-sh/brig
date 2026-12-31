@@ -40,16 +40,23 @@ var attachHook func(AttachedRun) func(argv, env []string) (int, error)
 // Only hull is asked: it is the one runtime whose Attach honours a relay, so
 // a hook is never handed a run it could not take.
 func relayRun(cfg *wrap.Config, t profile.Profile) bool {
-	if attachHook == nil || cfg.Runtime == nil || cfg.Runtime.Kind() != "hull" {
-		return false
-	}
 	ref := t.Name
 	if cfg.RawName != "" {
 		ref += "@" + cfg.RawName
 	}
+	return relayAs(cfg, ref, t.Name)
+}
+
+// relayAs is relayRun for a run named by ref, of the profile called
+// profileName. A session of a target has no ref of a profile: it is named as
+// its messages name it, and its profile is the one its entry recorded.
+func relayAs(cfg *wrap.Config, ref, profileName string) bool {
+	if attachHook == nil || cfg.Runtime == nil || cfg.Runtime.Kind() != "hull" {
+		return false
+	}
 	cols, rows := terminalSize()
 	relay := attachHook(AttachedRun{
-		Sandbox: cfg.VMName, Ref: ref, Profile: t.Name,
+		Sandbox: cfg.VMName, Ref: ref, Profile: profileName,
 		Runtime: cfg.Runtime.Kind(), Version: buildinfo.Read().Version,
 		Cols: cols, Rows: rows,
 	})

@@ -92,6 +92,7 @@ func runTarget(opts options, tail []string, wantJSON bool) error {
 		return err
 	}
 	cfg := tr.cfg
+	cfg.TTY = opts.ttyMode
 	if jsonRun != nil {
 		jsonRun.sandbox = cfg.VMName
 		// A program reads a --json run, so it gets no progress line.
@@ -107,6 +108,12 @@ func runTarget(opts options, tail []string, wantJSON bool) error {
 	if t.IsGUI() && len(args) > 0 {
 		return fmt.Errorf("target %s runs a graphical agent, which takes no arguments", tr.resolved.Name)
 	}
+	// As on `brig run <profile>`: a graphical agent runs in its own window,
+	// so the terminal flags decide nothing.
+	if t.IsGUI() && opts.ttyMode != wrap.TTYAuto {
+		return usagef("%s decides the terminal of a command, and target %s runs in its own window: drop the flag",
+			ttyFlagName(opts.ttyMode), tr.resolved.Name)
+	}
 	if t.IsShell() && !opts.detach {
 		if err := checkShellCommand(args); err != nil {
 			return err
@@ -121,6 +128,11 @@ func runTarget(opts options, tail []string, wantJSON bool) error {
 	// A run brig refuses is nothing to approve. Asked first, with the class
 	// the run would exit with.
 	if err := cfg.Refusal(); err != nil {
+		return err
+	}
+	// Before the approval is recorded, and before --recreate or the boot. Those
+	// refuse a pause read that fails themselves, after the run's hints.
+	if err := wrap.KnownPaused(cfg.Runtime, cfg.VMName); err != nil {
 		return err
 	}
 	d := cfg.Plan()
@@ -182,7 +194,7 @@ func runTarget(opts options, tail []string, wantJSON bool) error {
 	if showsEnvelope("run", verbosity) {
 		cfg.PrintPreRunEnvelope(set)
 	}
-	if err := cfg.EnsureRunning(set); err != nil {
+	if err := cfg.EnsureAgent(set); err != nil {
 		return err
 	}
 	// Here, between the boot and the handover, which does not return. The

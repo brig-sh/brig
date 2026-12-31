@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -24,6 +23,7 @@ import (
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+	brigruntime "github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/wrap"
 )
 
@@ -72,14 +72,45 @@ type Config struct {
 	// bootRecords. The view and the command loop's check before an op both
 	// read through it.
 	boots func() map[string]bootInfo
+	// endRoute ends a relaxed route of a sandbox; the default asks the
+	// credential broker of this host.
+	endRoute func(sandbox, route string) error
+
+	// tpm opens a host key kept in a TPM; the default is this machine's.
+	tpm hostlease.TPM
+
+	// serve says the agent is brig host serve, which serves a managed host's
+	// record under systemd: run returns why it ended, for the exit status,
+	// where brig host report ends quietly. out, when set, gets each log line
+	// too, for the journal.
+	serve bool
+	out   io.Writer
 }
 
 // containSeams are the parts of the command loop the tests replace.
 type containSeams struct {
 	kill   func(sandbox string) readBack
 	revoke func(sandbox, issuedBy string) readBack
-	boot   func(sandbox string) bootInfo
-	sleep  func(ctx context.Context, d time.Duration) bool
+	// stop and remove are a managed host's stop and remove. last, when it is
+	// not nil, is asked just before either acts: see sandboxOps.stop.
+	stop   func(sandbox string, last func() string) readBack
+	remove func(sandbox string, last func() string) readBack
+	// load, list and elsewhere are a managed host's create: the sandbox
+	// resolved and not started, the runtime's list it is checked against, and
+	// why the session index says the name is another runtime's or place's.
+	load      func(createRequest) (*loadedSandbox, error)
+	list      func() ([]brigruntime.Instance, error)
+	elsewhere func(sandbox string) string
+	// exists is the runtime's word on one sandbox, stopped ones included, and
+	// nil for a runtime that has none.
+	exists func(sandbox string) (bool, error)
+	// supervisor is the command line of the supervisor of a managed host's
+	// exec.
+	supervisor func(dir, sandbox string) ([]string, error)
+	// outputPace is the cadence of the output of a managed host's exec.
+	outputPace outputPace
+	boot       func(sandbox string) bootInfo
+	sleep      func(ctx context.Context, d time.Duration) bool
 }
 
 // Run is brig host report <deployment URL>, the hidden agent command. It never
@@ -201,11 +232,19 @@ func (c Config) resolved() Config {
 	if c.Token == nil {
 		c.Token = leaseToken
 	}
+	if c.tpm == nil {
+		c.tpm = hostlease.SystemTPM()
+	}
 	if c.runtime == nil {
 		c.runtime = detectRuntime
 	}
 	if c.boots == nil {
 		c.boots = bootRecords
+	}
+	if c.endRoute == nil {
+		c.endRoute = func(sandbox, route string) error {
+			return hostlease.EndRelaxedRoute(sandbox, route, "brig host report")
+		}
 	}
 	if c.contain.boot == nil {
 		boots := c.boots
@@ -243,36 +282,53 @@ func gatewayDir(getenv func(string) string) (string, error) {
 
 // run is the agent: it takes the lock, opens the log, checks the gate, and
 // reports until a gate fails, a refusal stands, or nothing is left to do.
-func (c Config) run(ctx context.Context) {
+// brig host report's agent always returns nil; brig host serve's returns why
+// it ended, nil for a signal, and an error that matches ErrNoRestart for an
+// end that a restart cannot fix.
+func (c Config) run(ctx context.Context) error {
 	c = c.resolved()
 	stateDir, err := c.StateDir()
 	if err != nil {
-		return
+		return c.end(fmt.Errorf("brig's state directory: %w", err))
 	}
 	gatewayDir, err := c.GatewayDir()
 	if err != nil {
-		return
+		return c.end(fmt.Errorf("the gateway directory: %w", err))
 	}
 	unlock, ok, err := hostlease.TryLock(stateDir, c.Deployment)
 	if err != nil || !ok {
 		// Another agent holds the lock, or the lock could not be taken: either
 		// way this one does nothing. A run started it only as a safety net.
-		return
+		if err == nil {
+			err = fmt.Errorf("another agent, brig host report or brig host serve, already runs for %s", c.Deployment)
+		}
+		return c.end(err)
 	}
 	defer unlock()
 
 	files := hostlease.ReportFilesFor(stateDir, c.Deployment)
 	logf, closeLog := openLog(files.Log)
 	defer closeLog()
+	if c.out != nil {
+		logf = teeLog(logf, c.out)
+	}
 
 	g := c.gate(stateDir)
-	p, ok, reason := g.check()
+	p, ok, reason, transient := g.examine(nil)
 	if !ok {
 		logf("not reporting: %s", reason)
-		return
+		return c.end(gateError(reason, transient))
 	}
 
 	rt, rtErr := c.runtime()
+	if p.rec.Managed {
+		// A managed host runs other people's sandboxes. Before the gate can
+		// open, the agent holds it to the runtimes it is built against.
+		if err := managedRuntimeError(rt, rtErr); err != nil {
+			logf("not serving: %v", err)
+			return c.end(err)
+		}
+	}
 	if rtErr != nil {
 		rt = nil
 		logf("no runtime to list or stop sandboxes with: %s", cleanReason(rtErr))
@@ -281,18 +337,63 @@ func (c Config) run(ctx context.Context) {
 	if c.contain.kill == nil {
 		c.contain.kill = killer{rt: rt, rtErr: rtErr}.kill
 	}
+	if c.contain.stop == nil {
+		c.contain.stop = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.stop
+	}
+	if c.contain.remove == nil {
+		c.contain.remove = sandboxOps{rt: rt, rtErr: rtErr, logf: logf, homes: newSandboxHomes(stateDir, p.rec.ConnectorID)}.remove
+	}
+	if c.contain.load == nil {
+		c.contain.load = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.load
+	}
+	if c.contain.elsewhere == nil {
+		c.contain.elsewhere = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.recordedElsewhere
+	}
+	if ex, ok := rt.(brigruntime.Exister); ok && c.contain.exists == nil {
+		c.contain.exists = ex.Exists
+	}
+	if c.contain.supervisor == nil {
+		c.contain.supervisor = sandboxOps{rt: rt, rtErr: rtErr}.supervisorArgv
+	}
+	if c.contain.list == nil {
+		c.contain.list = func() ([]brigruntime.Instance, error) {
+			if rt == nil {
+				return nil, errors.New(noRuntime(rtErr).Detail)
+			}
+			return rt.List()
+		}
+	}
 
 	rs, filter, err := c.build(stateDir, gatewayDir, files, p, view, logf)
 	if err != nil {
 		logf("could not start reporting: %v", err)
-		return
+		return c.end(fmt.Errorf("could not start reporting: %w", err))
 	}
+	// Not waited for on the way out: a probe can outlast the few seconds
+	// brig logout gives the agent.
+	facts := &hostFacts{readers: hostFactReaders(), rt: rt}
+	fctx, stopFacts := context.WithCancel(ctx)
+	defer stopFacts()
+	go facts.watch(fctx, c.ReportInterval)
+	rs.r.HostFacts = facts.read
 	rs.r.Load()
 	logf("reporting this host's sandboxes to %s", c.Deployment)
 
 	cctx, stopCommands := context.WithCancel(ctx)
 	commandsDone := make(chan struct{})
-	if cmd := c.commander(stateDir, p, rs, g.Leases, logf); cmd != nil {
+	var ml *managedLeaser
+	if p.rec.Managed {
+		ml = c.managedLeaser(g.Leases, logf)
+	}
+	// A managed host's command loop polls only while its gate is open, and
+	// waits while it is closed: the managed leaser may open it again.
+	if ml != nil {
+		if mc := c.managedCommander(ctx, stateDir, p, rs, g.Leases, ml, logf); mc != nil {
+			go func() { defer close(commandsDone); mc.run(cctx) }()
+		} else {
+			close(commandsDone)
+		}
+	} else if cmd := c.commander(stateDir, p, rs, g.Leases, logf); cmd != nil {
 		go func() { defer close(commandsDone); cmd.run(cctx) }()
 	} else {
 		close(commandsDone)
@@ -300,17 +401,88 @@ func (c Config) run(ctx context.Context) {
 	// The loop decides when the agent ends; a command in flight is let finish so
 	// its journal line and result are not cut off half written.
 	defer func() { stopCommands(); <-commandsDone }()
-	c.loop(ctx, stateDir, g, p, rs, filter, c.renewer(g.Leases, logf), logf)
+	rx := &relaxer{leases: g.Leases, rt: rt, journal: files.Relaxations, logf: logf, journaled: view.RunningRelaxations,
+		routes: &routeEnder{leases: g.Leases, booted: view.RelaxedBoots, up: view.Up, end: c.endRoute, logf: logf}}
+	return c.end(c.loop(ctx, stateDir, g, p, rs, filter, c.renewer(stateDir, g.Leases, logf), ml, rx, logf))
+}
+
+// end is what run returns: err for brig host serve, nil for brig host report,
+// which never fails the run that started it.
+func (c Config) end(err error) error {
+	if !c.serve {
+		return nil
+	}
+	return err
 }
 
 // commander builds the command loop, or returns nil when this host takes no
 // commands: the person declined or was never asked, or the kept lease does not
 // grant contain. Nothing is sent to the command routes then, not even a poll.
 func (c Config) commander(stateDir string, p pass, rs *reporterState, leases *hostlease.LeaseStore, logf func(string, ...any)) *commander {
-	permitted := func() bool { return containPermitted(*rs.rec.Load(), leases, c.Now()) }
+	permitted := func() bool { return containPermitted(*rs.rec.Load(), leases, nil, c.Now()) }
 	if !permitted() {
 		return nil
 	}
+	cmd := c.newCommander(stateDir, p, rs, permitted, logf)
+	logf("taking containment commands from %s", c.Deployment)
+	return cmd
+}
+
+// managedCommander builds a managed host's command loop, or returns nil when
+// the record's connector id cannot name the directory of its journal. ctx is
+// the agent's own, which only a signal ends.
+func (c Config) managedCommander(ctx context.Context, stateDir string, p pass, rs *reporterState, leases *hostlease.LeaseStore, ml *managedLeaser, logf func(string, ...any)) *managedCommander {
+	if !pathSafeID(p.rec.ConnectorID) {
+		logf("not taking commands: the connector id of the host record cannot name a journal directory")
+		return nil
+	}
+	permitted := func() bool { return containPermitted(*rs.rec.Load(), leases, ml, c.Now()) }
+	logf("taking managed host commands from %s whenever the managed lease allows", c.Deployment)
+	mc := &managedCommander{
+		client:    rs.r.Client,
+		host:      c.newCommander(stateDir, p, rs, permitted, logf),
+		journal:   newManagedJournal(stateDir, p.rec.ConnectorID),
+		pub:       p.pub,
+		expect:    hoststmt.ManagedExpect{Connector: p.rec.ConnectorID},
+		now:       c.Now,
+		logf:      logf,
+		permitted: permitted,
+		signalled: func() bool { return ctx.Err() != nil },
+		ready:     rs.scanned,
+		askLease:  ml.askNow,
+		stop:      c.contain.stop,
+		remove:    c.contain.remove,
+		sleep:     c.contain.sleep,
+		lease:     ml.current,
+		newLease: func(ctx context.Context) (hostlease.ManagedLease, error) {
+			return ml.fetchNow(ctx, c.Now(), *rs.rec.Load())
+		},
+		load:       c.contain.load,
+		list:       c.contain.list,
+		elsewhere:  c.contain.elsewhere,
+		exists:     c.contain.exists,
+		records:    newSandboxRecords(stateDir, p.rec.ConnectorID),
+		homes:      newSandboxHomes(stateDir, p.rec.ConnectorID),
+		supervisor: c.contain.supervisor,
+		outputPace: c.contain.outputPace,
+		recordBoot: func(l hostlease.ManagedLease, e hostlease.ManagedPolicy, b wrap.BootedRun) error {
+			return hostlease.RecordManagedBoot(stateDir, c.Now(), c.Deployment, l, e, b)
+		},
+		boot: c.contain.boot,
+	}
+	mc.host.created = mc.runsUnrecorded
+	ml.onRefused = func() {
+		// The creates first: that marks the host refused, which an exec that
+		// starts meanwhile looks for.
+		mc.endCreates()
+		mc.stopExecs("")
+	}
+	return mc
+}
+
+// newCommander builds the commander of brig.host-command/v0 statements, for a
+// laptop's command loop or for a managed host's to hand them to.
+func (c Config) newCommander(stateDir string, p pass, rs *reporterState, permitted func() bool, logf func(string, ...any)) *commander {
 	nonces := hoststmt.NewFileNonceStore(filepath.Join(stateDir, hostlease.HostDirName), c.Deployment)
 	// The store forgets a nonce by the same clock Check judges expiry by: on two
 	// clocks a nonce could be dropped while its command still verifies, and the
@@ -319,6 +491,7 @@ func (c Config) commander(stateDir string, p pass, rs *reporterState, leases *ho
 	cmd := &commander{
 		client:     rs.r.Client,
 		stateDir:   stateDir,
+		scan:       hostlease.ScanLines,
 		deployment: c.Deployment,
 		pub:        p.pub,
 		expect:     hoststmt.CommandExpect{Connector: p.rec.ConnectorID, MachineID: p.rec.MachineID},
@@ -334,14 +507,14 @@ func (c Config) commander(stateDir string, p pass, rs *reporterState, leases *ho
 		revoke:     c.contain.revoke,
 		sleep:      c.contain.sleep,
 	}
-	logf("taking containment commands from %s", c.Deployment)
 	return cmd
 }
 
 // renewer builds the lease renewer from the config.
-func (c Config) renewer(leases *hostlease.LeaseStore, logf func(string, ...any)) *renewer {
+func (c Config) renewer(stateDir string, leases *hostlease.LeaseStore, logf func(string, ...any)) *renewer {
 	return &renewer{
 		deployment: c.Deployment,
+		stateDir:   stateDir,
 		leases:     leases,
 		deps:       c.LeaseDeps,
 		token:      func() hostlease.TokenResult { return c.Token(c.Deployment) },
@@ -359,6 +532,8 @@ func (c Config) gate(stateDir string) gate {
 		MachineID:  c.MachineID,
 		Getenv:     c.Getenv,
 		Now:        c.Now,
+		TPM:        c.tpm,
+		Serve:      c.serve,
 	}
 }
 
@@ -368,7 +543,7 @@ func (c Config) build(stateDir, gatewayDir string, files hostlease.ReportFiles, 
 	if err := os.MkdirAll(files.Chain, 0o700); err != nil {
 		return nil, nil, err
 	}
-	chain, err := hoststmt.NewChain(files.Chain, p.rec.ConnectorID, p.rec.MachineID, hoststmt.NewMemorySigner(p.signKey))
+	chain, err := hoststmt.NewChain(files.Chain, p.rec.ConnectorID, p.rec.MachineID, p.signer)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -389,6 +564,8 @@ func (c Config) build(stateDir, gatewayDir string, files hostlease.ReportFiles, 
 	// filter, and a refused command for a sandbox no run journal owns is still
 	// heard.
 	sources = append(sources, commandSource(stateDir, c.Deployment))
+	// The relaxation journal is this deployment's own file.
+	sources = append(sources, relaxationSource(stateDir, c.Deployment))
 	r := &controlroom.Reporter{
 		Client:    client,
 		Dir:       stateDir, // no capture sources here; host sources name their own directories
@@ -421,27 +598,73 @@ type reporterState struct {
 }
 
 // loop reports until a gate fails, a refusal stands, or the host has been idle
-// for idleStop.
-func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *reporterState, filter *deploymentFilter, rn *renewer, logf func(string, ...any)) {
+// for idleStop. When it ends because the host is logged out, failed its gate,
+// or was refused or revoked, it first takes the relaxations it put in force off
+// the sandboxes, as no agent is left to end them early. When it ends for
+// another agent to follow, as on a signal or after a new enrollment, it does so
+// only for the sandboxes that passed to another deployment: see releaseMoved.
+//
+// ml is nil for a laptop. For a managed host it keeps the managed lease, in
+// place of rn, and the managed rules apply: the agent never ends for being
+// idle, it sends a heartbeat whether or not a sandbox is live, and while it
+// holds no unexpired managed lease it reports nothing and asks for one on the
+// back-off. Its error says why it ended; a laptop's is ignored.
+func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *reporterState, filter *deploymentFilter, rn *renewer, ml *managedLeaser, rx *relaxer, logf func(string, ...any)) error {
 	hb, ge, idle := c.Heartbeat, c.GateEvery, c.IdleStop
+	managed := ml != nil
 	t := time.NewTicker(c.ReportInterval)
 	defer t.Stop()
 	start := c.Now()
 	lastActive, lastHeartbeat, lastGate := start, start, start
+	// beatRefused is whether the last heartbeat the deployment answered for
+	// good was refused. One it could not take, as in an outage, leaves it.
+	beatRefused := false
 	for {
 		now := c.Now()
 		// The stop marker is checked every tick, not only with the full gate, so
 		// brig logout, which writes it, frees the lock without waiting a minute.
-		if _, stopped := hostlease.ReadStopMarker(stateDir, c.Deployment); stopped {
+		if reason, stopped := hostlease.ReadStopMarker(stateDir, c.Deployment); stopped {
 			logf("a stop marker was written; exiting")
-			return
+			c.releaseOnStop(ctx, reason, rs, rx)
+			return stopMarkerError(reason)
 		}
 		if now.Sub(lastGate) >= ge {
 			lastGate = now
-			np, ok, reason := g.check()
+			held := p.rec
+			np, ok, reason, transient := g.examine(&held)
 			if !ok {
 				logf("stopping: %s", reason)
-				return
+				if transient {
+					// Nothing says the relaxation is over, and an ended route
+					// does not come back: the broker holds the end against a
+					// registration with the same not_after. The next agent
+					// ends the routes its lease no longer holds, and the
+					// broker ends them at not_after. The egress is put back
+					// all the same, since that agent can swap it in again.
+					//
+					// The routes of a sandbox that passed to another
+					// deployment end here: see routeEnder.keepOurs. The view
+					// is read again, or one that passed since the last tick
+					// would be taken for this deployment's.
+					rs.view.refresh()
+					rx.routes.keepOurs()
+				}
+				c.releaseAndSend(ctx, rs, rx)
+				return gateError(reason, transient)
+			}
+			if np.unread != nil {
+				logf("the host record could not be read from brig's secret store (%s); going on with the record this agent holds",
+					cleanReason(np.unread))
+			}
+			if managed && np.rec.HostKey != p.rec.HostKey {
+				// brig host enroll ran again. The client and the chain signer
+				// hold the key and the identity the agent started with, and
+				// only a fresh agent builds them anew: this one would renew
+				// the lease with the new key and report with the old one.
+				// That agent goes on with this deployment's relaxations.
+				logf("%s; exiting", errReenrolled)
+				c.releaseMoved(rs, rx)
+				return errReenrolled
 			}
 			p = np
 			rs.rec.Store(&np.rec)
@@ -452,41 +675,197 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 		rs.view.refresh()
 		filter.refresh(rs.view.Mine())
 		live := len(rs.view.Running()) > 0
-		if rn.step(ctx, now, p.rec, live) {
+		open := true
+		if managed {
+			if err := ml.step(ctx, now, p.rec); err != nil {
+				again, unread := c.reenrolled(p.rec)
+				if again {
+					// The refusal, whatever it says, is of the key this agent
+					// holds, not of the one stored now. Marking the record
+					// would clear a key whose one-time token is already
+					// spent, and an end that no restart fixes would leave
+					// the new record with no agent. The next agent goes on
+					// with this deployment's relaxations.
+					logf("%s; exiting", errReenrolled)
+					c.releaseMoved(rs, rx)
+					return errReenrolled
+				}
+				if errors.Is(err, hostlease.ErrRevoked) {
+					if unread != nil {
+						// Whether the stored key is the refused one is not
+						// known, so nothing is marked. A fresh agent asks
+						// again with the key that is stored.
+						logf("the deployment revoked the host key this agent holds; the host record could not be read from brig's secret store (%s), so it is not marked revoked",
+							cleanReason(unread))
+						c.releaseAndSend(ctx, rs, rx)
+						return fmt.Errorf("the deployment revoked the host key, and the host record could not be read: %w", unread)
+					}
+					c.markRevoked(p.rec.Deployment, logf)
+				}
+				c.releaseAndSend(ctx, rs, rx)
+				return err
+			}
+			open = ml.usable(now)
+		} else if rn.step(ctx, now, p.rec, live) {
 			c.markRevoked(p.rec.Deployment, logf)
-			return
+			c.releaseAndSend(ctx, rs, rx)
+			return nil
 		}
-		before := rs.r.Stats().Sent
-		rs.r.Tick(ctx, now)
-		rs.scannedOnce.Do(func() { close(rs.scanned) })
-		after := rs.r.Stats().Sent
+		// A managed host with no unexpired managed lease reports nothing,
+		// as a laptop's agent with no lease does not start.
+		var before, after int
+		if open {
+			// After the renewal, so a relaxation the fresh lease gained or
+			// lost is applied in the same tick, and before the report, so its
+			// lines go in it.
+			rx.step(now, p.rec, rs.view.RunningScopes())
+			rx.routes.step(now, p.rec)
+			before = rs.r.Stats().Sent
+			rs.r.Tick(ctx, now)
+			rs.scannedOnce.Do(func() { close(rs.scanned) })
+			after = rs.r.Stats().Sent
+		}
 		if live || after > before {
 			lastActive = now
 		}
-		if live && now.Sub(lastHeartbeat) >= hb {
+		if open && (live || managed) && now.Sub(lastHeartbeat) >= hb {
 			lastHeartbeat = now
-			if refused, reason := c.beat(ctx, rs.r); refused {
-				if c.reenrolled(p.rec) {
+			accepted, refused, reason := c.beat(ctx, rs.r)
+			if accepted {
+				beatRefused = false
+			}
+			if refused && managed {
+				// The managed lease route says why, and whether it is for good:
+				// it is asked at once rather than at the next half-life. Only
+				// the first refusal in a row does so: a deployment that goes on
+				// refusing would otherwise be asked for a lease, and the log
+				// given a line, at each heartbeat whatever the back-off.
+				if !beatRefused {
+					beatRefused = true
+					logf("the deployment refused a heartbeat: %s; asking it for a lease", reason)
+					ml.askNow()
+				}
+			} else if refused {
+				again, unread := c.reenrolled(p.rec)
+				if again {
 					// brig login enrolled the host again and the deployment
 					// renewed its key: the refusal is of the key this agent
 					// started with, not of the host. It exits without the stop
-					// marker, so the next run starts an agent with the new key.
+					// marker, so the next run starts an agent with the new key,
+					// which goes on with this deployment's relaxations.
 					logf("the host was enrolled again since this agent started; exiting")
-					return
+					c.releaseMoved(rs, rx)
+					return nil
+				}
+				if unread != nil {
+					// Whether the host was enrolled again is not known, so
+					// the refusal may be of a key a login replaced. The marker
+					// would then keep the host silent until the next login;
+					// without it, the next run starts an agent that asks again.
+					logf("the deployment refused this host: %s; the host record could not be read from brig's secret store (%s), so the agent exits without the stop marker",
+						reason, cleanReason(unread))
+					c.releaseAndSend(ctx, rs, rx)
+					return nil
 				}
 				c.markStopped(stateDir, reason, logf)
-				return
+				c.releaseAndSend(ctx, rs, rx)
+				return nil
 			}
 		}
-		if !live && now.Sub(lastActive) >= idle {
+		// A revert still asked again inside its bound keeps the agent: it is
+		// the only one that knows to put that sandbox's base back. A managed
+		// host's agent runs under systemd and never ends for being idle.
+		if !managed && !live && now.Sub(lastActive) >= idle && !rx.pending(now) && !rx.routes.pending(now) {
 			logf("no sandbox live and nothing unsent for %s; exiting", idle)
-			return
+			return nil
 		}
 		if !c.waitTick(ctx, t, stateDir) {
+			if ctx.Err() != nil {
+				// A signal: systemd stops a managed host's agent with SIGTERM,
+				// and a laptop's can be sent one too. The sandboxes are the
+				// host's, not the agent's: they are left running as they are,
+				// but for what a relaxation gave one that passed to another
+				// deployment. ctx is over by now, so releaseMoved takes none.
+				logf("asked to stop; exiting and leaving the sandboxes running")
+				c.releaseMoved(rs, rx)
+				return nil
+			}
 			logf("a stop marker was written; exiting")
-			return
+			reason, _ := hostlease.ReadStopMarker(stateDir, c.Deployment)
+			c.releaseOnStop(ctx, reason, rs, rx)
+			return stopMarkerError(reason)
 		}
 	}
+}
+
+// finalSendBudget bounds the one report an exiting agent sends after
+// release, so a deployment that does not answer cannot hold the exit. With
+// releaseBudget it stays under the five seconds brig logout waits for the
+// agent's lock; past that, logout prints that the agent is still stopping.
+// A variable so the tests can shorten it.
+var finalSendBudget = 2 * time.Second
+
+// releaseAndSend takes the relaxations this agent put in force off the
+// sandboxes and ends the routes a relaxation let them start with, then sends
+// the reverted lines it wrote. The loop's only send is the report of each
+// tick, and an agent that exits sends nothing more: after brig logout the host
+// record is gone, so no later agent would send them either, and the deployment
+// would show the sandboxes relaxed until not_after. The send is best effort;
+// what it could not send stays in the journal for the next agent.
+func (c Config) releaseAndSend(ctx context.Context, rs *reporterState, rx *relaxer) {
+	now := c.Now()
+	// Beside the reverts, under the one budget.
+	budget := time.NewTimer(releaseBudget)
+	defer budget.Stop()
+	wait := rx.routes.release(now)
+	reverted := rx.release(now)
+	wait(budget.C)
+	if reverted == 0 {
+		return
+	}
+	sctx, cancel := context.WithTimeout(ctx, finalSendBudget)
+	defer cancel()
+	rs.r.Tick(sctx, c.Now())
+}
+
+// releaseOnStop is releaseAndSend for an agent that saw the stop marker,
+// except for a marker written only to restart it (see hostlease.RestartOnly).
+// A restart would otherwise revert every relaxation still granted and send
+// reverted lines for them, and the next agent would swap them back in. That
+// agent's first step reconciles instead: it reverts a sandbox its lease holds
+// no relaxation for, and swaps in the one it holds. See releaseMoved for what
+// ends here.
+func (c Config) releaseOnStop(ctx context.Context, reason string, rs *reporterState, rx *relaxer) {
+	if hostlease.RestartOnly(reason) {
+		c.releaseMoved(rs, rx)
+		return
+	}
+	c.releaseAndSend(ctx, rs, rx)
+}
+
+// releaseMoved ends the routes and the relaxed egress of the sandboxes that
+// passed to another deployment, and leaves those of this deployment's, for an
+// agent that exits with another one to follow it: see routeEnder.keepOurs. The
+// view is read again, or a sandbox that passed since the last tick would be
+// taken for this deployment's. The next agent sends the reverted lines, which
+// stay in the journal.
+//
+// It takes no context, as the one of an agent stopped by a signal is over
+// already and would end the release before it began. releaseBudget bounds the
+// wait for the ends and the reverts instead. It does not cover the refresh,
+// which is the same listing of the runtime that each tick makes and has no
+// bound of its own.
+func (c Config) releaseMoved(rs *reporterState, rx *relaxer) {
+	rs.view.refresh()
+	rx.routes.keepOurs()
+	rx.keepOurs(rs.view.RunningScopes())
+	now := c.Now()
+	// Beside the reverts, under the one budget, as in releaseAndSend.
+	budget := time.NewTimer(releaseBudget)
+	defer budget.Stop()
+	wait := rx.routes.release(now)
+	rx.release(now)
+	wait(budget.C)
 }
 
 // stopCheck is how often the agent looks for the stop marker between ticks.
@@ -516,22 +895,34 @@ func (c Config) waitTick(ctx context.Context, t *time.Ticker, stateDir string) b
 
 // beat sends a signed empty events batch. A deployment that refuses the key or
 // the signature, or says reporting is not granted, answers 401 or 403; the
-// agent treats that as a refusal and stops. Any other error is transient and
+// laptop's agent treats that as a refusal and stops, and a managed host's asks
+// for a lease. Any other error is transient, neither accepted nor refused, and
 // the next heartbeat tries again.
-func (c Config) beat(ctx context.Context, r *controlroom.Reporter) (refused bool, reason string) {
+func (c Config) beat(ctx context.Context, r *controlroom.Reporter) (accepted, refused bool, reason string) {
 	_, err := r.Client.IngestEvents(ctx, nil)
 	var se *controlroom.StatusError
 	if errors.As(err, &se) && (se.Status == http.StatusUnauthorized || se.Status == http.StatusForbidden) {
-		return true, se.Error()
+		return false, true, se.Error()
 	}
-	return false, ""
+	return err == nil, false, ""
 }
 
+// errReenrolled ends brig host serve when the stored record holds another host
+// key than the agent's. It does not match ErrNoRestart: the agent systemd
+// starts next serves the new record.
+var errReenrolled = errors.New("the host was enrolled again since this agent started")
+
 // reenrolled reports whether the host record now holds another host key than
-// rec, the record this agent started with: brig login enrolled the host again.
-func (c Config) reenrolled(rec hostlease.HostRecord) bool {
+// rec, the record this agent started with: brig login, or brig host enroll for
+// a managed host, enrolled the host again.
+// A store that failed to answer is returned as unread: then it is not known.
+// A record that is gone or damaged was not enrolled again.
+func (c Config) reenrolled(rec hostlease.HostRecord) (again bool, unread error) {
 	now, err := hostlease.LoadRecord(context.Background(), c.OpenStore, c.Deployment)
-	return err == nil && now.HostKey != rec.HostKey
+	if unanswered(err, c.serve) {
+		return false, err
+	}
+	return err == nil && now.HostKey != rec.HostKey, nil
 }
 
 // markStopped writes the stop marker so no run starts an agent for this
@@ -555,19 +946,15 @@ func (c Config) markRevoked(deployment string, logf func(string, ...any)) {
 
 // runtimeName is the runtime the sandboxes are reported under: the kind of rt,
 // the runtime the agent lists and stops them with, which is the one brig ls
-// drives. The platform alone does not say: a Linux host that carries hull runs
-// its sandboxes on hull, and BRIG_RUNTIME names either runtime anywhere. With
-// no runtime, or one that names no kind, it is the platform's default.
+// drives. With no runtime, or one that names no kind, it is hull, the one
+// runtime brig drives on every platform.
 func runtimeName(rt sandboxRuntime) string {
 	if k, ok := rt.(interface{ Kind() string }); ok {
 		if kind := k.Kind(); kind != "" {
 			return kind
 		}
 	}
-	if runtime.GOOS == "darwin" {
-		return "hull"
-	}
-	return "nerdctl"
+	return "hull"
 }
 
 func orDefault(d, def time.Duration) time.Duration {

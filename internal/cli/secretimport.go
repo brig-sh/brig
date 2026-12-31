@@ -147,6 +147,21 @@ func (o importOptions) awsFlagName() string {
 	return "--session-duration"
 }
 
+// cloudFlagName is the first aws or gcloud flag the line carried, or "" when
+// it carried none. --identity is both sources' flag, so it counts here on its
+// own.
+func (o importOptions) cloudFlagName() string {
+	switch {
+	case o.awsOnlyFlag():
+		return o.awsFlagName()
+	case o.anyGCloudFlag():
+		return o.gcloudFlagName()
+	case o.identity != "":
+		return "--identity"
+	}
+	return ""
+}
+
 func hasAWSSource(d profile.SecretDecl) bool {
 	for _, s := range d.SourceList() {
 		if s.From == profile.SourceAWS {
@@ -226,6 +241,20 @@ func importSecrets(out io.Writer, args []string) error {
 	// a different one for each.
 	// The gcloud flags follow the same rules. The two sets never share a
 	// line: each names one secret, so a line with both names two.
+	//
+	// Nor does either set share a line with --from-command. The command's
+	// stdout is the value stored, and no pointer is built from the flags, so
+	// checkCloudFlags would pass them on an aws or gcloud secret and they
+	// would go nowhere. --policy-arns is the sharp case: the user believes
+	// the session is narrowed, and what is stored is whatever the command
+	// printed. Refused here, the command has not run and the store is not
+	// open.
+	if o.command {
+		if f := o.cloudFlagName(); f != "" {
+			return fmt.Errorf("%s does not combine with --from-command: the command's output is "+
+				"the value stored, so no aws or gcloud flag reaches it. Drop one of the two", f)
+		}
+	}
 	if o.awsOnlyFlag() && o.anyGCloudFlag() {
 		return errors.New("the aws and gcloud flags fill different secrets; import each on its own line")
 	}

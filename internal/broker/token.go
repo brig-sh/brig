@@ -52,7 +52,8 @@ func verify(key []byte, token, sandbox, route string, now time.Time) (claims, er
 }
 
 // Mint returns a session token for one route of a registered sandbox, valid
-// for ttl from now.
+// for ttl from now. A route that has ended gets none, and the error is a
+// *RouteEndedError.
 //
 // The caller delivers it to the guest in place of the credential. The broker
 // only verifies tokens, so a guest cannot mint one: it holds neither the host
@@ -66,10 +67,15 @@ func (h *Handler) Mint(sandbox, session, route string, ttl time.Duration) (strin
 	if sb == nil {
 		return "", fmt.Errorf("sandbox %q is not registered with the broker", sandbox)
 	}
-	if _, ok := sb.routes[route]; !ok {
+	rt, ok := sb.routes[route]
+	if !ok {
 		return "", fmt.Errorf("sandbox %s has no route %q", sandbox, route)
 	}
-	exp := h.now().Add(ttl).Unix()
+	now := h.now()
+	if ended := rt.ended(now); ended != nil {
+		return "", ended
+	}
+	exp := now.Add(ttl).Unix()
 	tok, err := mint(sb.key, claims{
 		Sandbox: sandbox,
 		Session: session,

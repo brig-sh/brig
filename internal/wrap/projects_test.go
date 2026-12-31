@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/brig-sh/brig/internal/runtime"
 )
 
 // projectEntry is the entry a session of target in root would record.
@@ -181,5 +183,87 @@ func TestAProjectAndTheStateDirectoryMayNotContainEachOther(t *testing.T) {
 	t.Setenv("BRIG_STATE_DIR", project+"-state")
 	if err := CheckProjectState(project); err != nil {
 		t.Errorf("a sibling state directory: %v", err)
+	}
+}
+
+// The egress resolver's control socket, which takes a swap that relaxes a
+// sandbox's egress, lives in the egress directory under the gateway
+// directory. A host directory a guest mounts may not hold the gateway
+// directory, nor lie inside the egress directory: the guest runs as you, and
+// the socket's mode does not keep it out. The guest home and the project are
+// checked at the boot, where the backend is known; CheckProjectState runs
+// before it is, and leaves the gateway directory to the boot.
+func TestAMountMayNotReachTheGatewayDirectory(t *testing.T) {
+	isolateState(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := filepath.Join(base, "home", "gw")
+	t.Setenv("BRIG_GATEWAY_DIR", gw)
+	t.Setenv("BRIG_STATE_DIR", filepath.Join(base, "state"))
+	home := filepath.Join(base, "home")
+
+	if err := CheckProjectState(home); err != nil {
+		t.Errorf("CheckProjectState of a project holding the gateway directory: %v", err)
+	}
+	for name, c := range map[string]*Config{
+		"a guest home holding the gateway directory": {Workspace: home},
+		"a project holding the gateway directory":    {Workspace: filepath.Join(base, "w"), Project: home, ProjectReal: home},
+		"a guest home that is the gateway directory": {Workspace: gw},
+		"a guest home inside the egress directory":   {Workspace: filepath.Join(gw, "egress", "x")},
+		"a project inside the egress directory":      {Workspace: filepath.Join(base, "w"), Project: filepath.Join(gw, "egress"), ProjectReal: filepath.Join(gw, "egress")},
+	} {
+		if err := c.mountRefusal(); err == nil {
+			t.Errorf("%s was not refused", name)
+		}
+	}
+	// A guest home brig chose lies inside the gateway directory by default,
+	// under homes/, and is fine. So is a sibling.
+	for name, c := range map[string]*Config{
+		"a home beside the egress directory": {Workspace: filepath.Join(gw, "homes", "brig-x")},
+		"a sibling":                          {Workspace: filepath.Join(base, "home2"), Project: filepath.Join(base, "repo"), ProjectReal: filepath.Join(base, "repo")},
+	} {
+		if err := c.mountRefusal(); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// Only a runtime that bind-mounts the guest home and the project is held to
+// the gateway refusal. A container that shares the host kernel connects to a
+// host unix socket through a bind mount; a hull microVM, on vz, hvi or
+// Linux, gets its shares over virtio-fs or 9p, where a socket file has
+// nothing behind it in the guest. So `--home ~` holding the gateway directory
+// runs on hull, and is refused on a runtime brig cannot name: only hull is
+// known to mount over virtio-fs or 9p.
+func TestTheGatewayRefusalFollowsTheBackend(t *testing.T) {
+	isolateState(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := filepath.Join(base, "home", "gw")
+	t.Setenv("BRIG_GATEWAY_DIR", gw)
+	t.Setenv("BRIG_STATE_DIR", filepath.Join(base, "state"))
+	home := filepath.Join(base, "home")
+	mounts := map[string]func(rt runtime.Runtime) *Config{
+		"a guest home holding the gateway directory": func(rt runtime.Runtime) *Config {
+			return &Config{Runtime: rt, Workspace: home}
+		},
+		"a project inside the egress directory": func(rt runtime.Runtime) *Config {
+			p := filepath.Join(gw, "egress")
+			return &Config{Runtime: rt, Workspace: filepath.Join(base, "w"), Project: p, ProjectReal: p}
+		},
+	}
+	for name, mount := range mounts {
+		for _, kind := range []string{"other"} {
+			if err := mount(&kindRecorder{kind: kind}).mountRefusal(); err == nil {
+				t.Errorf("%s on %s was not refused", name, kind)
+			}
+		}
+		if err := mount(&kindRecorder{kind: "hull"}).mountRefusal(); err != nil {
+			t.Errorf("%s on hull: %v", name, err)
+		}
 	}
 }

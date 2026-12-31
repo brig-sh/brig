@@ -13,6 +13,7 @@ import (
 	"syscall"
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
+	"github.com/brig-sh/brig/internal/injector"
 	"github.com/brig-sh/brig/internal/profile"
 )
 
@@ -36,18 +37,14 @@ const gcloudDir = ".config/gcloud"
 // prefix. The preset's own variables, CLOUDSDK_API_ENDPOINT_OVERRIDES_* and
 // CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE, are not on it.
 //
-// CLOUDSDK_AUTH_ACCESS_TOKEN_FILE is on it too, although the guest sets it to
-// the route's token: from the profile it can as well name a token that a
-// files: binding puts in the guest, which gcloud would use in place of the
-// route while the run names the route's identity.
+// CLOUDSDK_AUTH_ACCESS_TOKEN_FILE is on it too, although brig sets it to the
+// file it writes the route's token to: from the profile it would name another
+// file, such as a token that a files: binding puts in the guest, which gcloud
+// would use in place of the route while the run names the route's identity.
 var gcpShadowVars = []string{
 	"GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG", "CLOUDSDK_CORE_ACCOUNT",
 	"CLOUDSDK_ACTIVE_CONFIG_NAME", "CLOUDSDK_AUTH_", "GCE_METADATA_",
 }
-
-// gcpTokenFileVar is the variable the guest sets itself to the file it writes
-// the route's session token to.
-const gcpTokenFileVar = "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE"
 
 // gcpShadow reports whether name is on gcpShadowVars.
 func gcpShadow(name string) bool {
@@ -101,8 +98,8 @@ func (c *Config) gcpShadowRefusal() error {
 	}
 	msg := fmt.Sprintf("gcp route %s: %s hands the guest %s, which can select a Google identity other than "+
 		"the route's; remove %s from the profile and BRIG_FORWARD_ENV", c.gcpList(), c.subject(), strings.Join(shadow, ", "), it)
-	if slices.Contains(shadow, gcpTokenFileVar) {
-		msg += "; the guest sets " + gcpTokenFileVar + " itself"
+	if slices.Contains(shadow, v1alpha1.GCPTokenFileVar) {
+		msg += "; brig sets " + v1alpha1.GCPTokenFileVar + " to " + injector.GuestGCPTokenPath + " itself"
 	}
 	if slices.Contains(shadow, "HOME") {
 		msg += "; HOME must be the guest home, " + c.Profile.GuestHome

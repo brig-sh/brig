@@ -125,10 +125,14 @@ func reportCmd(stdout, stderr io.Writer, args []string) error {
 		if timedOut {
 			in.TimedOut++
 		}
+		in.Paused, in.PauseUnknown, timedOut = reportPaused(rt, name)
+		if timedOut {
+			in.TimedOut++
+		}
 		in.SessionRecord = reportSessionRecord(cfg)
 		var gw runtime.GatewayFiles
 		in.Logs, gw = reportLogs(cfg, rt, name)
-		in.GatewayPIDFile, in.GatewayAlways, in.GatewayOwns = gw.PID, gw.Always, gw.Owns
+		in.GatewayPIDFile, in.GatewayOwns = gw.PID, gw.Owns
 		in.Tmpfs = reportTmpfs(cfg.Profile)
 	}
 	return writeReport(stdout, stderr, f, rt, in)
@@ -403,6 +407,39 @@ func reportRunning(rt runtime.Runtime, name string) (bool, string, bool) {
 		return res.ok, "", false
 	case <-time.After(reportStepTimeout):
 		return false, "the runtime did not answer within " + reportStepTimeout.String(), true
+	}
+}
+
+// reportPaused asks whether the sandbox name is paused. The first value is set
+// only on a positive answer, and keeps the report out of the sandbox. The
+// second says why the state could not be read, and the third whether that was a
+// timeout. A report is how a broken runtime is diagnosed, so an unread state
+// holds nothing back.
+func reportPaused(rt runtime.Runtime, name string) (string, string, bool) {
+	reader, ok := rt.(runtime.PauseReader)
+	if !ok {
+		return "", "", false
+	}
+	type result struct {
+		paused bool
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		paused, err := reader.Paused(name)
+		done <- result{paused, err}
+	}()
+	select {
+	case res := <-done:
+		switch {
+		case res.err != nil:
+			return "", "the runtime said: " + res.err.Error(), false
+		case res.paused:
+			return wrap.ErrSandboxPaused.Error(), "", false
+		}
+		return "", "", false
+	case <-time.After(reportStepTimeout):
+		return "", "the runtime did not answer within " + reportStepTimeout.String(), true
 	}
 }
 

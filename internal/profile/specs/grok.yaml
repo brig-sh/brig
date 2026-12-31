@@ -24,3 +24,22 @@ env:
 headless: true
 mem: 4096
 cpus: 4
+
+# Installs one plugin of plugins: $1 is its name, $2 its GitHub
+# repository and $3 the ref to install from, or empty. It can run again for a
+# plugin that is there.
+#
+# grok refuses to add a marketplace it has, at any ref. One at the ref asked for
+# is what the install needs. One at another ref is an error: to move it, it must
+# be removed, and that uninstalls every plugin that came from it.
+# --trust answers the question grok asks.
+pluginInstall: |
+  grok plugin marketplace add "$2" ${3:+--git-ref "$3"} || {
+    want='"scope"'
+    [ -z "$3" ] || want="\"gitRef\":\"$3\""
+    case "$(grok plugin marketplace list --json | tr -d ' \n')" in
+      *"\"gitUrl\":\"https://github.com/$2.git\",$want"*) ;;
+      *) echo "grok does not have $2 at ${3:-its default branch}"; exit 1 ;;
+    esac
+  }
+  grok plugin install "$1@$2" --trust

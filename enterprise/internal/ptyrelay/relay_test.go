@@ -139,6 +139,9 @@ func TestOutputReachesOuterAndTeeUnchanged(t *testing.T) {
 	if got := tee.Bytes(); string(got) != want {
 		t.Errorf("tee = %q, want %q", got, want)
 	}
+	// The outer terminal is read by its own goroutine, so the output can
+	// reach it after run returns.
+	o.waitFor(t, want)
 	if got := o.bytes(); string(got) != want {
 		t.Errorf("outer = %q, want %q", got, want)
 	}

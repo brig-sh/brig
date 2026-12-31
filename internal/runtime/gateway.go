@@ -122,6 +122,25 @@ func gatewayDir() (string, error) {
 	return filepath.Join(home, ".brig"), nil
 }
 
+// GatewayDir is the directory of the gateways' sockets and records, the
+// egress directory among them.
+func GatewayDir() (string, error) { return gatewayDir() }
+
+// EgressDir is the directory where the egress resolvers of the nerdctl
+// runtime, which brig no longer drives, kept their records and control
+// sockets. A resolver of a sandbox that brig rm --forget left running still
+// listens there, and a control socket takes a swap that relaxes a sandbox's
+// egress. wrap refuses a mount that reaches it on any runtime other than hull.
+// See mountRefusal in internal/wrap/run.go for why a guest of hull cannot
+// connect to a socket through its mount.
+func EgressDir() (string, error) {
+	dir, err := gatewayDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "egress"), nil
+}
+
 // gatewaySocket is the control socket of the shared gateway.
 //
 // One gateway serves every sandbox that asked for the shared network. That is
@@ -519,7 +538,8 @@ func listensOn(pid int, sock string) bool {
 //
 // A gateway already running to serve something else is replaced rather than
 // reused. Its network and its rules are both read once, when it starts, so a
-// running one cannot be told a new rule or moved to another subnet -- and
+// running one cannot be moved to another subnet or given new base rules. A
+// swap (egressswap.go) changes its rules only until a deadline -- and
 // reusing it would enforce the policy as it stood when the sandbox last
 // booted, or route guests on a network the process on the other end does not
 // serve. Restarting is safe here because this runs before the guest attaches.
@@ -799,6 +819,8 @@ func (e Egress) divertArgs(gw netip.Addr) []string {
 	}
 	return args
 }
+
+func (r DivertRoute) arg() string { return net.JoinHostPort(r.Host, strconv.Itoa(r.Port)) }
 
 // gatewayDivert is one route as hull's gateway takes it: host:port=socket.
 func gatewayDivert(r DivertRoute, socket string) string {

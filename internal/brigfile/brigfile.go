@@ -28,6 +28,8 @@ import (
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"sigs.k8s.io/yaml"
+
+	"github.com/brig-sh/brig/internal/profile"
 )
 
 // FileName is the name of the file Discover looks for.
@@ -85,13 +87,28 @@ type Target struct {
 	Profile string `json:"profile"`
 	// Policies are policy aliases, each at most once.
 	Policies []string `json:"policies,omitempty"`
-	// Overrides changes the size or image of the profile for this target.
+	// Overrides changes the size, image or plugins of the profile for this
+	// target.
 	Overrides *Overrides `json:"overrides,omitempty"`
 	// Args are the arguments the guest command gets when the run gives none.
 	Args []string `json:"args,omitempty"`
+	// ProjectDir is the directory the target mounts as its project, relative
+	// to the directory that holds the Brigfile. Empty and "." mount that
+	// directory itself; none mounts no project, and the agent starts in an
+	// empty /work in the sandbox. It never leaves the Brigfile's directory:
+	// Parse refuses a path that climbs out, and the run refuses one that goes
+	// through a link.
+	ProjectDir string `json:"projectDir,omitempty"`
 }
 
-// Overrides is what a target may change about its profile. Each field is a
+// ProjectDirNone is the projectDir that mounts no project.
+const ProjectDirNone = "none"
+
+// MountsNoProject reports whether the target mounts no host directory as its
+// project.
+func (t Target) MountsNoProject() bool { return t.ProjectDir == ProjectDirNone }
+
+// Overrides is what a target may change about its profile. A single value is a
 // pointer so that a value written as 0 or "" is refused, not read as unset.
 type Overrides struct {
 	// CPUs is the vCPU count.
@@ -100,6 +117,9 @@ type Overrides struct {
 	Mem *int `json:"mem,omitempty"`
 	// Image is the guest image.
 	Image *string `json:"image,omitempty"`
+	// Plugins are agent plugins to install besides the profile's own. One
+	// with the name of a plugin of the profile replaces it.
+	Plugins []profile.Plugin `json:"plugins,omitempty"`
 }
 
 // Parse decodes a Brigfile and checks it on its own: its fields, its names,
@@ -291,6 +311,13 @@ func (p Project) validateTarget(name string, t Target) error {
 		}
 		seen[alias] = true
 	}
+	switch t.ProjectDir {
+	case "", ".", ProjectDirNone:
+	default:
+		if err := checkRef(t.ProjectDir); err != nil {
+			return fmt.Errorf("%s.projectDir: %w", where, err)
+		}
+	}
 	if o := t.Overrides; o != nil {
 		if o.CPUs != nil && *o.CPUs <= 0 {
 			return fmt.Errorf("%s.overrides.cpus: %d is not greater than zero", where, *o.CPUs)
@@ -300,6 +327,9 @@ func (p Project) validateTarget(name string, t Target) error {
 		}
 		if o.Image != nil && !imageRef(*o.Image) {
 			return fmt.Errorf("%s.overrides.image: %q is not an image reference", where, *o.Image)
+		}
+		if err := profile.ValidatePlugins(o.Plugins); err != nil {
+			return fmt.Errorf("%s.overrides.plugins: %w", where, err)
 		}
 	}
 	return nil

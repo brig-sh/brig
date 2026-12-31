@@ -114,6 +114,11 @@ func CheckHull(rt Runtime) error {
 // build the refusal names. Counting it as newer would let a build from before
 // the move through to the failure at the bundle that #791 is about.
 func hullBelowMinimum(out string) (have string, below bool) {
+	return hullBelow(out, MinHullVersion)
+}
+
+// hullBelow is hullBelowMinimum for any release, on the same terms.
+func hullBelow(out, release string) (have string, below bool) {
 	word := VersionToken(out)
 	if word == "" {
 		return "", false
@@ -122,8 +127,8 @@ func hullBelowMinimum(out string) (have string, below bool) {
 	if !ok || v.core == [3]int{} {
 		return word, false
 	}
-	minimum, _ := parseHullVersion(MinHullVersion)
-	return word, v.less(minimum)
+	want, _ := parseHullVersion(release)
+	return word, v.less(want)
 }
 
 // hullChannels are the channels hull publishes builds on, as its
