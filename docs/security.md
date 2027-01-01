@@ -2090,7 +2090,8 @@ Where the sign-in is kept:
   the plugins, the skills, the settings and `.claude.json` start empty or from
   Brig's own seed, in guest memory, and are gone when the sandbox stops.
 - `~/.config/anthropic`, where the CLI keeps a sign-in through an Anthropic
-  profile, is guest memory there too.
+  profile, is guest memory there too. So is `~/.brig-plugins`, Brig's note of
+  the plugins it installed, as the plugins go at a stop.
 - Every other run of the profile keeps its mounts.
 
 What the CLI starts with:
