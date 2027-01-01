@@ -210,7 +210,7 @@ func (p Policy) Blob(file, sig, cert string) Result {
 	if _, err := lookPath(p.Cosign); err != nil {
 		return Result{Policy: p, Outcome: NoTooling, Image: file}
 	}
-	out, err := run(nil, p.Cosign,
+	out, err := p.runCosign(nil,
 		"verify-blob",
 		"--certificate", cert,
 		"--signature", sig,
@@ -222,8 +222,12 @@ func (p Policy) Blob(file, sig, cert string) Result {
 		return Result{Policy: p, Outcome: Verified, Image: file}
 	}
 	if errors.Is(err, errTimedOut) {
-		return Result{Policy: p, Outcome: Unresolved, Image: file, TimedOut: true,
-			Detail: fmt.Sprintf("cosign did not answer within %s", cosignTimeout)}
+		detail := fmt.Sprintf("cosign did not answer within %s", cosignTimeout)
+		var waited *lockTimeoutError
+		if errors.As(err, &waited) {
+			detail = waited.Error()
+		}
+		return Result{Policy: p, Outcome: Unresolved, Image: file, TimedOut: true, Detail: detail}
 	}
 	detail := firstBlobLine(out, err)
 	if unreachable(out) {

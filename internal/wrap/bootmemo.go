@@ -52,6 +52,8 @@ type bootCheck struct {
 func checkBootBundle(policy verify.Policy, ref string) bootCheck {
 	check := bootCheck{at: bootCheckNow()}
 	check.res = checkDigest(policy, ref, "")
+	// It leads back to the run that asked, which a remembered check outlives.
+	check.res.Policy.Waiting = nil
 	if check.res.Outcome == verify.Verified {
 		check.files, check.filesErr = registryDigests(ref, check.res.Digest)
 	}

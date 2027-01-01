@@ -36,6 +36,23 @@ var (
 	checkDigest = verify.Policy.Verify
 )
 
+// waitNotice says once in this run that a check waits for another cosign, on
+// the line a long operation is reported on.
+func (c *Config) waitNotice() *verify.WaitNotice {
+	if c.cosignWait == nil {
+		c.cosignWait = verify.NewWaitNotice(func(what string) (end func()) {
+			if s := c.spinner(); s != nil {
+				return s.Spin(what)
+			}
+			if w := c.runtimeNotice(); w != nil {
+				fmt.Fprintf(w, "brig: %s...\n", what)
+			}
+			return func() {}
+		})
+	}
+	return c.cosignWait
+}
+
 // verifyImage checks the guest image before booting it, and decides what to
 // do about the answer.
 //
@@ -103,7 +120,9 @@ func (c *Config) verifyImage() error {
 // not be the same bytes -- the limitation documented in docs/security.md.
 func (c *Config) verifyTag() error {
 	end := c.phase("verifying " + c.Image)
-	res := checkTag(c.VerifyPolicy, c.Image)
+	policy := c.VerifyPolicy
+	policy.Waiting = c.waitNotice()
+	res := checkTag(policy, c.Image)
 	end()
 	c.imageCheck = &res
 
@@ -166,7 +185,9 @@ func (c *Config) verifyDigest() error {
 	// "no local copy" and raises no mismatch.
 	end := c.phase("verifying " + c.Image)
 	local, _ := c.Runtime.LocalDigest(c.Image)
-	res := checkDigest(c.VerifyPolicy, c.Image, local)
+	policy := c.VerifyPolicy
+	policy.Waiting = c.waitNotice()
+	res := checkDigest(policy, c.Image, local)
 	end()
 	c.imageCheck = &res
 
@@ -420,6 +441,8 @@ func (c *Config) checkBootSignature(fresh bool) error {
 	policy.Cosign = c.VerifyPolicy.Cosign
 	end := c.phase("verifying the boot assets " + ref)
 	key := bootCheckKey{ref: ref, mode: c.Verify, policy: policy}
+	// After the key: who hears about a wait is no part of the question.
+	policy.Waiting = c.waitNotice()
 	run := func() bootCheck { return checkBootBundle(policy, ref) }
 	var check bootCheck
 	remembered := false
@@ -892,6 +915,7 @@ func (c *Config) checkBundleRecord(assets runtime.BootAssets) error {
 		policy = verify.RuntimeBundlePolicy()
 	}
 	policy.Cosign = c.VerifyPolicy.Cosign
+	policy.Waiting = c.waitNotice()
 	end := c.phase("verifying the signed record of " + rec.Release)
 	res := policy.Blob(rec.Checksums, rec.Signature, rec.Cert)
 	end()

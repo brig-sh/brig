@@ -2,6 +2,7 @@ package verify
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -9,13 +10,18 @@ import (
 	"strings"
 )
 
-// timeoutDetail is Detail for a cosign cut off at cosignTimeout. It is built
-// here and not from cosign's output: what cosign printed before it was killed
-// is its deprecation warning, or nothing, and neither is the reason.
+// timeoutDetail is Detail for err, a cosign cut off at cosignTimeout or one
+// that did not get its turn. It is built here and not from cosign's output:
+// what cosign printed before it was killed is its deprecation warning, or
+// nothing, and neither is the reason.
 //
 // For a package brig publishes cosign never read the host's Docker config (see
 // cosignEnv), so a helper set there is not what it waited on and is not named.
-func (p Policy) timeoutDetail(ref string) string {
+func (p Policy) timeoutDetail(ref string, err error) string {
+	var waited *lockTimeoutError
+	if errors.As(err, &waited) {
+		return waited.Error()
+	}
 	detail := fmt.Sprintf("cosign did not answer within %s", cosignTimeout)
 	if p.anonymous(ref) {
 		return detail
@@ -117,7 +123,7 @@ func (p Policy) cosign(ref string, args ...string) (string, error) {
 		return "", err
 	}
 	defer cleanup()
-	return run(env, p.Cosign, args...)
+	return p.runCosign(env, args...)
 }
 
 // dockerConfig is the part of Docker's config.json that names credential
