@@ -710,6 +710,18 @@ func (m *managedCommander) onHost(sandbox string) (bool, error) {
 	return present, nil
 }
 
+// introspectEnv has the runtime of an introspection package attach its sensor to
+// each sandbox that it boots, and the agent gives the runtime its environment.
+const introspectEnv = "HULL_INTROSPECT"
+
+// introspectsRuns reports whether a sandbox would boot with the sensor. What the
+// sensor sees goes to a file of this host, model calls and requests included,
+// and it has no setting that keeps them out.
+func introspectsRuns() bool {
+	v := os.Getenv(introspectEnv)
+	return v != "" && v != "0"
+}
+
 // create boots the sandbox a create names, under the policy its lease
 // carries for it, and answers confirmed only once the runtime lists it
 // running. Everything is checked before the boot; a check that fails boots
@@ -761,6 +773,9 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	// Judged once more by arm, just before the boot.
 	if v1 != nil && !m.now().Before(v1.StopAt) {
 		return refused(failureStopAtNotArmed, "the stop_at of the create, "+v1.StopAt.UTC().Format(time.RFC3339)+", has passed")
+	}
+	if v1 != nil && introspectsRuns() {
+		return fail("%s is set in the environment of the agent, so the runtime would write what the session sends and receives to this host; nothing was started", introspectEnv)
 	}
 	running := m.createOf(cmd.Sandbox)
 	// The lease request ends with the agent or with the create.

@@ -179,6 +179,8 @@ func TestV1CreateRefusals(t *testing.T) {
 			arrange: func(_ *testing.T, v *v1Env) {
 				v.altered(func(l *loadedSandbox) { l.start = func() error { return notKept } })
 			}},
+		{name: "a runtime that introspects", unloaded: true,
+			arrange: func(t *testing.T, _ *v1Env) { t.Setenv("HULL_INTROSPECT", "1") }},
 		{name: "a stop time that has passed", stopAfter: time.Second, failure: failureStopAtNotArmed, unloaded: true,
 			arrange: func(_ *testing.T, v *v1Env) { v.clock.add(time.Second) }},
 		{name: "a stop time that passes during the load", failure: failureStopAtNotArmed,
