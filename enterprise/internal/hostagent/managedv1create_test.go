@@ -154,8 +154,61 @@ func TestV0CreateHasNoBootIDAndNoStopTime(t *testing.T) {
 	}
 }
 
+// The sensor keeps only a version 1 create from its boot, and only when it is on.
+func TestCreatesThatBootBesideTheIntrospectionVariable(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string
+		v1          bool
+	}{{"a version 0 create with the sensor on", "1", false}, {"a version 1 create with it off", "0", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := newV1CreateEnv(t)
+			t.Setenv("HULL_INTROSPECT", tc.value)
+			cmd, _ := v.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			if tc.v1 {
+				cmd, _ = v.v1Create(cid("c1"), webSpec, v.clock.now().Add(testStopAfter))
+			}
+			v.deliver(cmd)
+			v.runUntil(t, func() bool { return len(v.results()) == 1 })
+			if r := managedPayload(t, v.results()[0]); !r.Confirmed {
+				t.Errorf("result %+v, want confirmed", r)
+			}
+		})
+	}
+}
+
+// A profile can write the variable out, and brig can hand it to the runtime.
+func TestProfileIntrospects(t *testing.T) {
+	for body, want := range map[string]bool{
+		"{name: HULL_INTROSPECT, value: \"1\"}":     true,
+		"{name: HULL_INTROSPECT, value: \"false\"}": true,
+		"{name: HULL_INTROSPECT, value: \"0\"}":     false,
+		"{name: HULL_INTROSPECT_DIR, value: /tmp}":  false,
+	} {
+		state := fakerProfile(t)
+		blob := "name: faker\nimage: img\nguestHome: /home/faker\nbinary: agent\nmem: 1024\ncpus: 1\nenv:\n  - " + body + "\n"
+		if err := os.WriteFile(filepath.Join(os.Getenv("BRIG_PROFILE_DIR"), "faker.yaml"), []byte(blob), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := profile.Load(profile.Dir()); err != nil {
+			t.Fatal(err)
+		}
+		homes := newSandboxHomes(state, managedConnector)
+		if err := homes.fresh("brig-faker-build-1"); err != nil {
+			t.Fatal(err)
+		}
+		l, err := sandboxOps{rt: &sourcesGuest{}, logf: t.Logf}.load(createRequest{Profile: "faker", Name: "build-1",
+			Home: homes.path("brig-faker-build-1"), CPUs: 1, MemMB: 512, Policies: &wrap.PolicySet{}, NoHostCredentials: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l.Introspects != want {
+			t.Errorf("%s: the load says %v, want %v", body, l.Introspects, want)
+		}
+	}
+}
+
 // What a version 1 create cannot hold to boots nothing, and says which of the
-// three it was.
+// reasons it was.
 func TestV1CreateRefusals(t *testing.T) {
 	const open = `{"egress":{"default":"allow","deny":[{"host":"example.com"}]}}`
 	notKept := fmt.Errorf("%w: a source nobody heard of", wrap.ErrHostCredentials)
@@ -179,8 +232,10 @@ func TestV1CreateRefusals(t *testing.T) {
 			arrange: func(_ *testing.T, v *v1Env) {
 				v.altered(func(l *loadedSandbox) { l.start = func() error { return notKept } })
 			}},
-		{name: "a runtime that introspects", unloaded: true,
-			arrange: func(t *testing.T, _ *v1Env) { t.Setenv("HULL_INTROSPECT", "1") }},
+		{name: "an agent that introspects", failure: failureIntrospectionAttached, unloaded: true,
+			arrange: func(t *testing.T, _ *v1Env) { t.Setenv("HULL_INTROSPECT", "false") }},
+		{name: "a profile that introspects", failure: failureIntrospectionAttached,
+			arrange: func(_ *testing.T, v *v1Env) { v.altered(func(l *loadedSandbox) { l.Introspects = true }) }},
 		{name: "a stop time that has passed", stopAfter: time.Second, failure: failureStopAtNotArmed, unloaded: true,
 			arrange: func(_ *testing.T, v *v1Env) { v.clock.add(time.Second) }},
 		{name: "a stop time that passes during the load", failure: failureStopAtNotArmed,

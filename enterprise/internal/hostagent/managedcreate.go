@@ -41,6 +41,9 @@ const (
 	// failureStopAtNotArmed is of a create whose stop time passed before its
 	// sandbox was up, or that this host could not make sure to keep.
 	failureStopAtNotArmed = "stop_at_not_armed"
+	// failureIntrospectionAttached is of a create whose sandbox would boot with
+	// the introspection sensor.
+	failureIntrospectionAttached = "introspection_attached"
 )
 
 // errStopAtPassed ends the start of a version 1 create that is still going on
@@ -100,6 +103,8 @@ type loadedSandbox struct {
 	// StateInMemory and ManagedSettings are what the record keeps under the
 	// same names.
 	StateInMemory, ManagedSettings bool
+	// Introspects is whether the profile turns the introspection sensor on.
+	Introspects bool
 	// start builds the sandbox's env and starts it with its agent, and does
 	// not attach to it.
 	start func() error
@@ -138,6 +143,7 @@ func (o sandboxOps) load(req createRequest) (*loadedSandbox, error) {
 		NoHostCredentials: cfg.NoHostCredentials,
 		StateInMemory:     cfg.NoHostCredentials && signInDir(cfg.Profile) != "" && len(cfg.Profile.HostMounts()) == 0,
 		ManagedSettings:   len(req.Shares) > 0,
+		Introspects:       profileIntrospects(cfg.Profile),
 		start: func() error {
 			// What brig run --detach does: the env, then the sandbox up with
 			// its agent, and nothing attached.
@@ -717,9 +723,17 @@ const introspectEnv = "HULL_INTROSPECT"
 // introspectsRuns reports whether a sandbox would boot with the sensor. What the
 // sensor sees goes to a file of this host, model calls and requests included,
 // and it has no setting that keeps them out.
-func introspectsRuns() bool {
-	v := os.Getenv(introspectEnv)
-	return v != "" && v != "0"
+func introspectsRuns() bool { return introspectOn(os.Getenv(introspectEnv)) }
+
+// introspectOn is how the runtime reads the variable.
+func introspectOn(v string) bool { return v != "" && v != "0" }
+
+// profileIntrospects reports whether p writes the variable out as on. brig can
+// hand such a variable to the runtime in the runtime's own environment. One
+// that p writes out as off does not undo the agent's, as brig can also pass it
+// on the command line, which reaches the guest alone.
+func profileIntrospects(p profile.Profile) bool {
+	return slices.ContainsFunc(p.Env, func(b profile.EnvBinding) bool { return b.Name == introspectEnv && introspectOn(b.Value) })
 }
 
 // create boots the sandbox a create names, under the policy its lease
@@ -775,7 +789,7 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 		return refused(failureStopAtNotArmed, "the stop_at of the create, "+v1.StopAt.UTC().Format(time.RFC3339)+", has passed")
 	}
 	if v1 != nil && introspectsRuns() {
-		return fail("%s is set in the environment of the agent, so the runtime would write what the session sends and receives to this host; nothing was started", introspectEnv)
+		return refused(failureIntrospectionAttached, introspectEnv+" is on in the environment of the agent, as after `brig host introspection enable`, so the runtime would write what the sandbox sends and receives to this host. `brig host introspection disable` and a restart of the agent turn it off")
 	}
 	running := m.createOf(cmd.Sandbox)
 	// The lease request ends with the agent or with the create.
@@ -856,6 +870,8 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	switch {
 	case v1 != nil && !loaded.NoHostCredentials:
 		return refused(failureCredentialsNotExcluded, "the sandbox would start with the credentials of this host that its profile names")
+	case v1 != nil && loaded.Introspects:
+		return refused(failureIntrospectionAttached, "the profile sets "+introspectEnv+", so the runtime would write what the sandbox sends and receives to this host")
 	case v1 != nil && loaded.Egress.Default != v1alpha1.EgressDeny:
 		return notLoaded("the sandbox would start with its egress allowed by default")
 	case loaded.Sandbox != cmd.Sandbox:
