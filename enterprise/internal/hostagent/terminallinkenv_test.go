@@ -360,6 +360,29 @@ func (x *linkEnv) up(t *testing.T) (*hostConn, func()) {
 	return x.relay.conn(t, 1), stop
 }
 
+// served is the terminal connection of a commander with no agent around it, whose
+// locks and gate the test has, with the first generation started.
+func (x *linkEnv) served(t *testing.T, m *managedCommander, log *termAnswers) *hostConn {
+	t.Helper()
+	cfg := x.cfg.resolved()
+	p, ok, why := cfg.gate(x.stateDir).check()
+	if !ok {
+		t.Fatal(why)
+	}
+	x.out = &syncBuffer{}
+	x.terms.logf = func(f string, a ...any) { fmt.Fprintf(x.out, f+"\n", a...) }
+	x.terms.links = cfg.newTerminalLinks(x.terms)
+	cfg.terminals = x.terms
+	cfg.serveTerminals(p, m, x.terms.logf)
+	t.Cleanup(func() {
+		x.terms.links.endAll()
+		x.terms.links.wait()
+		noLinksLeft(t)
+	})
+	checkConfirmed(t, "the start", answerTo(t, m, log, x.startCommand("s1", startArgs(1, 1))), 1)
+	return x.relay.conn(t, 1)
+}
+
 // browser is one attachment at a browser. It holds the output to the rules of
 // the format as it comes: the counters follow each other, and so do the
 // offsets, but for a gap or a snapshot.
@@ -433,6 +456,12 @@ func (b *browser) renew() {
 func (b *browser) attach() *browser {
 	b.t.Helper()
 	b.grant()
+	return b.greeted()
+}
+
+// greeted takes the hello.
+func (b *browser) greeted() *browser {
+	b.t.Helper()
 	var hello map[string]string
 	if !waitFor(b.t, func() bool {
 		hello = b.conn.told("hello", b.id)

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1015,21 +1016,9 @@ func TestTerminalLinkKeepsContentToItself(t *testing.T) {
 // holds, holds up nobody else, and a stop closes the connection all the same.
 func TestTerminalLinkAttachWaitsAlone(t *testing.T) {
 	x := newLinkEnv(t)
-	cfg := x.cfg.resolved()
-	p, ok, why := cfg.gate(x.stateDir).check()
-	if !ok {
-		t.Fatal(why)
-	}
 	log := &termAnswers{}
 	m := x.commander(t, log)
-	x.terms.links = cfg.newTerminalLinks(x.terms)
-	cfg.terminals = x.terms
-	cfg.serveTerminals(p, m, t.Logf)
-	defer noLinksLeft(t)
-	defer x.terms.links.wait()
-	defer x.terms.links.endAll()
-	checkConfirmed(t, "the start", answerTo(t, m, log, x.startCommand("s1", startArgs(1, 1))), 1)
-	conn := x.relay.conn(t, 1)
+	conn := x.served(t, m, log)
 	a := x.browser(t, conn, 1, writes, 1).attach().resume(0, 0)
 	a.sees("ready")
 
@@ -1064,6 +1053,73 @@ func TestTerminalLinkAttachWaitsAlone(t *testing.T) {
 		t.Error("the end of the boot waited for the attach")
 	}
 	unlock()
+}
+
+// A renewal can come before its attachment is open, as that waits for the lock of
+// the sandbox. It is judged once the attachment is there, by the same rules, and
+// only so many of them wait.
+func TestTerminalLinkRenewalOfAPendingAttachment(t *testing.T) {
+	x := newLinkEnv(t)
+	log := &termAnswers{}
+	m := x.commander(t, log)
+	conn := x.served(t, m, log)
+	a := x.browser(t, conn, 1, writes, 1).attach().resume(0, 0)
+	a.sees("ready")
+	// pending is attachment n as it waits, after its renewals and once the agent
+	// has them, and open lets it go on.
+	pending := func(n int, renewals func(*browser)) (b *browser, open func()) {
+		t.Helper()
+		open = sync.OnceFunc(m.locks.lock(managedSandbox))
+		t.Cleanup(open)
+		b = x.browser(t, conn, n, writes, uint64(n))
+		b.grant()
+		renewals(b)
+		r := x.browser(t, conn, 100+n, reads, 0).attach()
+		r.conn.text(map[string]any{"type": "detach", "attachment": r.id})
+		return b, open
+	}
+
+	b, open := pending(2, func(b *browser) {
+		for range maxEarlyRenewals {
+			x.clock.add(10 * time.Second)
+			b.renew()
+		}
+	})
+	if conn.told("closed", b.id) != nil {
+		t.Fatalf("a renewal of a pending attachment was answered with %v", conn.told("closed", b.id))
+	}
+	open()
+	b.greeted().resume(0, 0)
+	conn.closed(t, a.id, "superseded")
+	// The first grant is over by now, and the last one is not.
+	x.clock.add(40 * time.Second)
+	b.acked(b.typed(1, "renewed\n"))
+	b.sees("got renewed")
+	b.renew()
+	b.acked(b.typed(1, "once more\n"))
+
+	// Each in its turn, as the epochs go up.
+	for i, c := range []struct {
+		what     string
+		renewals func(*browser)
+	}{
+		{"a serial left out", func(b *browser) { b.fields["serial"] = 2; b.renew() }},
+		{"another share", func(b *browser) { b.fields["client_share"] = termwiretest.NewClient(t).Share(); b.renew() }},
+		{"the first grant again", (*browser).grant},
+		{"too many", func(b *browser) {
+			for range maxEarlyRenewals + 1 {
+				b.renew()
+			}
+		}},
+	} {
+		bad, open := pending(3+i, c.renewals)
+		open()
+		conn.closed(t, bad.id, "bad_renewal")
+		b.acked(b.typed(1, c.what+"\n"))
+		if conn.told("hello", bad.id) != nil || conn.told("closed", b.id) != nil {
+			t.Errorf("%s: the attachment was opened, or ended the writer", c.what)
+		}
+	}
 }
 
 // A start whose program never ran is a generation of its own to a viewer, and

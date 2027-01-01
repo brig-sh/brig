@@ -129,7 +129,8 @@ func (it inputItem) cost() int { return len(it.data) + inputCost }
 func newTerminalLink(ls *terminalLinks, h terminalHost, rec sandboxRecord, s terminalStart, found bool) *terminalLink {
 	l := &terminalLink{links: ls, host: h, pace: ls.pace, sandbox: rec.Sandbox, session: rec.Terminal.Session, boot: rec.BootID,
 		booted: rec.BootedAt, opened: time.Now(), followW: newWakeup(), controlW: newWakeup(), inputW: newWakeup(),
-		attachments: attachments{epoch: rec.Terminal.Epoch, writer: rec.Terminal.Writer, pending: map[string]bool{}, ended: map[string]time.Time{}}}
+		attachments: attachments{epoch: rec.Terminal.Epoch, writer: rec.Terminal.Writer, pending: map[string]bool{}, ended: map[string]time.Time{},
+			early: map[string][]hoststmt.TerminalGrant{}}}
 	l.ctx, l.cancel = context.WithCancelCause(context.Background())
 	size := rec.Terminal.Size
 	if size == nil || size.Generation != s.Generation {
