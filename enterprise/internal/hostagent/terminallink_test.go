@@ -5,6 +5,7 @@ package hostagent
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -1242,7 +1243,7 @@ func TestTerminalLinkHoldsWhileTheGateIsClosed(t *testing.T) {
 			// What was on its way as the gate closed has come.
 			a.look()
 			r.look()
-			before := [2]int{a.read, r.read}
+			before := [2]int{a.carried(), r.carried()}
 			x.beside(t, "beside\n")
 			if !waitFor(t, func() bool { return x.screens[0].shows("got beside") }) {
 				t.Fatal("the program does not go on")
@@ -1250,8 +1251,13 @@ func TestTerminalLinkHoldsWhileTheGateIsClosed(t *testing.T) {
 			x.turnedAway(t, conn, 20, 7)
 			a.look()
 			r.look()
-			if now := [2]int{a.read, r.read}; now != before {
+			if now := [2]int{a.carried(), r.carried()}; now != before {
 				t.Errorf("the browsers got %v frames while the gate was closed, and %v before", now, before)
+			}
+			// Without these a browser takes the host for gone.
+			alive := [2]int{a.read, r.read}
+			if !waitFor(t, func() bool { a.look(); r.look(); return a.read > alive[0] && r.read > alive[1] }) {
+				t.Error("the browsers get no sign of life while the gate is closed")
 			}
 			for _, text := range c.sees {
 				if got := output(); strings.Contains(got, text) {
@@ -1358,6 +1364,167 @@ func TestTerminalLinkGateClosesDuringAnAttach(t *testing.T) {
 	a.sees("got on")
 	if conn.told("hello", b.id) != nil || conn.told("closed", a.id) != nil {
 		t.Error("the grant was answered, or ended the writer before")
+	}
+}
+
+// The gate can also close while the hello is signed, when the record has the new
+// writer. The attachment does not open, and the writer before it goes on.
+func TestTerminalLinkGateClosesDuringTheSignature(t *testing.T) {
+	x := newLinkEnv(t)
+	_, conn, gate := x.gated(t)
+	a := x.browser(t, conn, 1, writes, 1).attach().resume(0, 0)
+	a.sees("ready")
+	x.terms.links.mu.Lock()
+	l := x.terms.links.open[testBootID]
+	x.terms.links.mu.Unlock()
+	l.mu.Lock()
+	signer := l.host.signer
+	l.host.signer = closingSigner{signer, func() { gate.Store(false) }}
+	l.mu.Unlock()
+	for n, role := range map[int]string{2: writes, 3: reads} {
+		b := x.browser(t, conn, n, role, map[string]uint64{writes: 2, reads: 0}[role])
+		b.grant()
+		conn.closed(t, b.id, "unavailable")
+		if conn.told("hello", b.id) != nil || conn.told("closed", a.id) != nil {
+			t.Errorf("a grant to %s was answered, or ended the writer before", role)
+		}
+		gate.Store(true)
+	}
+	a.acked(a.typed(1, "on\n"))
+	a.sees("got on")
+}
+
+// closingSigner calls done after it signed.
+type closingSigner struct {
+	hoststmt.Signer
+	done func()
+}
+
+func (s closingSigner) Sign(statement []byte) ([]byte, error) {
+	defer s.done()
+	return s.Signer.Sign(statement)
+}
+
+// linkOfAWriter is a link with a writer that has its place, and no goroutine.
+func linkOfAWriter(t *testing.T, open *atomic.Bool) (*terminalLink, *terminalView) {
+	t.Helper()
+	v := &terminalView{id: "w", grant: hoststmt.TerminalGrant{TerminalAttachment: hoststmt.TerminalAttachment{Role: writes}}, gen: 1, resumed: true, placed: true}
+	l := &terminalLink{links: &terminalLinks{now: time.Now, logf: t.Logf}, host: terminalHost{permitted: open.Load},
+		pace: terminalPace{tick: time.Millisecond, alive: time.Hour}, followW: newWakeup(), controlW: newWakeup(), inputW: newWakeup(),
+		attachments: attachments{views: []*terminalView{v}, pending: map[string]bool{}, ended: map[string]time.Time{}, early: map[string][]hoststmt.TerminalGrant{}}}
+	l.ctx, l.cancel = context.WithCancelCause(t.Context())
+	l.cur = generation{start: "s", n: 1, cols: 80, rows: 24, screen: &fakeScreen{cols: 80, rows: 24}}
+	l.cur.ring.restart(0)
+	v.aliveAt = time.Now()
+	return l, v
+}
+
+// A question that is left to the terminal of a writer and never sent to it gets
+// the answer of the model, once and in its order. One that was sent does not: the
+// terminal may have answered it.
+func TestTerminalLinkAnswersWhatItsWriterWasNotAsked(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		do   func(l *terminalLink, v *terminalView, open *atomic.Bool)
+		want int
+	}{
+		{"it goes before it is asked", func(l *terminalLink, v *terminalView, _ *atomic.Bool) { l.endViewLocked(v, "") }, 1},
+		{"it goes after it was asked", func(l *terminalLink, v *terminalView, _ *atomic.Bool) {
+			if f, ok := l.nextOutputLocked(v); !ok || f.payload.Type() != termwire.TypeOutput {
+				t.Errorf("the writer is sent %+v", f)
+			}
+			l.endViewLocked(v, "")
+		}, 0},
+		{"it was asked more than are kept, and goes before the last", func(l *terminalLink, v *terminalView, _ *atomic.Bool) {
+			for range maxLeftAnswers + 1 {
+				if _, ok := l.nextOutputLocked(v); !ok {
+					t.Fatal("the writer is sent nothing")
+				}
+				l.output([]byte(cursorQuestion))
+			}
+			l.endViewLocked(v, "")
+		}, 1},
+		{"it falls out of the output", func(l *terminalLink, v *terminalView, _ *atomic.Bool) { l.snapshotLocked(v) }, 1},
+		{"the gate closes, and there is another question", func(l *terminalLink, _ *terminalView, open *atomic.Bool) {
+			open.Store(false)
+			l.output([]byte(cursorQuestion))
+		}, 2},
+		{"it is there", func(*terminalLink, *terminalView, *atomic.Bool) {}, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var open atomic.Bool
+			open.Store(true)
+			l, v := linkOfAWriter(t, &open)
+			l.output([]byte("$ " + cursorQuestion))
+			if len(l.queue) != 0 {
+				t.Fatalf("the model answers a question that a writer is to answer: %+v", l.queue)
+			}
+			c.do(l, v, &open)
+			answers := 0
+			for _, it := range l.queue {
+				answers += strings.Count(string(it.data), cursorAnswer)
+			}
+			if answers != c.want || c.want > 0 && l.cur.answered != l.cur.ring.end {
+				t.Errorf("the model gave %d answers, up to %d of %d, want %d", answers, l.cur.answered, l.cur.ring.end, c.want)
+			}
+		})
+	}
+}
+
+// sentClient is a supervisor that notes the input it is sent.
+type sentClient struct{ sent chan string }
+
+func (c sentClient) Send(m termsup.Message) error {
+	if in, ok := m.(termsup.Input); ok {
+		c.sent <- string(in.Data)
+	}
+	return nil
+}
+func (sentClient) Next() (termsup.Message, error) {
+	return termsup.Report{StartID: "s"}, nil
+}
+func (sentClient) Close() error { return nil }
+
+// A piece of input that was taken off the queue as the gate closed goes back to
+// its place, so that the answers of the model behind it pass.
+func TestTerminalLinkInputHeldByTheGateLetsAnswersPass(t *testing.T) {
+	var open, seen atomic.Bool
+	l, v := linkOfAWriter(t, &open)
+	// Open for the look at the queue alone, until the test opens it.
+	l.host.permitted = func() bool { return open.Load() || !seen.Swap(true) }
+	c := sentClient{make(chan string, 8)}
+	l.links.path, l.links.dial = func(string) string { return "" }, func(string) (programClient, error) { return c, nil }
+	l.queueInputLocked(inputItem{v: v, start: "s", gen: 1, number: 1, data: []byte("one")})
+	l.queueInputLocked(inputItem{v: v, start: "s", gen: 1, number: 2, data: []byte("two")})
+	l.answerLocked(leftAnswer{data: []byte(cursorAnswer)})
+	l.wg.Go(l.input)
+	defer l.wg.Wait()
+	defer l.cancel(nil)
+	next := func(want string) {
+		t.Helper()
+		select {
+		case got := <-c.sent:
+			if got != want {
+				t.Errorf("the program is sent %q, want %q", got, want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Errorf("the program is not sent %q", want)
+		}
+	}
+	next(cursorAnswer)
+	if !seen.Load() || len(c.sent) != 0 {
+		t.Error("keys passed the closed gate")
+	}
+	open.Store(true)
+	l.inputW.ping()
+	next("one")
+	next("two")
+
+	l.mu.Lock()
+	l.endViewLocked(v, "")
+	l.mu.Unlock()
+	if l.holdInput(inputItem{v: v}) {
+		t.Error("the input of an attachment that ended goes back on the queue")
 	}
 }
 

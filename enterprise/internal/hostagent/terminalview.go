@@ -97,7 +97,9 @@ type terminalView struct {
 	parts    int
 	exitTold bool
 	unackd   []viewSpan
-	// placed is set once pos is a place that v was given: see writerLooksLocked.
+	// placed is set once pos is a place that v was given. From then on the
+	// terminal of a writer gets the output as it comes, and so answers what the
+	// program asks of a terminal.
 	placed bool
 }
 
@@ -123,12 +125,6 @@ type viewFrame struct {
 }
 
 func (v *terminalView) writes() bool { return v.grant.Role == hoststmt.TerminalRoleWrite }
-
-// writerLooksLocked reports whether the terminal of a writer gets the output as
-// it comes, and so answers what the program asks of a terminal.
-func (l *terminalLink) writerLooksLocked() bool {
-	return slices.ContainsFunc(l.views, func(v *terminalView) bool { return v.writes() && v.placed })
-}
 
 func (l *terminalLink) viewLocked(id string) *terminalView {
 	if i := slices.IndexFunc(l.views, func(v *terminalView) bool { return v.id == id }); i >= 0 {
@@ -255,6 +251,11 @@ func (l *terminalLink) attach(s *relaySocket, statement []byte, g hoststmt.Termi
 		l.refuseLocked(s, g.Attachment, refusalWord(err))
 		return
 	}
+	if !l.host.open() {
+		// It closed while the signature was made.
+		l.refuseLocked(s, g.Attachment, wordUnavailable)
+		return
+	}
 	if v.writes() {
 		for _, other := range slices.Clone(l.views) {
 			if other.writes() {
@@ -318,6 +319,9 @@ func (l *terminalLink) endViewLocked(v *terminalView, word string) {
 	l.views = slices.DeleteFunc(l.views, func(o *terminalView) bool { return o == v })
 	l.queue = slices.DeleteFunc(l.queue, func(it inputItem) bool { return it.v == v })
 	delete(l.early, v.id)
+	if v.writes() {
+		l.answerUnsentLocked()
+	}
 	if v.writes() && len(l.signals) > 0 && !l.host.open() {
 		// They would reach the program when the gate opens, maybe much later.
 		l.signals = nil
@@ -509,8 +513,18 @@ func (v *terminalView) sentTo(end uint64) {
 
 // nextFrameLocked is the next frame of any attachment, or false when none has
 // one to send now. What answers a browser goes before output, and the output
-// of the attachments takes turns.
-func (l *terminalLink) nextFrameLocked() (viewFrame, bool) {
+// of the attachments takes turns. While the managed gate is not open there are
+// signs of life alone: without them a browser would take the host for gone
+// before its last grant ends.
+func (l *terminalLink) nextFrameLocked(open bool) (viewFrame, bool) {
+	if !open {
+		for _, v := range l.views {
+			if f, ok := l.nextAliveLocked(v); ok {
+				return f, true
+			}
+		}
+		return viewFrame{}, false
+	}
 	for _, v := range l.views {
 		if f, ok := l.nextAnswerLocked(v); ok {
 			return f, true
@@ -527,7 +541,7 @@ func (l *terminalLink) nextFrameLocked() (viewFrame, bool) {
 }
 
 func (l *terminalLink) nextAnswerLocked(v *terminalView) (viewFrame, bool) {
-	switch now := time.Now(); {
+	switch {
 	case v.inputAck != 0:
 		f := viewFrame{v, v.inputAckGen, v.inputAck, termwire.InputAck{}}
 		v.inputAck = 0
@@ -536,19 +550,26 @@ func (l *terminalLink) nextAnswerLocked(v *terminalView) (viewFrame, bool) {
 		// This version prepares no workspace.
 		v.diffs--
 		return viewFrame{v, v.gen, 0, termwire.DiffFailed{Reason: termwire.DiffNoRepository}}, true
-	case now.Sub(v.aliveAt) >= l.pace.alive:
-		v.aliveAt = now
-		// Of the program that the browser knows of.
-		end := v.pos
-		switch v.gen {
-		case l.cur.n:
-			end = l.cur.ring.end
-		case l.prev.n:
-			end = l.prev.end
-		}
-		return viewFrame{v, v.gen, end, termwire.Alive{HostTime: uint64(l.links.now().Unix())}}, true
 	}
-	return viewFrame{}, false
+	return l.nextAliveLocked(v)
+}
+
+// nextAliveLocked is the sign of life of v, once one is due.
+func (l *terminalLink) nextAliveLocked(v *terminalView) (viewFrame, bool) {
+	now := time.Now()
+	if now.Sub(v.aliveAt) < l.pace.alive {
+		return viewFrame{}, false
+	}
+	v.aliveAt = now
+	// Of the program that the browser knows of.
+	end := v.pos
+	switch v.gen {
+	case l.cur.n:
+		end = l.cur.ring.end
+	case l.prev.n:
+		end = l.prev.end
+	}
+	return viewFrame{v, v.gen, end, termwire.Alive{HostTime: uint64(l.links.now().Unix())}}, true
 }
 
 // nextOutputLocked is the next frame of the output as v is to see it: the
@@ -596,6 +617,11 @@ func (l *terminalLink) nextOutputLocked(v *terminalView) (viewFrame, bool) {
 		data := ring.read(v.pos, int(n))
 		f := viewFrame{v, v.gen, v.pos, termwire.Output{Data: data}}
 		v.sentTo(v.pos + uint64(len(data)))
+		if v.writes() {
+			// Also of output that was sent in part. A second answer would reach
+			// the program as if it was typed.
+			l.cur.left = slices.DeleteFunc(l.cur.left, func(a leftAnswer) bool { return a.from < v.pos })
+		}
 		return f, true
 	}
 	if l.cur.exit != nil && !v.exitTold {
@@ -624,6 +650,9 @@ func (l *terminalLink) nextGenerationLocked(v *terminalView) viewFrame {
 
 // snapshotLocked has v go on from the screen as it is now.
 func (l *terminalLink) snapshotLocked(v *terminalView) {
+	if v.writes() {
+		l.answerUnsentLocked()
+	}
 	b := l.cur.screen.Snapshot()
 	v.snapshot = nil
 	// An empty one is one part too.

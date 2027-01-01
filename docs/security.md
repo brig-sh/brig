@@ -2049,7 +2049,8 @@ the guest is what a person types.
 - **The managed lease holds the terminal as it holds an exec.** While the lease
   has expired or does not grant what a command needs, the host opens no
   attachment, and nothing that is typed reaches the program and nothing that it
-  prints leaves the host. The program goes on, as a running exec does, and the
+  prints leaves the host. Its browsers are only told that the host is there, and
+  how much output there is. The program goes on, as a running exec does, and the
   host's model of the screen answers what it asks of its terminal. An attachment
   that is open waits. When the lease allows it again before the last grant of the
   attachment ends, at most a minute and a few seconds later, the attachment goes
