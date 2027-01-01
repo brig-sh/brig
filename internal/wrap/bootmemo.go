@@ -4,6 +4,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/verify"
 )
 
@@ -15,6 +16,10 @@ import (
 // What is remembered is the registry's half of the check: the signature on the
 // bundle's manifest, and the digests the manifest lists. The files on disk are
 // hashed on every start. See checkBootDigests.
+//
+// The Linux runtime bundle's signed record stands in the registry's place for
+// its own kernel and initrd, and the signature on it is remembered the same
+// way. See recordSignature.
 
 // bootCheckWindow is how long a check that verified stands in for a new one. A
 // tag that moves, or a signature that is withdrawn, is noticed at most this
@@ -34,6 +39,15 @@ type bootCheckKey struct {
 	digest string
 	mode   verify.Mode
 	policy verify.Policy
+	// record is set in place of ref for a release's signed record.
+	record signedRecord
+}
+
+// signedRecord is a release's signed record as one start read it: where it
+// lies, and the digests of the files the signature check reads.
+type signedRecord struct {
+	dir   string
+	files verify.SignedFiles
 }
 
 // bootCheck is one check of a boot bundle: what cosign said of its signature
@@ -58,6 +72,43 @@ func checkBootBundle(policy verify.Policy, ref string) bootCheck {
 		check.files, check.filesErr = registryDigests(ref, check.res.Digest)
 	}
 	return check
+}
+
+// checkSignedRecord asks cosign about the signature on rec. The digest of a
+// check that verified is that of the checksums.txt it covers.
+//
+// cosign opens the files itself, after they were hashed. Files that are not
+// the ones hashed any more leave the check without a digest, so it counts for
+// the starts that wait for it, as it did before there was a memory, and is not
+// kept.
+func checkSignedRecord(policy verify.Policy, rec *verify.BundleRecord) bootCheck {
+	check := bootCheck{at: bootCheckNow()}
+	check.res = policy.Blob(rec.Checksums, rec.Signature, rec.Cert)
+	check.res.Policy.Waiting = nil
+	if check.res.Outcome == verify.Verified {
+		if now, err := verify.ReadBundleRecord(rec.Dir); err == nil && now.Signed == rec.Signed {
+			check.res.Digest = rec.Signed.Checksums
+		}
+	}
+	return check
+}
+
+// recordSignature is the check of the signature on rec: a remembered one, or
+// one it makes. The files of the record are read and hashed before this on
+// every start, and what they hashed to is part of the question, so a changed
+// one is never answered from memory.
+//
+// Only the runtime bundle's own directory is remembered, the one its launcher
+// puts in BRIG_BOOT_ASSETS. Any other directory there is one somebody named,
+// and is checked on every start, as it is without a record.
+func (c *Config) recordSignature(policy verify.Policy, rec *verify.BundleRecord) (check bootCheck, remembered bool) {
+	key := bootCheckKey{mode: c.Verify, policy: policy, record: signedRecord{dir: rec.Dir, files: rec.Signed}}
+	policy.Waiting = c.waitNotice()
+	run := func() bootCheck { return checkSignedRecord(policy, rec) }
+	if !rec.Signed.Known() || !runtime.BootsLinuxBundle(c.Runtime) || !runtime.IsBundleGuest(rec.Dir) {
+		return run(), false
+	}
+	return bootChecks.check(key, false, run)
 }
 
 // holds reports whether the check may be remembered: a signature that

@@ -1621,17 +1621,26 @@ A process that starts many sandboxes, such as `brigd`, remembers in memory
 that the signature of a bundle verified, and the digests its manifest lists,
 for at most 5 minutes after that check. So a bundle tag that moves, or a
 signature that is withdrawn, is noticed at most 5 minutes late by a process
-that already verified that bundle.
+that already verified that bundle. It remembers in the same way that the
+signature on the signed record of
+[the Linux runtime bundle](#the-linux-runtime-bundle) verified.
 
 - Only a signature that verified is remembered, for the same reference,
   digest, mode and trust policy. Every other result is checked again on the
   next start.
+- For a signed record, the directory takes the place of the reference, and the
+  sha256 of `checksums.txt`, of its signature and of its certificate that of
+  the digest. Every start reads and hashes those three files, so a change in
+  any of them is checked again.
 - The kernel and initrd on disk are still hashed on every start. A file that
   differs ends the remembered check, and that start checks the signature
-  again.
+  again. A file that differs from the signed record refuses before the
+  signature is asked about.
 - Nothing is written to disk, so a `brig run` of its own always makes the
   whole check.
-- A directory named in `BRIG_BOOT_ASSETS` is never remembered.
+- A directory named in `BRIG_BOOT_ASSETS` is never remembered. The one
+  exception is the `share/guest` of an installed Linux runtime bundle, which
+  the bundle's own launcher puts there, and only its signed record is.
 
 Brig refuses a registry answer that is not that digest, an index, a
 redirect loop, or a token realm or redirect over plain http.
