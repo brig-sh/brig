@@ -524,14 +524,16 @@ func (h *hull) assetFetcher(spec RunSpec) assetFetcher {
 // while runLinux and doctor go to oras would fetch through one tool and check
 // through another.
 func (h *hull) ResolveBootAssets(fetch BootFetch, notice, progress io.Writer) (BootAssets, error) {
+	locate, pull := h.assetDir, h.fetchAssets
 	if h.linux {
-		return resolveBootAssets(nil, func(dir string) error {
-			return orasPull(dir, fetch, notice, progress)
-		}, fetch.Replace)
+		locate, pull = nil, orasPull
 	}
-	return resolveBootAssets(h.assetDir, func(dir string) error {
-		return h.fetchAssets(dir, fetch, notice, progress)
-	}, fetch.Replace)
+	return resolveBootAssets(locate, func(dir string) error {
+		if fetch.arrived(dir) {
+			return nil
+		}
+		return pull(dir, fetch, notice, progress)
+	}, fetch.Replace, notice)
 }
 
 // assetDir asks hull where its boot assets live.
