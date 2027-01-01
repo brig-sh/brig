@@ -1774,7 +1774,8 @@ and create a new one.
 The guest has 20 seconds for its part of the answer. A stop or a kill does not
 wait for it. `ANTHROPIC_*`, `CLAUDE_CODE_USE_*`, `CLAUDE_CODE_OAUTH_*`, `GH_TOKEN`
 and `GITHUB_TOKEN` are taken out of the program's environment as the last step
-before it starts, and it writes no core dump.
+before it starts, and it writes no core dump. `DISABLE_UPDATES=1` is set, so the
+CLI stays at the version in the image.
 
 While the program runs, the agent asks it with `claude auth status`, once after
 the start and then at most once a minute. The report carries one word of the

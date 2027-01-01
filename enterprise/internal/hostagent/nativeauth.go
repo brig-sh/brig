@@ -60,9 +60,10 @@ const (
 // isolatedScript is the last step before the program: it takes the variables
 // that would sign it in another way out of the environment, whatever put them
 // there, the image included, and has the kernel write no core of a process that
-// holds a sign-in. It runs in the guest since only there is all of the
-// environment known. The program does not start when either fails.
-const isolatedScript = `ulimit -c 0 && unset -v ${!ANTHROPIC_@} ${!CLAUDE_CODE_USE_@} ${!CLAUDE_CODE_OAUTH_@} GH_TOKEN GITHUB_TOKEN || exit 125
+// holds a sign-in. It also has the program look for no update: the image holds
+// the version the sandbox runs. It runs in the guest since only there is all of
+// the environment known. The program does not start when any of it fails.
+const isolatedScript = `ulimit -c 0 && unset -v ${!ANTHROPIC_@} ${!CLAUDE_CODE_USE_@} ${!CLAUDE_CODE_OAUTH_@} GH_TOKEN GITHUB_TOKEN && export DISABLE_UPDATES=1 || exit 125
 exec "$@"`
 
 // isolated is argv behind isolatedScript. With -p, bash reads no startup file
