@@ -791,7 +791,7 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 		return refused(failureStopAtNotArmed, "the stop_at of the create, "+v1.StopAt.UTC().Format(time.RFC3339)+", has passed")
 	}
 	if v1 != nil && introspectsRuns() {
-		return refused(failureIntrospectionAttached, introspectEnv+" is on in the environment of the agent, so the runtime would write what the sandbox sends and receives to this host. Take it out of the environment of the host service and restart the service")
+		return refused(failureIntrospectionAttached, introspectEnv+" is on in the environment of the agent, so the runtime would write what the sandbox sends and receives to this host. Take it out of the environment of the host service, delete host/introspection-runtime.json in the state directory of brig if it is there, and restart the service")
 	}
 	running := m.createOf(cmd.Sandbox)
 	// The lease request ends with the agent or with the create.

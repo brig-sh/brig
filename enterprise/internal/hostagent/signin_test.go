@@ -261,6 +261,15 @@ func TestNoOrdinaryStartFollowsANativeOne(t *testing.T) {
 	if got.Detail != nativeEarlier || x.active(testBootID) {
 		t.Errorf("answered %q, and a program runs: %v", got.Detail, x.active(testBootID))
 	}
+	// Nor one that failed, as far as the host knows.
+	if err := os.RemoveAll(x.terms.path(testBootID)); err != nil {
+		t.Fatal(err)
+	}
+	got = answerTo(t, m, log, x.nativeAs("s4", startArgs(2, 2)))
+	checkRefused(t, "an ordinary start after a failed one", got, failureAuthNotIsolated)
+	if got.Detail != nativeEarlier {
+		t.Errorf("answered %q", got.Detail)
+	}
 	// It used nothing up.
 	checkConfirmed(t, "a native start", answerTo(t, m, log, x.nativeStart("s3", 2, 2)), 2)
 }
