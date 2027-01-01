@@ -537,17 +537,15 @@ func (l *terminalLink) settleInput(it inputItem, sent bool) {
 }
 
 // queueInputLocked queues it for the program, unless too much of the same
-// attachment waits already. From then on the attachment's input is not taken: a
-// part left out in the middle would make another command of the rest.
+// attachment waits already. That ends the attachment: a part left out in the
+// middle would make another command of the rest, and a browser that stayed
+// attached would type on into nothing once the program reads again.
 func (l *terminalLink) queueInputLocked(it inputItem) {
 	v := it.v
-	if v.deaf {
-		return
-	}
 	if v.waiting+it.cost() > maxWaitingInput {
-		v.deaf = true
 		l.logf("terminal attachment %s of %s: %d bytes of input wait for a program that does not read, and no more is taken from it",
 			v.id, l.sandbox, v.waiting)
+		l.endViewLocked(v, wordBrokenStream)
 		return
 	}
 	v.waiting += it.cost()

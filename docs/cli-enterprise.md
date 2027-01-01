@@ -1622,6 +1622,11 @@ The browser and the host agree on keys that the relay does not get. A viewer
 that is too slow, or that comes back too late, is told that output is missing
 and gets the screen as it is now.
 
+What a person types waits while the program does not read. The supervisor takes
+about 1 MiB of it, and the agent holds 1 MiB more for the attachment. Past that
+the agent ends the attachment as `broken_stream` and drops what it holds of its
+input, and the browser can attach again.
+
 ### `brig host leave`
 
 ```bash
