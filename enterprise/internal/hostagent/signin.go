@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"regexp"
 	"strings"
 	"sync"
@@ -153,7 +154,8 @@ func (s *signIns) running() (out map[string]sandboxRecord, unread bool) {
 	for _, boot := range boots {
 		st, err := termsup.Inspect(s.terms.path(boot))
 		if err != nil {
-			unread = true
+			// No state is no program, as stateOf has it.
+			unread = unread || !errors.Is(err, fs.ErrNotExist)
 		} else if st.Status == termsup.Running {
 			up[boot] = st.StartID
 		}

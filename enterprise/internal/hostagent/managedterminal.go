@@ -195,6 +195,7 @@ func (m *managedCommander) startProgram(ctx context.Context, cmd hoststmt.Manage
 	}
 	// The sign-in of an earlier start is in the guest until its boot ends. Every
 	// start after a native one is held to be native too, so the last one tells.
+	// One that is marked failed counts as well: its program may have run.
 	if t.last().native() && !want.native() {
 		return (&terminalRefusal{failureAuthNotIsolated, nativeEarlier}).answer(record), true
 	}
