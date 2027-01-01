@@ -1190,14 +1190,16 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	var res managedResult
 	startServed, known := true, true
 	if cmd.TerminalStart != nil {
-		made, err := m.madeStart(cmd)
-		if err != nil {
-			m.leaveTerminal(cmd, "the sandbox record could not be read", err)
-			return
-		}
-		// What an earlier delivery made needs nothing from hull to be told.
-		if !made {
-			startServed, known = m.servesTerminal()
+		if startServed, known = m.servesTerminal(); !startServed {
+			// What an earlier delivery made needs nothing from hull to be told.
+			made, err := m.madeStart(cmd)
+			switch {
+			case made:
+				startServed, known = true, true
+			case err != nil && !known:
+				m.leaveTerminal(cmd, "the sandbox record could not be read", err)
+				return
+			}
 		}
 	}
 	switch {

@@ -1030,6 +1030,27 @@ func TestAStartThatWasMadeIsAnsweredWithoutHull(t *testing.T) {
 	}
 }
 
+// A host whose hull serves no terminal needs no record to say so. While hull has
+// not said, the start waits for its next delivery.
+func TestAStartWithoutARecordToReadIsAnsweredByHull(t *testing.T) {
+	for _, known := range []bool{true, false} {
+		x := newTermEnv(t)
+		log := &termAnswers{}
+		m := x.commander(t, log)
+		m.terminalServed = func() (bool, bool) { return false, known }
+		path := filepath.Join(newSandboxRecords(x.stateDir, managedConnector).dir, managedSandbox+".json")
+		if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := x.startCommand("s1", startArgs(1, 1))
+		m.handle(t.Context(), cmd)
+		got := log.of(cmd.ID)
+		if known && (len(got) != 1 || got[0].Confirmed) || !known && len(got) != 0 {
+			t.Errorf("with the answer of hull known %v, the start is answered %+v", known, got)
+		}
+	}
+}
+
 // Why an older hull on macOS is not enough: it dies of the signal, and its end
 // says nothing of the program in the guest.
 func TestAnEndTakesAHullThatPassesTheSignalOn(t *testing.T) {
