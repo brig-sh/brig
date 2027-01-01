@@ -1006,6 +1006,30 @@ func TestAHostThatStoppedServingEndsItsProgram(t *testing.T) {
 	}
 }
 
+// A start that an earlier agent launched is answered from the record of the
+// sandbox, however late it is delivered again, and whether or not hull has said
+// that it can serve a terminal: its program runs.
+func TestAStartThatWasMadeIsAnsweredWithoutHull(t *testing.T) {
+	for name, known := range map[string]bool{"hull has not answered": false, "hull said no": true} {
+		t.Run(name, func(t *testing.T) {
+			x := newTermEnv(t)
+			log := &termAnswers{}
+			checkConfirmed(t, "the start", answerTo(t, x.commander(t, log), log, x.startCommand("s1", startArgs(1, 1))), 1)
+			x.ready(t)
+			m := x.commander(t, log) // the next agent
+			m.terminalServed = func() (bool, bool) { return false, known }
+			checkConfirmed(t, "the start again", answerTo(t, m, log, x.startCommand("s2", startArgs(1, 1))), 1)
+			again, other := x.startCommand("s3", startArgs(1, 1)), x.startCommand("s4", startArgs(2, 2))
+			now := m.now
+			m.now = func() time.Time { return now().Add(24 * time.Hour) }
+			checkConfirmed(t, "the start past its not_after", answerTo(t, m, log, again), 1)
+			if got := answerTo(t, m, log, other); got.Confirmed || !strings.Contains(got.Detail, "expired") {
+				t.Errorf("an expired start that was never made is answered %+v", got)
+			}
+		})
+	}
+}
+
 // Why an older hull on macOS is not enough: it dies of the signal, and its end
 // says nothing of the program in the guest.
 func TestAnEndTakesAHullThatPassesTheSignalOn(t *testing.T) {
