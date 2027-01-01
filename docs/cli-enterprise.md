@@ -1423,8 +1423,13 @@ things more, and boots nothing when it cannot:
   passed before the sandbox was up: the host then ends the start and removes what
   it booted.
 - **No introspection sensor is attached.** The sensor writes what a sandbox sends
-  and receives to a file of the host. A create fails when `HULL_INTROSPECT` is
-  set in the environment of the agent to anything but `0`.
+  and receives to a file of the host. The create is answered
+  `introspection_attached` when the environment of the agent or the profile sets
+  `HULL_INTROSPECT`. An empty value and `0` are off, and every other one is on,
+  `false` too. After `brig host introspection enable` Brig sets it itself. To
+  take it away, run
+  [`brig host introspection disable`](#brig-host-introspection) and restart the
+  agent.
 
 A version 1 create boots at most once. When the agent dies once the record is
 written, the next agent confirms a create whose start had finished. It answers
