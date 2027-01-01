@@ -2046,6 +2046,17 @@ the guest is what a person types.
   sandbox, as they can already run a command there.
 - **The host dials out only.** The agent opens no listener, and connects to the
   host and port of the deployment alone. It follows no redirect.
+- **The managed lease holds the terminal as it holds an exec.** While the lease
+  has expired or does not grant what a command needs, the host opens no
+  attachment, and nothing that is typed reaches the program and nothing that it
+  prints leaves the host. The program goes on, as a running exec does, and the
+  host's model of the screen answers what it asks of its terminal. An attachment
+  that is open waits. When the lease allows it again before the last grant of the
+  attachment ends, at most a minute and a few seconds later, the attachment goes
+  on with what waited. Otherwise it ends, what was typed is dropped, and the
+  browser can attach again once the lease allows it. A window size that it asked
+  for meanwhile is still set then. What the supervisor of the program took before
+  is not held back.
 - **The browser, the host and the guest can read what is typed and printed. The
   relay cannot**, and it cannot change it unseen. It does see the sizes and times
   of the frames, and it can hold them back. The web page comes from the

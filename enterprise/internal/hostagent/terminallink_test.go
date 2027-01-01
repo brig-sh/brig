@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1120,6 +1121,249 @@ func TestTerminalLinkRenewalOfAPendingAttachment(t *testing.T) {
 			t.Errorf("%s: the attachment was opened, or ended the writer", c.what)
 		}
 	}
+}
+
+// gated is served with the managed gate in the hand of the test, which opens it
+// first.
+func (x *linkEnv) gated(t *testing.T) (m *managedCommander, conn *hostConn, gate *atomic.Bool) {
+	t.Helper()
+	log := &termAnswers{}
+	m, gate = x.commander(t, log), &atomic.Bool{}
+	gate.Store(true)
+	m.permitted = gate.Load
+	return m, x.served(t, m, log), gate
+}
+
+// turnedAway sends first grants that a closed gate refuses, one after the other.
+// Each refusal goes to the relay the way that frames do, so what the host would
+// send has had its turns.
+func (x *linkEnv) turnedAway(t *testing.T, conn *hostConn, n int, epoch uint64) {
+	t.Helper()
+	for i := range 3 {
+		b := x.browser(t, conn, n+i, writes, epoch)
+		if i == 1 {
+			b = x.browser(t, conn, n+i, reads, 0)
+		}
+		b.grant()
+		conn.closed(t, b.id, "unavailable")
+		if conn.told("hello", b.id) != nil {
+			t.Error("a grant was answered while the gate was closed")
+		}
+	}
+}
+
+func (s *fakeScreen) shows(text string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return bytes.Contains(s.text, []byte(text))
+}
+
+// While the managed gate is closed nothing goes between a browser and the
+// program, which goes on. A gap that is over before the last grant of an
+// attachment ends does not cut it: what waited is applied and sent, renewals
+// included.
+func TestTerminalLinkHoldsWhileTheGateIsClosed(t *testing.T) {
+	// One at a time: an interrupt has the kernel drop the keys that the program
+	// has not read, and a shell can lose what it reads as a trap runs.
+	for name, c := range map[string]struct {
+		send func(*browser)
+		// sees is what the program makes of it, in this order.
+		sees []string
+	}{
+		"keys":         {func(b *browser) { b.typed(1, "one\n"); b.typed(1, "two\n") }, []string{"got one", "got two"}},
+		"a size":       {func(b *browser) { b.send(1, 0, termwire.Resize{Cols: 90, Rows: 30}) }, []string{"size 30 90"}},
+		"an interrupt": {func(b *browser) { b.send(1, 0, termwire.Signal{Signal: termwire.SignalInterrupt}) }, []string{"int"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newLinkEnv(t)
+			x.cfg.terminalPace.alive = 20 * time.Millisecond
+			_, conn, gate := x.gated(t)
+			output := x.watching(t)
+			a := x.browser(t, conn, 1, writes, 1).attach().resume(0, 0)
+			r := x.browser(t, conn, 2, reads, 0).attach().resume(0, 0)
+			a.sees("ready")
+			r.sees("ready")
+
+			gate.Store(false)
+			c.send(a)
+			x.turnedAway(t, conn, 10, 7)
+			if rec, _, err := x.record(); err != nil || rec.Terminal.Epoch != 1 {
+				t.Errorf("a grant that was not taken is in the record: %+v (%v)", rec.Terminal, err)
+			}
+			// What was on its way as the gate closed has come.
+			a.look()
+			r.look()
+			before := [2]int{a.read, r.read}
+			x.beside(t, "beside\n")
+			if !waitFor(t, func() bool { return x.screens[0].shows("got beside") }) {
+				t.Fatal("the program does not go on")
+			}
+			x.turnedAway(t, conn, 20, 7)
+			a.look()
+			r.look()
+			if now := [2]int{a.read, r.read}; now != before {
+				t.Errorf("the browsers got %v frames while the gate was closed, and %v before", now, before)
+			}
+			for _, text := range c.sees {
+				if got := output(); strings.Contains(got, text) {
+					t.Errorf("the program was sent %q while the gate was closed", got)
+				}
+			}
+			x.clock.add(40 * time.Second)
+			a.renew()
+			r.renew()
+			x.turnedAway(t, conn, 30, 7)
+
+			gate.Store(true)
+			for _, b := range []*browser{a, r} {
+				b.sees("got beside")
+				for _, text := range c.sees {
+					b.sees(text)
+				}
+			}
+			if got := output(); strings.Index(got, c.sees[0]) > strings.Index(got, c.sees[len(c.sees)-1]) {
+				t.Errorf("the input was applied out of order: %q", got)
+			}
+			// Past the first grants, so the renewals were taken.
+			x.clock.add(40 * time.Second)
+			a.acked(a.typed(1, "on\n"))
+			r.sees("got on")
+		})
+	}
+}
+
+// A frame can come as the gate has just opened, before anything else looks at the
+// renewals that waited. Its attachment goes by them, and not by the last grant
+// before them.
+func TestTerminalLinkFrameAfterTheGateOpens(t *testing.T) {
+	x := newLinkEnv(t)
+	x.cfg.terminalPace.tick = time.Hour
+	_, conn, gate := x.gated(t)
+	a := x.browser(t, conn, 1, writes, 1).attach().resume(0, 0)
+	a.sees("ready")
+	gate.Store(false)
+	x.clock.add(40 * time.Second)
+	a.renew()
+	x.turnedAway(t, conn, 10, 7)
+	x.clock.add(40 * time.Second)
+	gate.Store(true)
+	a.acked(a.typed(1, "on\n"))
+	a.sees("got on")
+}
+
+// An attachment whose last grant ends while the gate is closed is over, also
+// when a renewal came. What it typed and signalled never reaches the program,
+// which goes on, and its browser attaches again once the gate opens.
+func TestTerminalLinkEndsWhenTheGateStaysClosed(t *testing.T) {
+	x := newLinkEnv(t)
+	_, conn, gate := x.gated(t)
+	output := x.watching(t)
+	a := x.browser(t, conn, 1, writes, 1).attach().resume(0, 0)
+	r := x.browser(t, conn, 2, reads, 0).attach().resume(0, 0)
+	a.sees("ready")
+	r.sees("ready")
+
+	gate.Store(false)
+	a.typed(1, "never\n")
+	a.send(1, 0, termwire.Signal{Signal: termwire.SignalTerminate})
+	x.clock.add(40 * time.Second)
+	a.renew()
+	r.renew()
+	x.turnedAway(t, conn, 10, 7)
+	if conn.told("closed", a.id) != nil || conn.told("closed", r.id) != nil {
+		t.Fatal("a short gap of the gate cut an attachment")
+	}
+	x.clock.add(40 * time.Second)
+	conn.closed(t, a.id, "unavailable")
+	conn.closed(t, r.id, "unavailable")
+
+	gate.Store(true)
+	b := x.browser(t, conn, 3, writes, 8).attach().resume(0, 0)
+	b.acked(b.typed(1, "after\n"))
+	b.sees("got after")
+	if got := output(); strings.Contains(got, "never") || !x.active(testBootID) {
+		t.Errorf("the program was sent what an ended attachment left: %q, active %v", got, x.active(testBootID))
+	}
+}
+
+// The gate is asked again once an attachment has waited for the lock of the
+// sandbox, before the record is written.
+func TestTerminalLinkGateClosesDuringAnAttach(t *testing.T) {
+	x := newLinkEnv(t)
+	m, conn, gate := x.gated(t)
+	a := x.browser(t, conn, 1, writes, 1).attach().resume(0, 0)
+	a.sees("ready")
+	unlock := sync.OnceFunc(m.locks.lock(managedSandbox))
+	t.Cleanup(unlock)
+	b := x.browser(t, conn, 2, writes, 2)
+	b.grant()
+	a.acked(a.typed(1, "meanwhile\n")) // the grant came before it
+	gate.Store(false)
+	unlock()
+	conn.closed(t, b.id, "unavailable")
+	if rec, _, err := x.record(); err != nil || rec.Terminal.Epoch != 1 || rec.Terminal.Writer != a.id {
+		t.Errorf("the record holds %+v (%v), want the writer before", rec.Terminal, err)
+	}
+	gate.Store(true)
+	a.acked(a.typed(1, "on\n"))
+	a.sees("got on")
+	if conn.told("hello", b.id) != nil || conn.told("closed", a.id) != nil {
+		t.Error("the grant was answered, or ended the writer before")
+	}
+}
+
+// While the gate is closed the terminal of a writer is sent nothing, so the
+// model of the screen answers the program, ahead of the keys that wait, and the
+// writer is not asked when the gate opens.
+func TestTerminalLinkModelAnswersWhileTheGateIsClosed(t *testing.T) {
+	x := newLinkEnv(t)
+	_, conn, gate := x.gated(t)
+	output := x.watching(t)
+	a := x.browser(t, conn, 1, writes, 1).attach().resume(0, 0)
+	a.sees("ready")
+	gate.Store(false)
+	a.typed(1, "held\n")
+	x.beside(t, "ask\n")
+	if !waitFor(t, func() bool { return strings.Contains(output(), "got answered") }) {
+		t.Fatalf("the program got no answer: %q", output())
+	}
+	if strings.Contains(output(), "held") {
+		t.Errorf("the keys that wait were sent with the answer: %q", output())
+	}
+	gate.Store(true)
+	a.sees("[screen")
+	a.sees("got held")
+	if a.place(termwire.TypeGap) < 0 || slices.ContainsFunc(a.seen, func(f seenFrame) bool {
+		o, ok := f.payload.(termwire.Output)
+		return ok && bytes.Contains(o.Data, []byte(cursorQuestion))
+	}) {
+		t.Errorf("the writer was asked too: %+v", a.seen)
+	}
+}
+
+// The gate that the terminal goes by is that of the commands: a managed lease
+// that grants less closes it, and the next one that grants all opens it.
+func TestTerminalLinkGoesByTheManagedLease(t *testing.T) {
+	x := newLinkEnv(t)
+	conn, _ := x.up(t)
+	lease := func(caps ...string) {
+		x.mr.mu.Lock()
+		x.mr.caps = caps
+		x.mr.mu.Unlock()
+		x.clock.add(x.mr.lifetime/2 + time.Second)
+	}
+	lease(hostlease.CapabilityReport, hostlease.CapabilityContain)
+	if !waitFor(t, func() bool { return x.logged("the gate is closed") }) {
+		t.Fatalf("the gate did not close\n%s", x.out)
+	}
+	x.turnedAway(t, conn, 1, 1)
+	lease()
+	if !waitFor(t, func() bool { return x.logged("goes on: the managed lease allows it") }) {
+		t.Fatalf("the gate did not open\n%s", x.out)
+	}
+	b := x.browser(t, conn, 9, writes, 1).attach().resume(0, 0)
+	b.acked(b.typed(1, "open\n"))
+	b.sees("got open")
 }
 
 // A start whose program never ran is a generation of its own to a viewer, and
