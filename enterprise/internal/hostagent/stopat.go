@@ -365,20 +365,16 @@ func (s *stopper) listed(due []armedStop) {
 }
 
 // states reads the runtime's list once, and returns what it says of a sandbox.
+// A name listed twice reads as namedState says, so that a stopped row does not
+// keep a sandbox that runs up past its stop time.
 func (s *stopper) states() (func(sandbox string) string, error) {
 	list, err := s.list()
 	if err != nil {
 		return nil, err
 	}
-	states := map[string]string{}
-	for _, in := range list {
-		states[in.Name] = runtimeState(in.State)
-	}
 	return func(sandbox string) string {
-		if state, ok := states[sandbox]; ok {
-			return state
-		}
-		return stateAbsent
+		_, state := namedState(list, sandbox)
+		return state
 	}, nil
 }
 
