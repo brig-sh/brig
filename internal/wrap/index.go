@@ -71,11 +71,12 @@ import (
 // machine, or point two sandbox names at it, and it would carry a claim about
 // which sandbox owns it.
 //
-// Two brig processes recording at once can lose one of the two entries, since
-// each reads the file, edits its own key and writes the whole map back. The
-// cost is one restart for whichever session lost, which is the cost of not
-// having the index at all -- worth less than a lock file on the path every
-// boot takes.
+// Every change reads the file, edits its own key and writes the whole map
+// back, so each holds a lock on sessions.json.lock from before the read until
+// after the write: see updateEntries. Without it two brig processes that
+// record at once lose one of the two entries. A read takes no lock, since a
+// write replaces the file whole. An older brig takes none for its writes
+// either, and can still lose an entry that way.
 
 // sessionIndexName is the file, inside stateDir. legacyWorkspaceIndexName is
 // the sandbox-keyed file it replaces, kept as a name only so it can be
@@ -251,14 +252,63 @@ func writeStateFile(name string, v any) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-// readSessionIndex and writeSessionIndex are the session index's names for the
-// shared read and write above.
+// beforeStoreLock is called when a change is about to take the lock of a store,
+// so a test can change the store there, as another brig can.
+var beforeStoreLock = func() {}
+
+// updateEntries reads the map recorded under name, lets change edit it, and
+// writes it back when change reports that it did, all under an exclusive lock
+// beside the file, on the terms updateBoots gives.
+//
+// change sees what the file holds once the lock is held. Whatever its caller
+// read before that can be out of date, so change decides again and does not
+// write back what the caller read. It only edits the map: every other brig
+// that changes the store waits for it, so it asks no runtime and no person.
+// The lock is not reentrant, and no caller holds the lock of two stores, so
+// change must not change a store.
+//
+// A file that is there and cannot be read, or does not parse, fails the update
+// and is left as it is. readIndex takes such a file for an empty one, which
+// suits a read, but the write after it would drop every other entry.
+func updateEntries[V any](name string, change func(index map[string]V) bool) error {
+	path, err := indexPath(name)
+	if err != nil {
+		return err
+	}
+	beforeStoreLock()
+	unlock, err := runtime.LockBeside(path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	blob, err := readStateFile(name)
+	if err != nil {
+		return fmt.Errorf("%s cannot be read, so brig leaves it as it is: %w", path, err)
+	}
+	index := map[string]V{}
+	if blob != nil {
+		if err := json.Unmarshal(blob, &index); err != nil {
+			return fmt.Errorf("%s does not parse, so brig leaves it as it is; move it aside to start a new one: %w", path, err)
+		}
+		// The JSON literal null, as in readIndex.
+		if index == nil {
+			index = map[string]V{}
+		}
+	}
+	if !change(index) {
+		return nil
+	}
+	return writeIndex(name, index)
+}
+
+// readSessionIndex is the session index's name for the shared read above, and
+// updateSessionIndex for the shared change.
 func readSessionIndex() map[string]sessionEntry {
 	return readIndex[sessionEntry](sessionIndexName)
 }
 
-func writeSessionIndex(index map[string]sessionEntry) error {
-	return writeIndex(sessionIndexName, index)
+func updateSessionIndex(change func(index map[string]sessionEntry) bool) error {
+	return updateEntries(sessionIndexName, change)
 }
 
 // dropLegacyWorkspaceIndex deletes the sandbox-keyed file this index replaces.
@@ -477,25 +527,39 @@ type RecordedSession struct {
 // the runtime does not have needs it, since forgetting the session is all
 // that rm does.
 func ForgetSandbox(vmName string) (bool, error) {
-	forgetGitWatch(func(name string) bool { return name != vmName })
+	// One lock after the other, and never both: the git watch index first.
+	forgetGitWatch(vmName, func(gitWatchEntry) bool { return true })
 	return dropSessionEntries(vmName)
 }
 
 // dropSessionEntries is ForgetSandbox without the look at the project's .git,
 // for a recreate, which removes the sandbox and keeps the session.
 func dropSessionEntries(vmName string) (bool, error) {
-	index := readSessionIndex()
-	dropped := false
-	for key, entry := range index {
-		if entry.Sandbox == vmName {
-			delete(index, key)
-			dropped = true
+	names := func(index map[string]sessionEntry) bool {
+		for _, entry := range index {
+			if entry.Sandbox == vmName {
+				return true
+			}
 		}
+		return false
 	}
-	if !dropped {
+	// Read first without the lock, as ForgetBoot does. An index that cannot be
+	// read names no sandbox here, so an rm on such a host still answers as it
+	// does for a sandbox with no entry.
+	if !names(readSessionIndex()) {
 		return false, nil
 	}
-	return true, writeSessionIndex(index)
+	dropped := false
+	err := updateSessionIndex(func(index map[string]sessionEntry) bool {
+		for key, entry := range index {
+			if entry.Sandbox == vmName {
+				delete(index, key)
+				dropped = true
+			}
+		}
+		return dropped
+	})
+	return dropped || err != nil, err
 }
 
 // runtimeKind is rt's kind, or "" when there is no runtime to name.
@@ -738,21 +802,28 @@ func PruneSessions(live []string) {
 	// that run just took, and the next command would record whatever the guest
 	// had planted by then with no warning. An entry left by a sandbox removed
 	// outside brig costs at most a warning about changes made since.
-	index := readSessionIndex()
-	if len(index) == 0 {
-		return
-	}
-	dropped := false
-	for key, entry := range index {
-		if !have[entry.Sandbox] {
-			delete(index, key)
-			dropped = true
+	gone := readSessionIndex()
+	for key, entry := range gone {
+		if have[entry.Sandbox] {
+			delete(gone, key)
 		}
 	}
-	if !dropped {
+	// As ForgetBoot, nothing to drop is nothing to lock.
+	if len(gone) == 0 {
 		return
 	}
-	_ = writeSessionIndex(index)
+	_ = updateSessionIndex(func(index map[string]sessionEntry) bool {
+		dropped := false
+		for key, was := range gone {
+			// Only the entry that was looked at. One recorded since is of a
+			// sandbox booted since, which live may be too old to name.
+			if entry, ok := index[key]; ok && entry == was {
+				delete(index, key)
+				dropped = true
+			}
+		}
+		return dropped
+	})
 }
 
 // rememberSession records what this run has just started: the ref it is filed
@@ -779,12 +850,19 @@ func (c *Config) rememberSession() {
 		Runtime:   runtimeKind(c.Runtime),
 		Place:     runtime.ContainerdPlace(runtimeKind(c.Runtime)),
 	}
-	index := readSessionIndex()
-	if index[key] == entry {
+	// Read first without the lock: a session brig already knows about is the
+	// ordinary case, and changes nothing.
+	if readSessionIndex()[key] == entry {
 		return
 	}
-	index[key] = entry
-	if err := writeSessionIndex(index); err != nil {
+	err := updateSessionIndex(func(index map[string]sessionEntry) bool {
+		if index[key] == entry {
+			return false
+		}
+		index[key] = entry
+		return true
+	})
+	if err != nil {
 		c.warnf("%s", notice.Newf("could not record %s as the workspace of %s: %v", c.Workspace, c.VMName, err).
 			Note("a later command that names no workspace falls back to the default one "+
 				"and restarts the sandbox"))
