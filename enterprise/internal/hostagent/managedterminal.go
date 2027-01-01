@@ -91,6 +91,16 @@ func (m *managedCommander) terminalBoot(cmd hoststmt.ManagedCommand, boot string
 	return rec, nil, nil
 }
 
+// madeStart reports whether cmd is a start that the record of the sandbox holds,
+// from an earlier delivery. The caller holds the sandbox's lock.
+func (m *managedCommander) madeStart(cmd hoststmt.ManagedCommand) (bool, error) {
+	if m.terminals == nil {
+		return false, nil
+	}
+	rec, ok, err := m.records.read(cmd.Sandbox)
+	return ok && rec.BootID == cmd.TerminalStart.BootID && rec.Terminal.find(cmd.TerminalStart.Start) != nil, err
+}
+
 // startTerminal answers a terminal_start. The caller holds the sandbox's lock,
 // and startTerminal calls unlock once the start is accepted and on disk, so that
 // a stop or a kill waits neither for the launch nor for the program: it ends
