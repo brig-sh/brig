@@ -611,6 +611,15 @@ func (l *terminalLink) nextOutputLocked(v *terminalView) (viewFrame, bool) {
 	}
 	if v.pos < ring.end {
 		n := min(v.room(), viewPart)
+		if v.writes() {
+			// Cut in two, a piece with a question would leave open whether the
+			// writer was asked it.
+			for _, a := range l.cur.left {
+				if end := v.pos + n; a.from >= v.pos && a.from < end && end < a.to {
+					n = a.from - v.pos
+				}
+			}
+		}
 		if n == 0 {
 			return viewFrame{}, false
 		}
@@ -618,9 +627,7 @@ func (l *terminalLink) nextOutputLocked(v *terminalView) (viewFrame, bool) {
 		f := viewFrame{v, v.gen, v.pos, termwire.Output{Data: data}}
 		v.sentTo(v.pos + uint64(len(data)))
 		if v.writes() {
-			// Also of output that was sent in part. A second answer would reach
-			// the program as if it was typed.
-			l.cur.left = slices.DeleteFunc(l.cur.left, func(a leftAnswer) bool { return a.from < v.pos })
+			l.cur.left = slices.DeleteFunc(l.cur.left, func(a leftAnswer) bool { return a.to <= v.pos })
 		}
 		return f, true
 	}

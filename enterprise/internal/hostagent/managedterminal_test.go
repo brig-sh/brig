@@ -1030,9 +1030,9 @@ func TestAStartThatWasMadeIsAnsweredWithoutHull(t *testing.T) {
 	}
 }
 
-// A host whose hull serves no terminal needs no record to say so. While hull has
-// not said, the start waits for its next delivery.
-func TestAStartWithoutARecordToReadIsAnsweredByHull(t *testing.T) {
+// Without its record nobody knows whether an earlier delivery of a start made the
+// program, so the start waits for its next delivery, until it expires.
+func TestAStartWithoutARecordToReadIsLeft(t *testing.T) {
 	for _, known := range []bool{true, false} {
 		x := newTermEnv(t)
 		log := &termAnswers{}
@@ -1044,9 +1044,13 @@ func TestAStartWithoutARecordToReadIsAnsweredByHull(t *testing.T) {
 		}
 		cmd := x.startCommand("s1", startArgs(1, 1))
 		m.handle(t.Context(), cmd)
-		got := log.of(cmd.ID)
-		if known && (len(got) != 1 || got[0].Confirmed) || !known && len(got) != 0 {
+		if got := log.of(cmd.ID); len(got) != 0 {
 			t.Errorf("with the answer of hull known %v, the start is answered %+v", known, got)
+		}
+		now := m.now
+		m.now = func() time.Time { return now().Add(24 * time.Hour) }
+		if got := answerTo(t, m, log, cmd); got.Confirmed || !strings.Contains(got.Detail, "expired") {
+			t.Errorf("with the answer of hull known %v, the expired start is answered %+v", known, got)
 		}
 	}
 }

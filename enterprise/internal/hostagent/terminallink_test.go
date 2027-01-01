@@ -1444,6 +1444,56 @@ func TestTerminalLinkAnswersWhatItsWriterWasNotAsked(t *testing.T) {
 			}
 			l.endViewLocked(v, "")
 		}, 1},
+		{"it is not sent more than are kept", func(l *terminalLink, _ *terminalView, _ *atomic.Bool) {
+			for range maxLeftAnswers {
+				l.output([]byte(cursorQuestion))
+			}
+		}, maxLeftAnswers + 1},
+		{"it goes after the part before the question", func(l *terminalLink, v *terminalView, _ *atomic.Bool) {
+			if _, ok := l.nextOutputLocked(v); !ok {
+				t.Fatal("the writer is sent nothing")
+			}
+			l.output([]byte(strings.Repeat("x", viewPart) + cursorQuestion))
+			if f, ok := l.nextOutputLocked(v); !ok || v.pos >= l.cur.ring.end {
+				t.Errorf("the writer is sent %+v, all that there is", f)
+			}
+			l.endViewLocked(v, "")
+		}, 1},
+		{"it has no room for the whole question", func(l *terminalLink, v *terminalView, _ *atomic.Bool) {
+			if _, ok := l.nextOutputLocked(v); !ok {
+				t.Fatal("the writer is sent nothing")
+			}
+			v.unackd = []viewSpan{{gen: 1, to: viewWindow - 2}}
+			l.output([]byte(cursorQuestion))
+			if f, ok := l.nextOutputLocked(v); ok {
+				t.Errorf("the writer is sent %+v, a part of a question", f)
+			}
+			l.endViewLocked(v, "")
+		}, 1},
+		{"it goes after the part with the question", func(l *terminalLink, v *terminalView, _ *atomic.Bool) {
+			if _, ok := l.nextOutputLocked(v); !ok {
+				t.Fatal("the writer is sent nothing")
+			}
+			l.output([]byte(cursorQuestion + strings.Repeat("x", viewPart)))
+			if f, ok := l.nextOutputLocked(v); !ok || v.pos >= l.cur.ring.end {
+				t.Errorf("the writer is sent %+v, all that there is", f)
+			}
+			l.endViewLocked(v, "")
+		}, 0},
+		{"the gate closes", func(l *terminalLink, v *terminalView, open *atomic.Bool) {
+			v.grant.NotAfter = time.Now().Add(time.Hour)
+			open.Store(false)
+			l.wg.Go(l.tick)
+			if !waitFor(t, func() bool {
+				l.mu.Lock()
+				defer l.mu.Unlock()
+				return len(l.queue) > 0
+			}) {
+				t.Error("the program waits for the gate")
+			}
+			l.cancel(nil)
+			l.wg.Wait()
+		}, 1},
 		{"it falls out of the output", func(l *terminalLink, v *terminalView, _ *atomic.Bool) { l.snapshotLocked(v) }, 1},
 		{"the gate closes, and there is another question", func(l *terminalLink, _ *terminalView, open *atomic.Bool) {
 			open.Store(false)
