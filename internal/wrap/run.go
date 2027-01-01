@@ -344,7 +344,7 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		// A guest that answers the marker read is ready, and that read is
 		// one exec where a probe and a read are two. ready keeps its
 		// answer for ask. A read that failed says nothing, so the probe
-		// follows it, and ask reads again with the attempts that are left.
+		// follows it, and ask reads again with the time that is left.
 		// That holds for a read that timed out too: the agent socket
 		// accepts before the guest's agent listens, so a timeout here can
 		// be a guest that is still booting. The rule that a timed-out read
@@ -1141,12 +1141,15 @@ const (
 // back as an answer: an empty one, with the exec succeeding.
 const markerReadScript = `cat -- "$1" 2>/dev/null || :`
 
-// mountReadAttempts is how many times guestMountsWorkspace reads the marker
-// before it gives up. mountReadBackoff times the attempt is the pause after a
-// failed read. Vars for tests.
+// mountReadBackoff is the pause after the first marker read that failed, and
+// each pause after it is twice the one before. guestMountsWorkspace gives up at
+// the read that fails once the pauses add up to mountReadBudget. The first
+// pauses are short because a guest that drops one read usually answers the
+// next. Vars for tests, as is the sleep.
 var (
-	mountReadAttempts = 3
-	mountReadBackoff  = 500 * time.Millisecond
+	mountReadBackoff = 25 * time.Millisecond
+	mountReadBudget  = 1500 * time.Millisecond
+	mountReadSleep   = time.Sleep
 )
 
 // guestMountsWorkspace asks the guest which workspace it actually has.
@@ -1165,24 +1168,29 @@ var (
 // caller has seen this guest answer, so it has stopped answering, and waiting
 // on it again only holds the run longer.
 //
-// tried is how many of the mountReadAttempts the caller has already made.
+// tried is how many of the reads the caller has already made. The pause after
+// each of those counts as taken.
 func (c *Config) guestMountsWorkspace(tried int) workspaceMount {
 	want, ok := c.hostMarker()
 	if !ok {
 		return mountStale
 	}
-	for attempt := tried + 1; ; attempt++ {
-		if attempt > mountReadAttempts {
-			return mountUnknown
-		}
+	pause, waited := mountReadBackoff, time.Duration(0)
+	for ; tried > 0; tried-- {
+		waited += pause
+		pause *= 2
+	}
+	for {
 		mount, err := c.readGuestMarker(want)
 		if err == nil {
 			return mount
 		}
-		if errors.Is(err, context.DeadlineExceeded) || attempt >= mountReadAttempts {
+		if errors.Is(err, context.DeadlineExceeded) || waited >= mountReadBudget {
 			return mountUnknown
 		}
-		time.Sleep(time.Duration(attempt) * mountReadBackoff)
+		mountReadSleep(pause)
+		waited += pause
+		pause *= 2
 	}
 }
 
