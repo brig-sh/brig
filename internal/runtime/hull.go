@@ -607,12 +607,7 @@ func (h *hull) Paused(name string) (bool, error) {
 // Runtime.Running. hull's own explanation is captured and carried along,
 // because "exit status 1" on its own tells nobody which of the two it was.
 func (h *hull) psState(name string) (string, error) {
-	return h.psStateContext(context.Background(), name)
-}
-
-// psStateContext is psState with the `ps` ended when ctx is.
-func (h *hull) psStateContext(ctx context.Context, name string) (string, error) {
-	rows, err := h.psRows(ctx, name)
+	rows, err := h.psRows(context.Background(), name)
 	if err != nil {
 		return "", err
 	}

@@ -115,11 +115,11 @@ func listed(rows []string) string {
 func (h *hull) pauseVerb(ctx context.Context, verb, name string) error {
 	// A hull that could not be asked is not one that cannot pause: the
 	// question may be answered the next time, so this is not UnsupportedError.
-	report, asked := hullReportWithin(h.bin, runReportTimeout)
+	report, asked := hullReportWith(h.bin, runReportTimeout, reportsPause)
 	if !asked {
 		return fmt.Errorf("%s did not say what it can do", h.bin)
 	}
-	if report.Pause == nil || !report.Pause.HVI {
+	if !reportsPause(report) {
 		return &UnsupportedError{Reason: "hull version --json does not report capabilities.pause.hvi"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, pauseCallTimeout)

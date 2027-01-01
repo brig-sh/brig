@@ -174,13 +174,33 @@ func SupportsNetworkCut(rt Runtime) bool {
 // supportsPause and supportsNetworkCut wait as long as the run report does.
 // An answer that is late is not kept, so the next question asks again.
 func (h *hull) supportsPause() bool {
-	r, ok := hullReportWithin(h.bin, runReportTimeout)
-	return ok && r.Pause != nil && r.Pause.HVI
+	r, ok := hullReportWith(h.bin, runReportTimeout, reportsPause)
+	return ok && reportsPause(r)
 }
 
 func (h *hull) supportsNetworkCut() bool {
-	r, ok := gatewayReportWithin(h.bin, runReportTimeout)
-	return ok && r.Cut
+	r, ok := hullReportWith(h.bin, runReportTimeout, reportsCut)
+	return ok && reportsCut(r)
+}
+
+func reportsPause(r *hullReport) bool { return r.Pause != nil && r.Pause.HVI }
+
+func reportsCut(r *hullReport) bool { return r.Gateway != nil && r.Gateway.Cut }
+
+// hullReportWith is hullReportWithin for a caller that outlives an upgrade of
+// hull in place, as the host agent does. A kept answer that lacks what has looks
+// for may be that of the hull before, so hull is asked again. One that holds it
+// is used: a hull that no longer does what it says fails the command it is
+// given.
+func hullReportWith(bin string, wait time.Duration, has func(*hullReport) bool) (*hullReport, bool) {
+	if v, ok := hullReports.Load(bin); ok && has(v.(*hullReport)) {
+		return v.(*hullReport), true
+	}
+	r, ok := askHullReport(bin, wait)
+	if ok {
+		hullReports.Store(bin, r)
+	}
+	return r, ok
 }
 
 // hullReportWithin asks the hull at bin for its capabilities once, and keeps
