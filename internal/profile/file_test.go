@@ -86,6 +86,39 @@ func TestParseRejectsUnknownFields(t *testing.T) {
 	}
 }
 
+// sigs.k8s.io/yaml decodes YAML through encoding/json, and its error said so:
+// a .yaml profile with an unknown key was refused as "error unmarshaling JSON:
+// while decoding JSON: json: unknown field ...". Both spellings are refused in
+// the same words now, naming the field, with nothing about JSON.
+func TestParseUnknownFieldErrorDoesNotSayJSON(t *testing.T) {
+	for name, blob := range map[string][]byte{
+		"yaml": []byte("name: x\nimage: i\nguestHome: /home/x\nbinary: x\n" +
+			"mem: 1\ncpus: 1\nforwards: [GH_TOKEN]\n"),
+		"json": []byte(`{"name":"x","image":"i","guestHome":"/home/x","binary":"x",
+			"mem":1,"cpus":1,"forwards":["GH_TOKEN"]}`),
+	} {
+		_, err := Parse(blob)
+		if err == nil {
+			t.Errorf("%s: an unknown field was accepted", name)
+			continue
+		}
+		if got, want := err.Error(), `unknown field "forwards"`; got != want {
+			t.Errorf("%s: error = %q, want %q", name, got, want)
+		}
+	}
+	// A removed key keeps its hint after the reworded refusal.
+	_, err := Parse([]byte(bindingBase + "forward: [GH_TOKEN]\n"))
+	if err == nil || strings.Contains(err.Error(), "JSON") ||
+		!strings.HasPrefix(err.Error(), `unknown field "forward": forward: was removed in v0.5.0`) {
+		t.Errorf("forward: = %v, want the unknown-field refusal and its hint, with no JSON", err)
+	}
+	// A YAML syntax error keeps the parser's line number and loses the wrapper.
+	_, err = Parse([]byte("name: x\nimage: [\n"))
+	if err == nil || strings.Contains(err.Error(), "JSON") || !strings.HasPrefix(err.Error(), "yaml: line") {
+		t.Errorf("a syntax error = %v, want the YAML parser's own message", err)
+	}
+}
+
 // JSON is a subset of YAML, so one parser serves both and nothing has to
 // guess at a format.
 func TestParseAcceptsBothSpellings(t *testing.T) {

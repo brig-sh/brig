@@ -128,12 +128,52 @@ func Read(path string) (Profile, error) {
 func Parse(blob []byte) (Profile, error) {
 	var p Profile
 	if err := yaml.UnmarshalStrict(blob, &p); err != nil {
-		return Profile{}, removedKeyHint(err, blob)
+		return Profile{}, removedKeyHint(decodeError(err), blob)
 	}
 	if err := p.normaliseKind(); err != nil {
 		return Profile{}, err
 	}
 	return p, p.Validate()
+}
+
+// jsonWrappers are the prefixes sigs.k8s.io/yaml puts on a decode error. It
+// decodes YAML by converting it to JSON first, so a .yaml profile with an
+// unknown key was refused as "error unmarshaling JSON: while decoding JSON:
+// json: unknown field ...", which reads as if the file were JSON.
+var jsonWrappers = []string{
+	"error converting YAML to JSON: ",
+	"error unmarshaling JSON: ",
+	"while decoding JSON: ",
+}
+
+// profileDecodeError is a decode error reworded without the JSON wrappers.
+// Unwrap still returns the decoder's own error.
+type profileDecodeError struct {
+	msg string
+	err error
+}
+
+func (e profileDecodeError) Error() string { return e.msg }
+func (e profileDecodeError) Unwrap() error { return e.err }
+
+// decodeError drops the wrappers of jsonWrappers, and the "json: " of
+// encoding/json, from err's message, so a YAML and a JSON profile are refused
+// in the same words: unknown field "forward".
+func decodeError(err error) error {
+	msg := err.Error()
+	for trimmed := true; trimmed; {
+		trimmed = false
+		for _, prefix := range jsonWrappers {
+			if rest, ok := strings.CutPrefix(msg, prefix); ok {
+				msg, trimmed = rest, true
+			}
+		}
+	}
+	msg = strings.TrimPrefix(msg, "json: ")
+	if msg == err.Error() {
+		return err
+	}
+	return profileDecodeError{msg: msg, err: err}
 }
 
 // removedKeys are the profile keys v0.5.0 removed, each with what replaced it.
