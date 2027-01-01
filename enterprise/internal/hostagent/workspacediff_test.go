@@ -15,11 +15,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/brig-sh/brig/enterprise/internal/termwire"
+	brigruntime "github.com/brig-sh/brig/internal/runtime"
 )
 
 // diffEnv is a workspaceEnv whose agent has a relay, so that a browser can ask for
@@ -447,6 +449,68 @@ func TestWorkspaceDiffIsOneAtATime(t *testing.T) {
 	}
 }
 
+// A request that comes while the managed gate is closed waits for it, as input does,
+// and asks neither the runtime nor the guest. It has the session's place meanwhile,
+// and gives it free when its browser goes.
+func TestWorkspaceDiffWaitsForTheGate(t *testing.T) {
+	x := newDiffEnv(t)
+	log := &termAnswers{}
+	m, gate := x.workspaceCommander(t, log), &atomic.Bool{}
+	gate.Store(true)
+	m.permitted = gate.Load
+	var listed atomic.Int32
+	list := m.list
+	m.list = func() ([]brigruntime.Instance, error) { listed.Add(1); return list() }
+	x.checkReady(t, answerTo(t, m, log, x.prepare("p1", x.args())))
+	conn := x.link.served(t, m, log)
+	b := x.link.browser(t, conn, 1, writes, 1).attach().resume(0, 0)
+	b.sees("ready")
+	x.file(t, x.workspace()+"/new", "new\n")
+	execs := len(x.execs())
+
+	gate.Store(false)
+	b.send(1, 0, termwire.DiffRequest{})
+	b.send(1, 0, termwire.DiffRequest{})
+	x.link.turnedAway(t, conn, 10, 7)
+	if diffs, failures := b.answers(); len(diffs)+len(failures) != 0 || len(x.execs()) != execs {
+		t.Errorf("while the gate was closed the browser got %q %d, and the guest was asked %d times", diffs, failures, len(x.execs())-execs)
+	}
+	gate.Store(true)
+	var diffs []string
+	var failures []uint8
+	if !waitFor(t, func() bool { diffs, failures = b.answers(); return len(diffs)+len(failures) == 2 }) ||
+		len(diffs) != 1 || !strings.Contains(diffs[0], "\n+new\n") || !slices.Equal(failures, []uint8{termwire.DiffBusy}) {
+		t.Fatalf("once it opened the browser got %q %d, want one diff and busy\n%s", diffs, failures, x.out)
+	}
+
+	execs = len(x.execs())
+	gate.Store(false)
+	before := listed.Load()
+	b.send(1, 0, termwire.DiffRequest{})
+	x.link.turnedAway(t, conn, 20, 7)
+	conn.text(map[string]any{"type": "detach", "attachment": b.id})
+	// The host has taken the detach once it answers what came after it, and its
+	// place is free once the request has seen that.
+	x.link.turnedAway(t, conn, 30, 7)
+	x.terms.links.mu.Lock()
+	l := x.terms.links.open[testBootID]
+	x.terms.links.mu.Unlock()
+	if !waitFor(t, func() bool { l.mu.Lock(); defer l.mu.Unlock(); return l.diff == nil }) {
+		t.Error("the request of a browser that is gone keeps its place")
+	}
+	if n := listed.Load() - before; n != 0 {
+		t.Errorf("the runtime was asked %d times while the gate was closed", n)
+	}
+	gate.Store(true)
+	c := x.link.browser(t, conn, 2, writes, 2).attach().resume(0, 0)
+	if !waitFor(t, func() bool { _, why := c.diff(); return why == 0 }) {
+		t.Errorf("the next writer gets no diff\n%s", x.out)
+	}
+	if n := len(x.execs()) - execs; n != 1 {
+		t.Errorf("the guest was asked %d times, want once, for the browser that is there", n)
+	}
+}
+
 // A diff of a writer that another one took over from goes to nobody, and has its
 // place until its command is over, however long that takes to end.
 func TestWorkspaceDiffOfAnEarlierWriter(t *testing.T) {
@@ -549,6 +613,8 @@ func TestWorkspaceDiffOfNewNames(t *testing.T) {
 		x.file(t, ws+"/"+name, "in "+strconv.Quote(name)+"\n")
 	}
 	x.file(t, ws+"/empty", "")
+	// Git takes no such name into an index. It leaves the file out and goes on.
+	x.file(t, ws+"/GIT~1/refused", "refused\n")
 	inner := ws + "/:(no)"
 	x.file(t, inner+"/file", "of a repository inside\n")
 	x.inRepo(t, inner, nil, "init", "-q")
@@ -579,6 +645,9 @@ func TestWorkspaceDiffOfNewNames(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("the diff does not hold %q", want)
 		}
+	}
+	if strings.Contains(got, "refused") {
+		t.Error("a name that git refuses is in the diff now, and docs/cli-enterprise.md says that it is not")
 	}
 	if t.Failed() {
 		t.Log(got)

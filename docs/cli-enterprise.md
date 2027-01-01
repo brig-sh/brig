@@ -1673,6 +1673,9 @@ never run on. It leaves these out:
   if it lists itself. The other places that
   git reads such rules from, `.git/info/exclude` and the user's git config, do not
   count, so a file ignored only there is in the diff.
+- **New files with a name that git refuses.** A part of the path is `.git` in other
+  letters, such as `.GIT`, or a name that a file system can take for it, such as
+  `GIT~1`.
 - **The content of binary files.** It says only that they differ. Git takes a file
   as binary by its content, or because a `.gitattributes` in the workspace says so.
   So a diff with a binary file in it cannot be applied as a patch.
@@ -1689,7 +1692,8 @@ terminal goes on meanwhile. When there is none, the browser gets one of these:
 | 3, git failed | Git in the guest failed or did not end within 2 minutes, or the sandbox does not run any more. Git fails on a file that the user of the program cannot read, and without the commit in the workspace's `.git`. The agent's log says which. |
 | 4, busy | The session makes or sends another diff. |
 
-A diff ends with the attachment that asked for it, and with the boot. It is not sent
+While the host's managed lease is not valid, a request waits like input does. A
+diff ends with the attachment that asked for it, and with the boot. It is not sent
 to a later attachment.
 
 #### The terminal connection of a managed host
