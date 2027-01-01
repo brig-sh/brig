@@ -16,6 +16,9 @@ type gatewayReport struct {
 	EgressDefault   bool `json:"egressDefault"`
 	Divert          bool `json:"divert"`
 	DivertLinkLocal bool `json:"divertLinkLocal"`
+	// ForwardUnix is a --forward whose host end is a unix socket only this
+	// user can open. A compose stack needs it; see stack.go.
+	ForwardUnix bool `json:"forwardUnix"`
 }
 
 // runReport is what a hull says its run takes, as `hull version --json`

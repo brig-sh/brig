@@ -380,6 +380,9 @@ type PlanTarget struct {
 	// the ones after --. They are part of what a run of the target is
 	// approved for, so the plan shows them.
 	Args []string `json:"args"`
+	// Stack is the services the target runs beside the agent, and absent when
+	// it has none.
+	Stack *PlanStack `json:"stack,omitempty"`
 }
 
 // PlanTargetProfile is the profile alias of a target and where it was
@@ -410,6 +413,7 @@ func (c *Config) planTarget() *PlanTarget {
 		Policies:    []PlanPolicyOrigin{},
 		Notes:       append([]string(nil), c.target.Notes...),
 		Args:        append([]string{}, c.target.Args...),
+		Stack:       c.planStack(),
 	}
 	for i, name := range c.Policies {
 		from := ""
@@ -793,7 +797,11 @@ func (c *Config) planRows(d PlanDocument) []envelopeRow {
 		imageRow = fmt.Sprintf("%s (pull %s; from %s; %s)", d.Image.Ref, d.Image.Pull, t.Origins.Image, pinned)
 		networkRow += "; from " + t.Origins.Network
 		if t.Origins.NetworkAsked != "" {
-			networkRow += fmt.Sprintf("; %s was asked for, and the policies make it %s", t.Origins.NetworkAsked, d.Posture)
+			by := "the policies make"
+			if t.Stack != nil {
+				by = "the stack makes"
+			}
+			networkRow += fmt.Sprintf("; %s was asked for, and %s it %s", t.Origins.NetworkAsked, by, d.Posture)
 		}
 	}
 	rows = append(rows,
@@ -868,6 +876,7 @@ func (c *Config) planRows(d PlanDocument) []envelopeRow {
 	rows = append(rows, envelopeRow{"LIMITS", limitsRow})
 	if d.Target != nil {
 		rows = append(rows, envelopeRow{"ARGS", argsWords(d.Target.Args)})
+		rows = append(rows, stackRows(d.Target.Stack)...)
 	}
 	if d.Target != nil {
 		n := 0

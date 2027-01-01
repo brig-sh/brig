@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/brig-sh/brig/internal/runtime"
+	"github.com/brig-sh/brig/internal/stack"
 )
 
 // The project index: what brig remembers about each session of a Brigfile
@@ -93,7 +94,11 @@ type projectIndexFile struct {
 var errProjectIndex = errors.New("brig cannot read its project index")
 
 // IsProjectSandbox reports whether name is the sandbox of a Brigfile target.
-func IsProjectSandbox(name string) bool { return strings.HasPrefix(name, projectPrefix) }
+// The sandbox of a service of its stack is not one: no session is filed under
+// it. See stack.IsService.
+func IsProjectSandbox(name string) bool {
+	return strings.HasPrefix(name, projectPrefix) && !stack.IsService(name)
+}
 
 // readProjects returns the sessions the index holds, and an error when a file
 // is there that this release cannot read. A missing file is an empty index.

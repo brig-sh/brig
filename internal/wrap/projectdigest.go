@@ -43,6 +43,17 @@ type configDigestInput struct {
 	CPUs     int             `json:"cpus"`
 	Network  string          `json:"network"`
 	Args     []string        `json:"args"`
+	// Stack is each service of the stack and its ports, in the order that
+	// gives them their addresses: what the gateway of the sandbox is started
+	// with. The rest of a service is not in the sandbox, and the stack starts
+	// it afresh when it changes. Omitted without a stack, so that no other
+	// session reads as changed.
+	Stack []stackSeat `json:"stack,omitempty"`
+}
+
+type stackSeat struct {
+	Name  string `json:"name"`
+	Ports []int  `json:"ports"`
 }
 
 // ConfigDigest is the digest of the configuration this run would boot. See
@@ -96,6 +107,11 @@ func (c *Config) digest(withPolicies bool) string {
 	}
 	if c.target != nil {
 		in.Root, in.Args = c.target.Root, c.target.Args
+	}
+	if ts := c.targetStack(); ts != nil {
+		for _, svc := range ts.Services {
+			in.Stack = append(in.Stack, stackSeat{svc.Name, svc.Ports})
+		}
 	}
 	blob, err := json.Marshal(in)
 	if err != nil {

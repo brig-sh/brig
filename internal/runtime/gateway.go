@@ -157,6 +157,10 @@ func gatewaySocket() (string, error) {
 			return "", fmt.Errorf("BRIG_GATEWAY_SOCK %q uses a name reserved for isolated gateways; "+
 				"choose a shared socket name that does not match sandbox-*.sock", s)
 		}
+		if stackSocketName(s) {
+			return "", fmt.Errorf("BRIG_GATEWAY_SOCK %q uses a name reserved for the gateways of compose "+
+				"stacks; choose a shared socket name that does not match stack-*.sock", s)
+		}
 		return s, nil
 	}
 	dir, err := gatewayDir()
@@ -166,10 +170,15 @@ func gatewaySocket() (string, error) {
 	return filepath.Join(dir, "gateway-"+socketTag(gatewaySubnet)+".sock"), nil
 }
 
-func sandboxSocketName(sock string) bool {
+func sandboxSocketName(sock string) bool { return socketNamed(sock, "sandbox-") }
+
+// stackSocketName is sandboxSocketName for the gateway of a compose stack.
+func stackSocketName(sock string) bool { return socketNamed(sock, stackPrefix) }
+
+func socketNamed(sock, prefix string) bool {
 	// The usual macOS filesystem also resolves case variants to the same name.
 	base := strings.ToLower(filepath.Base(sock))
-	return strings.HasPrefix(base, "sandbox-") && strings.HasSuffix(base, ".sock")
+	return strings.HasPrefix(base, prefix) && strings.HasSuffix(base, ".sock")
 }
 
 // GatewayLogPath is where the shared gateway's own output is written, beside
@@ -242,14 +251,19 @@ func isolatedSocket(name string) (string, error) {
 	if len(qemuGatewaySocket(sock)) <= sockaddrUnMax {
 		return sock, nil
 	}
-	sum := sha256.Sum256([]byte(name))
-	sock = filepath.Join(dir, "sandbox-"+hex.EncodeToString(sum[:4])+".sock")
+	sock = filepath.Join(dir, "sandbox-"+shortTag(name)+".sock")
 	if len(qemuGatewaySocket(sock)) > sockaddrUnMax {
 		return "", fmt.Errorf("the gateway directory %s is too deep for a unix socket: "+
 			"a path there exceeds the %d bytes one fits in. Set BRIG_GATEWAY_DIR to "+
 			"somewhere shorter", dir, sockaddrUnMax)
 	}
 	return sock, nil
+}
+
+// shortTag stands for a name that does not fit in a socket path.
+func shortTag(name string) string {
+	sum := sha256.Sum256([]byte(name))
+	return hex.EncodeToString(sum[:4])
 }
 
 // qemuGatewaySocket mirrors hull's own derivation. hull takes the control
@@ -600,8 +614,9 @@ func ensureIsolatedGateway(bin string, path RunPath, name string, index int, pol
 // spec is what it was started to serve, recorded beside the socket for an
 // isolated gateway and empty for the shared one. The shared gateway needs no
 // record: its network is in its name and it carries no rules. ensureGateway
-// says when it is replaced.
-func startGateway(bin, sock, subnet, gatewayIP string, policy Egress, spec string) (string, error) {
+// says when it is replaced. extra is what only one kind of gateway takes: the
+// names and the forwards of a stack's.
+func startGateway(bin, sock, subnet, gatewayIP string, policy Egress, spec string, extra ...string) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(sock), 0o700); err != nil {
 		return "", fmt.Errorf("could not create the gateway directory: %w", err)
 	}
@@ -639,6 +654,7 @@ func startGateway(bin, sock, subnet, gatewayIP string, policy Egress, spec strin
 	// would read "invalid IP", which the gateway refuses at start.
 	gw, _ := netip.ParseAddr(gatewayIP)
 	args = append(args, policy.divertArgs(gw)...)
+	args = append(args, extra...)
 
 	cmd := exec.Command(bin, args...)
 	cmd.Env = mergeEnv(telemetryEnv(false))
@@ -793,7 +809,7 @@ func (e Egress) divertArgs(gw netip.Addr) []string {
 			args = append(args, "--host", h+"="+gw.String())
 		}
 	}
-	return args
+	return append(args, e.Divert.Stack.args()...)
 }
 
 func (r DivertRoute) arg() string { return net.JoinHostPort(r.Host, strconv.Itoa(r.Port)) }
@@ -1012,8 +1028,15 @@ func gatewaySpec(index int, e Egress) string {
 		}
 	}
 	slices.Sort(diverts)
+	diverts = append(diverts, e.Divert.Stack.args()...)
+	return strings.Join(append(append(parts, e.specLines()...), diverts...), "\n")
+}
+
+// specLines is the rules as a gateway's record holds them: sorted, so that
+// two orders of the same rules read alike.
+func (e Egress) specLines() []string {
 	if !e.Filtered() {
-		return strings.Join(append(append(parts, "unfiltered"), diverts...), "\n")
+		return []string{"unfiltered"}
 	}
 	rules := []string{"default=" + e.Default}
 	for _, r := range e.Allow {
@@ -1023,7 +1046,7 @@ func gatewaySpec(index int, e Egress) string {
 		rules = append(rules, "deny "+r.arg())
 	}
 	slices.Sort(rules[1:])
-	return strings.Join(append(append(parts, rules...), diverts...), "\n")
+	return rules
 }
 
 // writeGatewayRecord records which process serves this socket and what it was

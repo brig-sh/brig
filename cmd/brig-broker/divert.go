@@ -54,21 +54,10 @@ type preamble struct {
 	dst, src netip.AddrPort
 }
 
-// readPreamble reads the preamble one byte at a time, so no byte of the
-// guest's stream after it is consumed, and parses it as divert.ParsePreamble
-// does. It reads at most divert.MaxPreamble bytes.
+// readPreamble reads the preamble and nothing of the guest's stream after it.
 func readPreamble(r io.Reader) (preamble, error) {
-	var buf [divert.MaxPreamble]byte
-	for n := 0; n < len(buf); n++ {
-		if _, err := io.ReadFull(r, buf[n:n+1]); err != nil {
-			return preamble{}, err
-		}
-		if buf[n] == '\n' {
-			dst, src, err := divert.ParsePreamble(buf[:n+1])
-			return preamble{dst: dst, src: src}, err
-		}
-	}
-	return preamble{}, fmt.Errorf("the divert preamble is longer than %d bytes", divert.MaxPreamble)
+	dst, src, err := divert.ReadPreamble(r)
+	return preamble{dst: dst, src: src}, err
 }
 
 // divertMode is how the broker serves a route mode besides endpoint. A

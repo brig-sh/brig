@@ -12,6 +12,7 @@ import (
 
 	"github.com/brig-sh/brig/internal/brigfile"
 	"github.com/brig-sh/brig/internal/profile"
+	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/secret"
 )
 
@@ -838,5 +839,27 @@ func TestPlanTargetRefusesAProjectDirThatIsNoDirectory(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "projectDir "+dir) || !strings.Contains(err.Error(), want) {
 			t.Errorf("projectDir %s: error %v, want it to say %q", dir, err, want)
 		}
+	}
+}
+
+// On a runtime that cannot run a stack, a target that has one is refused and
+// not started without the services it names. The plan shows the refusal.
+func TestATargetWithAStackIsNotRunWithoutIt(t *testing.T) {
+	targetHost(t, map[string]string{
+		brigfile.FileName: "apiVersion: brig.sh/v1alpha1\nprofiles:\n  mine: {file: .brig/claude.yaml}\n" +
+			"targets:\n  dev: {profile: mine, stack: {file: compose.yaml}}\n",
+		".brig/claude.yaml": repoClaudeProfile,
+		"compose.yaml":      "services: {db: {image: postgres}}\n",
+	})
+	rt := &targetRuntime{have: map[string]bool{}}
+	swap(t, &detectRuntimeFor, func(runtime.Preference) (runtime.Runtime, error) { return rt, nil })
+	_, err := captureStdout(t, func() error { return run([]string{"run", "--target", "dev"}) })
+	exitOf(t, err, 7)
+	if !strings.Contains(err.Error(), "stack") || len(rt.runs) != 0 {
+		t.Errorf("brig run booted %d sandboxes and said %v, want a refusal that names the stack", len(rt.runs), err)
+	}
+	out, err := captureStdout(t, func() error { return run([]string{"plan", "--target", "dev"}) })
+	if err != nil || !strings.Contains(out, "REFUSED") || !strings.Contains(out, "service db: postgres") {
+		t.Errorf("brig plan: %v, want the refusal and the stack:\n%s", err, out)
 	}
 }

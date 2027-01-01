@@ -14,6 +14,7 @@ package divert
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -68,6 +69,25 @@ func ParsePreamble(line []byte) (dst, src netip.AddrPort, err error) {
 		return dst, src, err
 	}
 	return dst, src, nil
+}
+
+// ReadPreamble reads the preamble from r one byte at a time, so that no byte
+// of the guest's stream after it is consumed. It reads at most MaxPreamble
+// bytes, and returns io.EOF from an r that ends before the first.
+func ReadPreamble(r io.Reader) (dst, src netip.AddrPort, err error) {
+	var buf [MaxPreamble]byte
+	for n := range buf {
+		if _, err := io.ReadFull(r, buf[n:n+1]); err != nil {
+			if n > 0 && err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return dst, src, err
+		}
+		if buf[n] == '\n' {
+			return ParsePreamble(buf[:n+1])
+		}
+	}
+	return dst, src, fmt.Errorf("the divert preamble is longer than %d bytes", MaxPreamble)
 }
 
 func addrPort(addr, port string) (netip.AddrPort, error) {

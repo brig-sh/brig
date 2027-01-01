@@ -86,11 +86,14 @@ type ApprovalSubject struct {
 	// Binary is what the run starts in the guest, and Args its arguments.
 	Binary string   `json:"binary"`
 	Args   []string `json:"args"`
+	// Stack is the services the run starts beside the sandbox. Omitted when
+	// it starts none, so a run without a stack keeps its digest.
+	Stack *PlanStack `json:"stack,omitempty"`
 }
 
 // ApprovalDocument is one document a target reads, by its sha256.
 type ApprovalDocument struct {
-	// Kind is "brigfile", "profile" or "policy".
+	// Kind is "brigfile", "profile", "policy" or "compose".
 	Kind   string `json:"kind"`
 	Alias  string `json:"alias,omitempty"`
 	Source string `json:"source"`
@@ -210,6 +213,7 @@ func (c *Config) ApprovalSubject(in ApprovalInput) (ApprovalSubject, bool) {
 		Runtime:     ApprovalRuntime{Backend: c.hypervisor()},
 		Binary:      c.Profile.Binary,
 		Args:        append([]string{}, in.Args...),
+		Stack:       c.planStack(),
 	}
 	for _, d := range in.Documents {
 		s.Documents = append(s.Documents, ApprovalDocument{Kind: d.Kind, Alias: d.Alias, Source: d.Source,
@@ -556,6 +560,7 @@ func ApprovalChanges(was, now ApprovalSubject) []string {
 	if !slices.Equal(was.Args, now.Args) {
 		add("the arguments: %s, and were %s", argsWords(now.Args), argsWords(was.Args))
 	}
+	stackChanges(was.Stack, now.Stack, add)
 	if len(out) == 0 && ApprovalDigest(was) != ApprovalDigest(now) {
 		add("the session: %s", now.Sandbox)
 	}

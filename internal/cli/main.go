@@ -30,6 +30,7 @@ import (
 	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/session"
+	"github.com/brig-sh/brig/internal/stack"
 	"github.com/brig-sh/brig/internal/telemetry"
 	"github.com/brig-sh/brig/internal/wrap"
 )
@@ -62,6 +63,7 @@ usage:
                                                  then stop and remove them
   brig ls   [-q]                                 list sandboxes; -q prints the refs
   brig logs <ref> [--follow] [--tail N] [--raw]  stream the sandbox's log
+  brig logs --target NAME --service NAME         the log of a service of its stack
   brig logs --gateway [<ref>]                    the gateway's log: the shared
                                                  one, or with a ref the gateway
                                                  serving that sandbox alone
@@ -345,6 +347,11 @@ func enterpriseOnlyf(verb string) error {
 // Main runs brig on os.Args with what o adds, and exits the process.
 func Main(o Options) {
 	register(o)
+	// The relay brig starts for a session with a compose stack. It reads no
+	// profile and no state, so it is handled before anything else.
+	if len(os.Args) > 1 && os.Args[1] == stack.Verb {
+		os.Exit(stack.Main(os.Args[2:], os.Stderr))
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			handlePanic(r)
@@ -2564,6 +2571,12 @@ func sandboxRows(list []runtime.Instance, rt runtime.Runtime) []sandboxRow {
 		if !strings.HasPrefix(inst.Name, sandboxPrefix) {
 			continue
 		}
+		if stack.IsService(inst.Name) {
+			svc, session, _ := serviceOf(inst.Name)
+			rows = append(rows, sandboxRow{name: inst.Name, state: inst.State, projectSandbox: true,
+				service: &sandboxServiceJSON{Name: svc, Session: session}})
+			continue
+		}
 		if wrap.IsProjectSandbox(inst.Name) {
 			row := sandboxRow{name: inst.Name, state: inst.State, projectSandbox: true}
 			if ps, ok := projects[inst.Name]; ok {
@@ -2695,6 +2708,9 @@ type sandboxRow struct {
 	// what the project index records about it, or nil when it has no record.
 	projectSandbox bool
 	project        *wrap.ProjectSession
+	// service is set for the sandbox of a service of a target's stack. It is
+	// listed with the sessions of targets, under its own.
+	service *sandboxServiceJSON
 	// runtime is the runtime the session index records the session on, set
 	// only for a session of another runtime than the one listing. Its state
 	// is stateOtherRuntime. See wrap.OtherRuntimeSessions.
@@ -2757,6 +2773,9 @@ type sandboxJSON struct {
 	State       string              `json:"state"`
 	Workspace   string              `json:"workspace,omitempty"`
 	Project     *sandboxProjectJSON `json:"project,omitempty"`
+	// Service is set only for the sandbox of a service of a target's stack,
+	// and project is then not.
+	Service *sandboxServiceJSON `json:"service,omitempty"`
 	// RecordedRuntime is the runtime the session is recorded on, set only
 	// when it is not the runtime that listed it. state is then other-runtime.
 	RecordedRuntime string `json:"recordedRuntime,omitempty"`
@@ -2764,6 +2783,14 @@ type sandboxJSON struct {
 	// signature decision and the policies bound. Omitted for a sandbox booted
 	// by a release that kept no record. See wrap.BootRecord.
 	Boot *wrap.BootRecord `json:"boot,omitempty"`
+}
+
+// sandboxServiceJSON is the service a sandbox runs, and the sandbox of the
+// session whose stack it belongs to. Both are empty when brig has no record
+// of the stack.
+type sandboxServiceJSON struct {
+	Name    string `json:"name,omitempty"`
+	Session string `json:"session,omitempty"`
 }
 
 // sandboxProjectJSON is the session of a Brigfile target a sandbox carries.
@@ -2794,7 +2821,8 @@ func sandboxListData(rows []sandboxRow, rt runtime.Runtime) sandboxListJSON {
 		if b, ok := boots[r.name]; ok && (!b.BootedAt.IsZero() || b.Image.Ref != "" || b.NoHostCredentials) {
 			s.Boot = &b
 		}
-		if r.projectSandbox {
+		s.Service = r.service
+		if r.projectSandbox && r.service == nil {
 			s.Project = &sandboxProjectJSON{}
 			if ps := r.project; ps != nil {
 				*s.Project = sandboxProjectJSON{Recorded: true, Target: ps.Target, Session: ps.Session,
@@ -2885,9 +2913,30 @@ func printSandboxes(w io.Writer, rows []sandboxRow) {
 func printProjects(w io.Writer, rows []sandboxRow) {
 	type line struct{ target, session, name, state, project string }
 	var lines []line
+	// The services of each session, by its sandbox, and those of a session
+	// that is not listed under "".
+	services := map[string][]line{}
+	listed := map[string]bool{}
+	for _, r := range rows {
+		listed[r.name] = true
+	}
+	for _, r := range rows {
+		if r.service == nil {
+			continue
+		}
+		of, service := r.service.Session, noRef
+		if r.service.Name != "" {
+			service = shown(r.service.Name)
+		}
+		if !listed[of] {
+			of = ""
+		}
+		services[of] = append(services[of], line{target: "  " + service, session: noRef,
+			name: r.name, state: stateCell(r), project: projectLabel(r.name)})
+	}
 	widths := [4]int{len("TARGET"), len("SESSION"), len("SANDBOX"), len("STATE")}
 	for _, r := range rows {
-		if !r.projectSandbox {
+		if !r.projectSandbox || r.service != nil {
 			continue
 		}
 		l := line{target: noRef, session: noRef, name: r.name, state: stateCell(r),
@@ -2898,10 +2947,13 @@ func printProjects(w io.Writer, rows []sandboxRow) {
 				l.session = ps.Session
 			}
 		}
+		lines = append(append(lines, l), services[r.name]...)
+	}
+	lines = append(lines, services[""]...)
+	for _, l := range lines {
 		for i, v := range []string{l.target, l.session, l.name, l.state} {
 			widths[i] = max(widths[i], len(v))
 		}
-		lines = append(lines, l)
 	}
 	if len(lines) == 0 {
 		return
@@ -3667,7 +3719,40 @@ func removeAll(spelling string, args []string, o removeOpts) error {
 	}
 	removed, homesGone := 0, 0
 	var stays []string
+	// The stacks first and whole: each has a network besides its services. A
+	// service with no record is removed below, as any other sandbox.
+	recs, err := stack.Records()
+	if err != nil {
+		warnf("%v", err)
+	}
+	gone := map[string]bool{}
+	elsewhere := sandboxesElsewhere(rt.Kind())
+	for _, rec := range recs {
+		// This runtime would find none of its services and take them for
+		// gone, while they run on the other one.
+		if slices.Contains(elsewhere, rec.Session) {
+			continue
+		}
+		if err := stack.Remove(rt, rec.Session); err != nil {
+			warnf("could not remove the stack of %s: %v", rec.Session, err)
+			// Not tried one by one below: a service still there keeps its
+			// record, which is how the next removal finds its network.
+			for _, svc := range rec.Services {
+				gone[svc.Name] = true
+				stays = append(stays, svc.Name)
+			}
+			continue
+		}
+		for _, svc := range rec.Services {
+			gone[svc.Name] = true
+			fmt.Println(svc.Name)
+			removed++
+		}
+	}
 	for _, inst := range mine {
+		if gone[inst.Name] {
+			continue
+		}
 		home, homeErr, stayed, err := removeWithoutConfig(rt, inst.Name)
 		if homeErr != nil {
 			warnf("%v", homeErr)
@@ -3762,7 +3847,7 @@ func removalList(list []runtime.Instance) string {
 		fmt.Fprintf(&b, "%-*s  %-*s  %s", ref, refs[i], name, inst.Name, inst.State)
 		// A session of a Brigfile target has no ref, so the line names what
 		// it is instead: the reader is about to agree to remove it.
-		if wrap.IsProjectSandbox(inst.Name) {
+		if wrap.IsProjectSandbox(inst.Name) || stack.IsService(inst.Name) {
 			b.WriteString("  " + projectLabel(inst.Name))
 		}
 		b.WriteString("\n")

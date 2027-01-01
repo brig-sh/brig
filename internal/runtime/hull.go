@@ -841,14 +841,26 @@ func (h *hull) joinGateway(name, net string, policy Egress) (sock, cidr string, 
 // in its environment. Both hulls boot through here, so they report a boot the
 // same way.
 func (h *hull) boot(spec RunSpec, args, envVals []string) error {
+	said, err := h.start(spec, args, envVals)
+	if err != nil {
+		return err
+	}
+	h.sayWarnings(spec, said)
+	return nil
+}
+
+// start is boot before anything is made of what hull said. hull inherits
+// files, the first of them as descriptor 3.
+func (h *hull) start(spec RunSpec, args, envVals []string, files ...*os.File) (*narration, error) {
 	cmd := exec.Command(h.bin, args...)
+	cmd.ExtraFiles = files
 	// hull pulls a missing image inside `hull run`, and its registry client
 	// reads the Docker config first. A helper that never answers, as Docker
 	// Desktop's does when the app is not running, held the boot with no
 	// deadline (#855).
 	anon, cleanup, err := anonymousDockerConfig(spec.AnonymousPull)
 	if err != nil {
-		return fmt.Errorf("%s run: %w", h.bin, err)
+		return nil, fmt.Errorf("%s run: %w", h.bin, err)
 	}
 	defer cleanup()
 	cmd.Env = mergeEnv(h.countedEnv(spec.Counted), envVals, anon)
@@ -870,18 +882,22 @@ func (h *hull) boot(spec RunSpec, args, envVals []string) error {
 	err = cmd.Run()
 	pull.finish(err == nil)
 	if err != nil {
-		return said.explain(fmt.Errorf("%s run: %w", h.bin, err))
+		return nil, said.explain(fmt.Errorf("%s run: %w", h.bin, err))
 	}
-	// A warning is the one thing on a boot that worked worth reading. hull on
-	// Linux warns, and exits 0, when the image's user may not write to the
-	// gateway socket hvi joins as that user: the guest is up with no network,
-	// and with the warning held as the rest is, nothing said why.
+	return said, nil
+}
+
+// sayWarnings says what hull warned of on a boot that worked, which is the one
+// thing on it worth reading. hull on Linux warns, and exits 0, when the
+// image's user may not write to the gateway socket hvi joins as that user: the
+// guest is up with no network, and with the warning held as the rest is,
+// nothing said why.
+func (h *hull) sayWarnings(spec RunSpec, said *narration) {
 	if spec.Progress == nil {
 		for _, w := range said.warnings() {
 			noticef(spec.Notice, "%s: %s", filepath.Base(h.bin), w)
 		}
 	}
-	return nil
 }
 
 // runLinux boots a sandbox on hull on Linux. A networked one joins a hull
@@ -1090,6 +1106,11 @@ func linuxSupports(spec RunSpec) error {
 				return err
 			}
 		}
+		if spec.Egress.Divert.Stack != nil {
+			if err := linuxHullOnHvi(ComposeStack, spec.Hypervisor); err != nil {
+				return err
+			}
+		}
 	}
 	if err := checkSetup(spec, linuxHullPath); err != nil {
 		return err
@@ -1289,6 +1310,26 @@ func runArgs(spec RunSpec, hv, net, gatewaySock, gatewayCidr string, locate asse
 // the boot asks what CanRun and the ISOLATION row asked.
 func runArgsFor(rootfsMode func(RunSpec, string) (string, error), spec RunSpec, hv, net, gatewaySock, gatewayCidr string,
 	locate assetLocator, fetch assetFetcher) (args, env []string, err error) {
+	args, modeEnv, err := runFlags(rootfsMode, spec, hv, net, gatewaySock, gatewayCidr, locate, fetch)
+	if err != nil {
+		return nil, nil, err
+	}
+	envArgs, env, err := splitEnv("--env", spec.Env)
+	if err != nil {
+		return nil, nil, err
+	}
+	args = append(args, envArgs...)
+	// The verified digest when one was resolved, so the bytes that boot are the
+	// bytes cosign checked; hull resolves it against its store from rc23.
+	args = append(args, withDigest(spec.Image, spec.Digest))
+	return args, append(env, modeEnv...), nil
+}
+
+// runFlags is the part of runArgsFor that a sandbox and a service of a stack
+// share: every flag except the guest's variables. The environment it returns
+// is for hull itself. See serviceArgs for the other caller.
+func runFlags(rootfsMode func(RunSpec, string) (string, error), spec RunSpec, hv, net, gatewaySock, gatewayCidr string,
+	locate assetLocator, fetch assetFetcher) (args, env []string, err error) {
 	args = []string{"run", "--detach", "--name", spec.Name,
 		"--hypervisor", hv,
 		"--net", hullNet(net),
@@ -1340,23 +1381,15 @@ func runArgsFor(rootfsMode func(RunSpec, string) (string, error), spec RunSpec, 
 			args = append(args, "--gui-title", spec.GUITitle)
 		}
 	}
-	envArgs, envVals, err := splitEnv("--env", spec.Env)
-	if err != nil {
-		return nil, nil, err
-	}
-	args = append(args, envArgs...)
 	// hull takes the layout of the root from its environment, not a flag.
 	mode, err := rootfsMode(spec, hv)
 	if err != nil {
 		return nil, nil, err
 	}
 	if mode != "" {
-		envVals = append(envVals, "HULL_ROOTFS_MODE="+mode)
+		env = append(env, "HULL_ROOTFS_MODE="+mode)
 	}
-	// The verified digest when one was resolved, so the bytes that boot are the
-	// bytes cosign checked; hull resolves it against its store from rc23.
-	args = append(args, withDigest(spec.Image, spec.Digest))
-	return args, envVals, nil
+	return args, env, nil
 }
 
 // linuxRunArgs is runArgs for hull on Linux, which takes a different command
@@ -1375,6 +1408,26 @@ func runArgsFor(rootfsMode func(RunSpec, string) (string, error), spec RunSpec, 
 // reaches the VM; no --gui, which linuxSupports refuses; and no
 // HULL_ROOTFS_MODE, which the Linux hull does not read.
 func linuxRunArgs(spec RunSpec, gatewaySock, gatewayCidr string, fetch assetFetcher) (args, env []string, err error) {
+	args, err = linuxRunFlags(spec, gatewaySock, gatewayCidr, fetch)
+	if err != nil {
+		return nil, nil, err
+	}
+	envArgs, envVals, err := splitEnv("--env", spec.Env)
+	if err != nil {
+		return nil, nil, err
+	}
+	args = append(args, envArgs...)
+	// The container's command is what keeps it up: a container exits when
+	// its command does, and the sandbox has to outlive
+	// every exec in it. The image's own command would end it at once.
+	args = append(args, withDigest(spec.Image, spec.Digest), "sleep", "infinity")
+	return args, envVals, nil
+}
+
+// linuxRunFlags is the part of linuxRunArgs that a sandbox and a service of a
+// stack share: every flag except the guest's variables. See serviceArgs for
+// the other caller.
+func linuxRunFlags(spec RunSpec, gatewaySock, gatewayCidr string, fetch assetFetcher) (args []string, err error) {
 	// hull's --net shared without a gateway is its CNI bridge, which every
 	// sandbox shares, so a networked run with no gateway is refused rather
 	// than put there: an isolated run would reach it as a shared one.
@@ -1382,7 +1435,7 @@ func linuxRunArgs(spec RunSpec, gatewaySock, gatewayCidr string, fetch assetFetc
 	// not.
 	net := hullNet(spec.Net)
 	if net != "none" && (gatewaySock == "" || gatewayCidr == "") {
-		return nil, nil, fmt.Errorf("hull on Linux joins a %s sandbox to a network gateway, and none was given",
+		return nil, fmt.Errorf("hull on Linux joins a %s sandbox to a network gateway, and none was given",
 			orDefault(spec.Net, "shared"))
 	}
 	args = []string{"run", "--detach", "--name", spec.Name,
@@ -1399,16 +1452,16 @@ func linuxRunArgs(spec RunSpec, gatewaySock, gatewayCidr string, fetch assetFetc
 		// on, and urunc's own default may not be there. See linuxMonitor.
 		monitor, err := linuxMonitor(spec.Hypervisor)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		args = append(args, "--hypervisor", monitor)
 		annotations, err := bootAnnotations(spec.BootAssets, nil, fetch)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		mode, err := linuxHullRootfsMode(spec)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		if mode != "" {
 			annotations = append(annotations, annotationRootfsMode+"="+mode)
@@ -1443,19 +1496,9 @@ func linuxRunArgs(spec RunSpec, gatewaySock, gatewayCidr string, fetch assetFetc
 	}
 	setup, err := setupArgs(spec, linuxHullPath)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	args = append(args, setup...)
-	envArgs, envVals, err := splitEnv("--env", spec.Env)
-	if err != nil {
-		return nil, nil, err
-	}
-	args = append(args, envArgs...)
-	// The container's command is what keeps it up: a container exits when
-	// its command does, and the sandbox has to outlive
-	// every exec in it. The image's own command would end it at once.
-	args = append(args, withDigest(spec.Image, spec.Digest), "sleep", "infinity")
-	return args, envVals, nil
+	return append(args, setup...), nil
 }
 
 // execArgs is the one place the exec command line is built, so the probe, the
@@ -1935,6 +1978,10 @@ func (h *hull) PruneNetworks(inUse []string) int {
 		if sock, err := isolatedSocket(name); err == nil {
 			live[sock] = true
 		}
+		// A stack is named after the session it belongs to.
+		if sock, err := stackSocket(name); err == nil {
+			live[sock] = true
+		}
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -1945,15 +1992,28 @@ func (h *hull) PruneNetworks(inUse []string) int {
 		// The pid file rather than the socket: a gateway that died leaves its
 		// socket behind and hull removes that on the next claim, whereas the
 		// record is brig's own and names the process to stop.
-		if !strings.HasPrefix(entry.Name(), "sandbox-") || !strings.HasSuffix(entry.Name(), ".pid") {
+		stack := strings.HasPrefix(entry.Name(), stackPrefix)
+		if !stack && !strings.HasPrefix(entry.Name(), "sandbox-") || !strings.HasSuffix(entry.Name(), ".pid") {
 			continue
 		}
 		sock := strings.TrimSuffix(filepath.Join(dir, entry.Name()), ".pid") + ".sock"
 		if live[sock] {
 			continue
 		}
+		// Several services share a stack's gateway, and inUse may not name
+		// the session they belong to. One still on it keeps it, and so does a
+		// gateway that cannot say.
+		if stack && gatewayReachable(sock) {
+			if n, known := gatewayMembers(sock); !known || n > 0 {
+				continue
+			}
+		}
 		if pid, ok := gatewayPID(sock); ok && ownsGateway(pid, sock) {
 			gone++
+		}
+		if stack {
+			stopStackGateway(sock)
+			continue
 		}
 		stopGatewayAt(sock)
 	}

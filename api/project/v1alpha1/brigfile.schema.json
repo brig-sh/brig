@@ -105,6 +105,34 @@
         "projectDir": {
           "description": "The directory the target mounts as its project, relative to the directory that holds the Brigfile and inside it. . is that directory, the default; none mounts no project.",
           "type": "string"
+        },
+        "stack": { "$ref": "#/$defs/stack" }
+      }
+    },
+    "stack": {
+      "description": "Services from a compose file, each run in a sandbox of its own beside the agent's.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file"],
+      "properties": {
+        "file": { "$ref": "#/$defs/path" },
+        "services": {
+          "description": "The services of the file to run, and what they depend on. Every service that has no profiles when absent.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "env": {
+          "description": "Values for the ${VAR} of the compose file. brig reads neither your environment nor a .env file for one.",
+          "type": "object",
+          "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+          "additionalProperties": { "type": "string" }
+        },
+        "policies": {
+          "description": "Policy aliases that open egress for the services, each at most once. They may hold egress rules only. With none the services reach each other and nothing else.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/name" }
         }
       }
     },

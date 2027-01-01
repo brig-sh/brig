@@ -29,6 +29,7 @@ import (
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"sigs.k8s.io/yaml"
 
+	"github.com/brig-sh/brig/internal/compose"
 	"github.com/brig-sh/brig/internal/profile"
 )
 
@@ -99,6 +100,25 @@ type Target struct {
 	// Parse refuses a path that climbs out, and the run refuses one that goes
 	// through a link.
 	ProjectDir string `json:"projectDir,omitempty"`
+	// Stack is the services the target runs beside the agent. Nil runs none.
+	Stack *Stack `json:"stack,omitempty"`
+}
+
+// Stack names services from a compose file, each to run in a sandbox of its
+// own beside the target's.
+type Stack struct {
+	// File is a compose file at a path relative to the project root. Required.
+	File string `json:"file"`
+	// Services are the services of the file to run, each at most once. What
+	// they depend on is added. None runs every service that has no profiles.
+	Services []string `json:"services,omitempty"`
+	// Env fills the ${VAR} of the compose file. It is the only source of one:
+	// neither the reader's environment nor a .env file is read, since a file
+	// the repository wrote could otherwise ask for any variable they have.
+	Env map[string]string `json:"env,omitempty"`
+	// Policies are policy aliases that open egress for the services, each at
+	// most once. With none the services reach each other and nothing else.
+	Policies []string `json:"policies,omitempty"`
 }
 
 // ProjectDirNone is the projectDir that mounts no project.
@@ -301,15 +321,8 @@ func (p Project) validateTarget(name string, t Target) error {
 	if _, ok := p.Profiles[t.Profile]; !ok {
 		return fmt.Errorf("%s.profile: %q is not an alias under profiles", where, t.Profile)
 	}
-	seen := map[string]bool{}
-	for _, alias := range t.Policies {
-		if _, ok := p.Policies[alias]; !ok {
-			return fmt.Errorf("%s.policies: %q is not an alias under policies", where, alias)
-		}
-		if seen[alias] {
-			return fmt.Errorf("%s.policies: %q is listed twice", where, alias)
-		}
-		seen[alias] = true
+	if err := p.checkPolicies(where, t.Policies); err != nil {
+		return err
 	}
 	switch t.ProjectDir {
 	case "", ".", ProjectDirNone:
@@ -332,7 +345,48 @@ func (p Project) validateTarget(name string, t Target) error {
 			return fmt.Errorf("%s.overrides.plugins: %w", where, err)
 		}
 	}
+	if t.Stack != nil {
+		return p.validateStack(where+".stack", *t.Stack)
+	}
 	return nil
+}
+
+// checkPolicies holds a list of policy aliases to aliases that exist, each
+// once.
+func (p Project) checkPolicies(where string, aliases []string) error {
+	seen := map[string]bool{}
+	for _, alias := range aliases {
+		if _, ok := p.Policies[alias]; !ok {
+			return fmt.Errorf("%s.policies: %q is not an alias under policies", where, alias)
+		}
+		if seen[alias] {
+			return fmt.Errorf("%s.policies: %q is listed twice", where, alias)
+		}
+		seen[alias] = true
+	}
+	return nil
+}
+
+func (p Project) validateStack(where string, s Stack) error {
+	if s.File == "" {
+		return fmt.Errorf("%s.file is required", where)
+	}
+	if err := checkRef(s.File); err != nil {
+		return fmt.Errorf("%s.file: %w", where, err)
+	}
+	seen := map[string]bool{}
+	for _, name := range s.Services {
+		if seen[name] {
+			return fmt.Errorf("%s.services: %q is listed twice", where, name)
+		}
+		seen[name] = true
+	}
+	for _, name := range sortedKeys(s.Env) {
+		if !compose.IsVariable(name) {
+			return fmt.Errorf("%s.env: %q is not a variable name", where, name)
+		}
+	}
+	return p.checkPolicies(where, s.Policies)
 }
 
 // checkRef refuses a file reference that is not a plain path below the

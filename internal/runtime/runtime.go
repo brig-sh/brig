@@ -262,6 +262,9 @@ type Divert struct {
 	// answers with the same address as brig.internal. Set only with
 	// BrigInternal.
 	Hosts []string
+	// Stack is the services of the session's compose stack, or nil. Their
+	// connections go to the stack's relay and never to Socket.
+	Stack *StackRoutes `json:",omitempty"`
 }
 
 // The name a guest reaches the broker by, and the one port of it that is
@@ -319,6 +322,9 @@ type DivertRoute struct {
 // route mode of its first destination that names one, or else the endpoint
 // mode, which diverts brig.internal.
 func (d Divert) refusal() (Property, string) {
+	if d.Stack != nil && len(d.Routes) == 0 && !d.BrigInternal {
+		return ComposeStack, doWithout(ComposeStack)
+	}
 	for _, r := range d.Routes {
 		if r.Mode != "" {
 			return RouteModeProperty(r.Mode), "use mode: endpoint"
@@ -330,6 +336,16 @@ func (d Divert) refusal() (Property, string) {
 // requireDiverts refuses the destinations of d that path does not serve, by
 // the route mode of each, and any of them on a run with no network.
 func requireDiverts(spec RunSpec, path RunPath) error {
+	if spec.Egress.Divert.Stack != nil {
+		if err := requireStack(path); err != nil {
+			return err
+		}
+		if spec.Net == "none" {
+			return &CapabilityError{Property: ComposeStack, Path: path, State: CannotEnforce,
+				Why:    "the services are reached over the guest's network, and this run has none (BRIG_NETWORK=offline)",
+				Remedy: "Run it with a network, or " + doWithout(ComposeStack)}
+		}
+	}
 	for _, r := range spec.Egress.Divert.Routes {
 		if r.Mode == "" {
 			continue
@@ -381,7 +397,7 @@ func setupArgs(spec RunSpec, path RunPath) ([]string, error) {
 }
 
 // Requested returns whether anything is diverted.
-func (d Divert) Requested() bool { return len(d.Routes) > 0 || d.BrigInternal }
+func (d Divert) Requested() bool { return len(d.Routes) > 0 || d.BrigInternal || d.Stack != nil }
 
 // Rule is one destination, by exactly one of the two spellings it can take: a
 // glob on the name the guest resolves, or a range the address is matched

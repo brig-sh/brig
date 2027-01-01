@@ -190,7 +190,7 @@ type Origins struct {
 }
 
 // Target is the Brigfile target a run was resolved from, as the plan shows
-// it. Load reads nothing from it but Base.
+// it. Load reads nothing from it but Base, and whether it has a Stack.
 type Target struct {
 	Name string
 	// Session is the session's name, or "" for the target's default session.
@@ -216,6 +216,8 @@ type Target struct {
 	// Args are the target's default guest arguments. The configuration
 	// digest and the plan read them.
 	Args []string
+	// Stack is the target's compose stack, or nil.
+	Stack *TargetStack
 	// RmCommand is the line that removes this session, for a notice to name.
 	RmCommand string
 }
