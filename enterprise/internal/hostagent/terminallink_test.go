@@ -1548,6 +1548,70 @@ func TestTerminalLinkAnswersWhatItsWriterWasNotAsked(t *testing.T) {
 	}
 }
 
+// viewerOf is the terminal of a browser. It reads what the link sends to v, and
+// returns what it answered.
+func viewerOf(t *testing.T, l *terminalLink, v *terminalView, terminal screen) string {
+	t.Helper()
+	for {
+		f, ok := l.nextOutputLocked(v)
+		if !ok {
+			return string(terminal.Answers())
+		}
+		switch p := f.payload.(type) {
+		case termwire.Snapshot:
+			terminal.Write(p.Data)
+		case termwire.Output:
+			terminal.Write(p.Data)
+		case termwire.Gap:
+		default:
+			t.Fatalf("the viewer is sent %+v", p)
+		}
+	}
+}
+
+// The program gets one answer to a question that a snapshot falls into: of the
+// terminal of the writer if that is sent the end of it, and of the model if not.
+func TestTerminalLinkSnapshotInsideAQuestion(t *testing.T) {
+	for _, q := range []struct{ begin, end, answer string }{
+		{"\x1b[", "6n", "\x1b[1;3R"},
+		{"\x1b]10;?", "\a", "\x1b]10;rgb:ffff/ffff/ffff\x1b\\"},
+		{"\x1bP$q", "m\x1b\\", "\x1bP0$r\x1b\\"},
+	} {
+		for _, late := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%q, falls behind %v", q.begin, late), func(t *testing.T) {
+				var open atomic.Bool
+				open.Store(true)
+				l, v := linkOfAWriter(t, &open)
+				newScreen := serveConfig("https://controlroom.example").newScreen
+				l.cur.screen = newScreen(80, 24)
+				terminal := newScreen(80, 24)
+
+				// The writer attaches between the two parts of the question.
+				v.placed, v.resume = false, &viewPlace{}
+				l.output([]byte("$ " + q.begin))
+				got := viewerOf(t, l, v, terminal)
+				if late {
+					v.drawn(v.gen, v.pos)
+				}
+				l.output([]byte(q.end))
+				if late {
+					l.output(bytes.Repeat([]byte("x"), terminalRingBytes))
+				}
+				got += viewerOf(t, l, v, terminal)
+				if (got == "") != late {
+					t.Errorf("the terminal of the writer answers %q", got)
+				}
+				for _, it := range l.queue {
+					got += string(it.data)
+				}
+				if got != q.answer {
+					t.Errorf("the program gets %q, want %q", got, q.answer)
+				}
+			})
+		}
+	}
+}
+
 // sentClient is a supervisor that notes the input it is sent.
 type sentClient struct{ sent chan string }
 
