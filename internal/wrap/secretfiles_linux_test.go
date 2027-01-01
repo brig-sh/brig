@@ -310,6 +310,61 @@ func TestWhatTheAgentLeftAtACredentialDirectoryIsRefused(t *testing.T) {
 	}
 }
 
+// writeWatcher calls before ahead of each write of a credential.
+type writeWatcher struct {
+	*shellGuest
+	before func()
+}
+
+func (g *writeWatcher) Feed(spec runtime.ExecSpec) error {
+	g.before()
+	return g.shellGuest.Feed(spec)
+}
+
+// A new owner leaves the mode alone, so an agent that opened its directories
+// to everyone could still rename what is in them once root has them, and put a
+// link where the credential is about to go. It can set that mode until the
+// very moment root takes the directory, which the chown here stands in for.
+func TestADirectoryTheAgentOpenedIsClosedBeforeTheWrite(t *testing.T) {
+	for _, n := range nestedCredentials {
+		t.Run(n.path, func(t *testing.T) {
+			c, _, _, _ := nestedConfig(t, n)
+			chown, err := exec.LookPath("chown")
+			if err != nil {
+				t.Fatal(err)
+			}
+			bin := t.TempDir()
+			script := "#!/bin/sh\ncase \"$*\" in \"-h root \"*) for last; do :; done; chmod 0777 \"$last\";; esac\n" +
+				"exec " + chown + " \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(bin, "chown"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+
+			writes := 0
+			c.Runtime = &writeWatcher{&shellGuest{}, func() {
+				writes++
+				for _, dir := range append([]string{n.tmpfs}, n.dirs...) {
+					info, err := os.Lstat(c.mountTarget(dir))
+					if err != nil {
+						t.Error(err)
+					} else if info.Mode().Perm()&0o022 != 0 {
+						t.Errorf("%s is %v as the credential is written, so the agent can swap what is in it",
+							dir, info.Mode())
+					}
+				}
+			}}
+			c.secrets = creds.Resolution{Values: map[string]string{"cred": "SECRET"}}
+			if err := c.writeSecretFiles(); err != nil {
+				t.Fatal(err)
+			}
+			if writes != 1 {
+				t.Errorf("the credential was written %d times, want once", writes)
+			}
+		})
+	}
+}
+
 // wrapTool puts a tool of the given name first on the guest's PATH. It runs
 // the shell line before, the tool itself if real is set, then the line after,
 // so a swap lands at a known step of the script.

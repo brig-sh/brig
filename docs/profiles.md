@@ -630,11 +630,12 @@ Other limits:
   one-line file.
 - An unresolved binding leaves nothing behind: no file, no mount, no empty
   target.
-- A target can be in a subdirectory of its `tmpfs`, such as `.tool/auth/token`
-  under `.tool`. Brig creates each missing directory with mode `0700` and
-  hands it to the guest user. If the agent left a link or a file where one of
-  those directories belongs, the run stops and names the path. `brig stop`
-  clears it.
+- A target can be in a subdirectory of its `tmpfs`, such as
+  `.tool/auth/token` under `.tool`. Brig creates each missing directory with
+  mode `0700` and hands it to the guest user. It takes write access for
+  group and others off every directory from the `tmpfs` down to the target.
+  If the agent left a link or a file where one of those directories belongs,
+  the run stops and names the path. `brig stop` clears it.
 - There is no `brig secret push` yet to rotate a file binding in a running
   sandbox. A re-run rewrites the file under the live agent.
 

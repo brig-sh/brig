@@ -580,13 +580,18 @@ func (c *Config) credentialDirs(files []profile.FileBinding) []string {
 // a plain mkdir fails on a link that appeared since the check. The mode is the
 // tmpfs's own.
 //
+// The chmod is what makes the chown hold: a directory the agent had opened to
+// everyone stays open under a new owner, and the agent could still swap what is
+// in it. It comes second, because the owner can set the mode back.
+//
 // The reason for a refusal is the exit status, since a command that fails
 // hands back nothing it printed.
 const credentialDirScript = `set -e
 [ ! -L "$1" ] || exit 41
 [ ! -e "$1" ] || [ -d "$1" ] || exit 42
 [ -d "$1" ] || mkdir -m 0700 -- "$1"
-chown -h root "$1"`
+chown -h root "$1"
+chmod go-w -- "$1"`
 
 // credentialDirRefusals is what each status of credentialDirScript means. Any
 // other is a command in it that failed.

@@ -28,13 +28,13 @@ path.
 | --- | --- |
 | `/bin/true` | The readiness probe. Brig runs it until it succeeds |
 | `cat` | Reads a marker file in the guest home, `/proc/self/mountinfo` and `/proc/swaps`. Also writes a credential, inside the script that `sh` runs, with the value on stdin |
-| `sh` | Three short scripts. One makes each directory between a tmpfs and a credential, and refuses a link there. One creates a credential file with `set -C`, checks it and writes the value, all through one open descriptor. The other creates a mount target |
+| `sh` | Three short scripts. One makes each directory between a tmpfs and a credential, and refuses a link there. One creates a credential file with `set -C`, checks it and writes the value, all through one open descriptor. The third creates a mount target |
 | `stat` | `stat -L -c` on `/proc/self/fd/3` proves that the open credential file is a regular file (`%F`) of the right ownership and mode (`%U\|%a`) before the value goes into it, and that it holds the whole value (`%s`) afterwards. `stat -f -c %T` reports the filesystem that a path or the open file sits on |
 | `mount` | `mount -t tmpfs` covers a directory that the profile declares. `mount --bind` keeps each hostmount in place under it |
 | `mkdir` | Creates mount targets, as `mkdir -p` and inside a shell script as `mkdir -p -- "$(dirname "$1")"`. Also creates a missing directory above a credential, as `mkdir -m 0700` |
 | `dirname` | Inside that same script. It is an external command and not a shell builtin |
 | `chown` | Hands the covered directories to root across a credential write and back to the guest user afterwards, as `chown -h`, which follows no link. Also sets the owner of the credential file |
-| `chmod` | Sets the mode that a `files:` binding declares |
+| `chmod` | Sets the mode that a `files:` binding declares. Also takes write access for group and others off each directory above a credential, as `chmod go-w` |
 | `rm` | `rm -f --` on the credential file before Brig creates it, in a directory already checked to be `tmpfs`, so a planted symlink is removed and not followed |
 | `sleep` | **Linux only.** The sandbox runs `sleep infinity` so that it outlives each exec |
 | `bash` | `brig sh` runs `bash -l`. `brig sh <agent> <command...>` runs `bash -lc '"$@"' bash <command...>`. `brig sh <agent> -c '<script>'` runs `bash -lc '<script>'`. This applies to every profile, whatever its `binary:` field says |
