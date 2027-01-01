@@ -26,19 +26,25 @@ const (
 	managedSettingsFile = "managed-settings.json"
 )
 
-// managedSettings is what the program is held to in such a sandbox: no
-// connector of the person's account, and nobody drives the session from
-// elsewhere.
+// managedSettings is what the program is held to in such a sandbox: nothing of
+// the person's account but the sign-in itself, so no connector, artifact, skill
+// or plugin of it, and nobody drives the session from elsewhere. Each of these
+// is on by default for a person who signs in with a claude.ai account.
+// withSettings drops all white space, so no string here may hold any.
 var managedSettings = []byte(`{
   "disableClaudeAiConnectors": true,
-  "disableRemoteControl": true
+  "disableRemoteControl": true,
+  "enableArtifact": false,
+  "syncClaudeAiSkills": false,
+  "syncClaudeAiPlugins": false
 }
 `)
 
 // withSettings is argv, whose first word is the program, with managedSettings on
 // its command line too. The program takes managed settings from one source, so
 // those that the organization of the person who signs in serves can stand in for
-// the file. Remote Control is off when any settings turn it off.
+// the file. The command line carries the same keys as the file. Remote Control
+// is off when any settings turn it off.
 func withSettings(argv []string) []string {
 	line := string(bytes.Join(bytes.Fields(managedSettings), nil))
 	return append([]string{argv[0], "--settings", line}, argv[1:]...)

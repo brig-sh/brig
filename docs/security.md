@@ -2161,7 +2161,11 @@ What the CLI starts with:
   `CLAUDE_CODE_USE_*`, `CLAUDE_CODE_OAUTH_*`, `GH_TOKEN` and `GITHUB_TOKEN` out of
   its environment, whatever set them, and sets the limit of a core dump to 0.
 - `/etc/claude-code/managed-settings.json` turns off the connectors of the
-  person's account and Remote Control. The host agent writes the file in a
+  person's account, the Artifact tool, the download of the account's skills, the
+  download and load of its plugins, and Remote Control. In such a sandbox Claude
+  Code has no connectors, artifacts, or account skills and plugins. The Artifact
+  tool could otherwise write workspace content to pages of the account, outside
+  the sandbox. The host agent writes the file in a
   directory of its own. The guest sees that directory through a read-only mount,
   which hull makes. Brig writes nothing there from inside the guest.
 

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -124,10 +125,49 @@ func TestTheCreateForANativeSignInHoldsNothingOfTheHost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got map[string]any
-	if err := json.Unmarshal(b, &got); err != nil || len(got) != 2 || got["disableClaudeAiConnectors"] != true || got["disableRemoteControl"] != true {
-		t.Errorf("the managed settings are %s (%v)", b, err)
+	checkManagedSettings(t, b)
+}
+
+// checkManagedSettings fails unless b holds the settings of a native sign-in and
+// no other. They are written out here, so that one that is dropped or flipped in
+// the program's own copy does not pass.
+func checkManagedSettings(t *testing.T, b []byte) {
+	t.Helper()
+	want := map[string]any{
+		"disableClaudeAiConnectors": true,
+		"disableRemoteControl":      true,
+		"enableArtifact":            false,
+		"syncClaudeAiSkills":        false,
+		"syncClaudeAiPlugins":       false,
 	}
+	var got map[string]any
+	if err := json.Unmarshal(b, &got); err != nil || !maps.Equal(got, want) {
+		t.Errorf("the managed settings are %s (%v), want %v", b, err, want)
+	}
+}
+
+// The directory outlives the agent that wrote it, so an agent that is updated
+// finds the settings of the earlier one there, which held fewer keys.
+func TestTheSettingsOfAnEarlierAgentAreReplaced(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "homes", nativeSandbox)
+	dir := filepath.Join(filepath.Dir(filepath.Dir(home)), "claude-settings")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "managed-settings.json")
+	earlier := "{\n  \"disableClaudeAiConnectors\": true,\n  \"disableRemoteControl\": true\n}\n"
+	if err := os.WriteFile(file, []byte(earlier), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	share, err := showManagedSettings(home)
+	if err != nil || share.Host != dir {
+		t.Fatalf("the settings are shown from %q (%v), want %q", share.Host, err, dir)
+	}
+	b, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkManagedSettings(t, b)
 }
 
 // A create of another profile, and a version 0 one of this profile, is shown no
