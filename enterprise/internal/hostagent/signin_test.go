@@ -302,20 +302,62 @@ func TestTheFirstReportWaitsNoLongerThanOneQuestion(t *testing.T) {
 		t.Errorf("with no program it waits %v", took)
 	}
 	_, _, signs := x.running(t)
+	if signs.limit != 10*time.Second {
+		t.Errorf("a question may take %v, want 10 seconds", signs.limit)
+	}
+	signs.limit = 50 * time.Millisecond
+	// A guest that heeds neither its limit nor the end of the agent.
+	release, answered := make(chan struct{}), make(chan struct{})
 	signs.guest = func(sandboxRecord, string) (nativeGuest, error) {
-		return nativeGuest{ask: func(ctx context.Context, _ string, limit time.Duration) (string, error) {
-			if limit != signInLimit || signInLimit != 10*time.Second {
-				t.Errorf("a question may take %v, want 10 seconds", limit)
+		return nativeGuest{ask: func(_ context.Context, _ string, limit time.Duration) (string, error) {
+			defer close(answered)
+			if limit != signs.limit {
+				t.Errorf("the question may take %v, want %v", limit, signs.limit)
 			}
-			<-ctx.Done()
-			return "", ctx.Err()
+			<-release
+			return "", context.DeadlineExceeded
 		}}, nil
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-	signs.first(ctx)
+	returned := make(chan struct{})
+	go func() { defer close(returned); signs.first(t.Context()) }()
+	select {
+	case <-returned:
+	case <-time.After(10 * time.Second):
+		t.Error("the first report waits for a program that hangs")
+	}
 	if got := signs.state(testBootID, termStart(1)); got != "unknown" {
 		t.Errorf("a program that hangs is %q", got)
+	}
+	close(release)
+	<-answered
+	<-returned
+}
+
+// A program that ended by itself is reported with no state of its sign-in, also
+// before the agent looks again which programs run.
+func TestAnEndedProgramIsReportedWithNoSignIn(t *testing.T) {
+	x := newNativeEnv(t)
+	_, _, signs := x.running(t)
+	x.terms.signIns = signs
+	x.guest.status(t, signedInUntil(far))
+	signs.askDue(t.Context()).Wait()
+	records := newSandboxRecords(x.stateDir, managedConnector)
+	signIn := func() string {
+		got, err := x.terms.report(records, nativeSandbox, x.recordNow(t).BootedAt)
+		if err != nil || got == nil {
+			t.Fatalf("reported %+v (%v)", got, err)
+		}
+		return got.State + " " + got.SignIn
+	}
+	if got := signIn(); got != "running signed_in" {
+		t.Fatalf("the program that runs is reported %q", got)
+	}
+	x.terms.end(testBootID)
+	if !waitFor(t, func() bool { return !x.active(testBootID) }) {
+		t.Fatal("the program did not end")
+	}
+	if got := signIn(); got != "exited unknown" {
+		t.Errorf("the program that ended is reported %q, want exited unknown", got)
 	}
 }
 

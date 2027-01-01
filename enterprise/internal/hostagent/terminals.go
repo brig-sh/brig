@@ -315,10 +315,13 @@ func (t *terminals) report(records sandboxRecords, sandbox string, booted time.T
 			return nil, nil
 		}
 		out := &controlroom.SandboxTerminal{Session: rec.Terminal.Session, BootID: rec.BootID, Generation: s.Generation}
-		if s.native() && t.signIns != nil {
-			out.SignIn = t.signIns.state(rec.BootID, s.Start)
-		}
 		stand, st, err := t.look(records, rec, *s)
+		if s.native() && t.signIns != nil {
+			out.SignIn = controlroom.SignInUnknown
+			if stand == startRecorded && st.Status == termsup.Running {
+				out.SignIn = t.signIns.state(rec.BootID, s.Start)
+			}
+		}
 		switch {
 		case err != nil:
 			return nil, err
