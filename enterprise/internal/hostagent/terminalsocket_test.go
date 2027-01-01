@@ -3,7 +3,12 @@
 
 package hostagent
 
-import "testing"
+import (
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
 
 func TestParseRelayMessage(t *testing.T) {
 	for in, want := range map[string]string{
@@ -79,4 +84,34 @@ func TestTerminalViewWindow(t *testing.T) {
 	room("with the first program drawn", 500)
 	v.drawn(2, viewWindow-500)
 	room("with all drawn", viewWindow)
+}
+
+// A connection that was up for long starts the waits at the shortest one again,
+// however long the one before it took to come. Any other end makes the next
+// wait longer, up to the bound.
+func TestTheWaitForTheRelayStartsAgain(t *testing.T) {
+	p := terminalPace{backoffMin: time.Second, backoffMax: 30 * time.Second}
+	for name, c := range map[string]struct {
+		delay       time.Duration
+		up          bool
+		end         socketEnd
+		least, most time.Duration
+		next        time.Duration
+	}{
+		"the first":                         {time.Second, false, socketEnd{}, time.Second, time.Second, 2 * time.Second},
+		"one of a row":                      {8 * time.Second, false, socketEnd{}, 4 * time.Second, 8 * time.Second, 16 * time.Second},
+		"the longest":                       {30 * time.Second, false, socketEnd{}, 15 * time.Second, 30 * time.Second, 30 * time.Second},
+		"after one that was up":             {30 * time.Second, true, socketEnd{}, time.Second, time.Second, 2 * time.Second},
+		"after one that was asked to go":    {30 * time.Second, true, socketEnd{told: true}, time.Second, time.Second, 2 * time.Second},
+		"up, and told to try again later":   {16 * time.Second, true, socketEnd{code: websocket.CloseTryAgainLater}, 8 * time.Second, 16 * time.Second, 30 * time.Second},
+		"another connection has it":         {time.Second, true, socketEnd{code: websocket.CloseNormalClosure}, 30 * time.Second, 30 * time.Second, time.Second},
+		"the relay said why, and closed it": {2 * time.Second, false, socketEnd{code: websocket.CloseNormalClosure, told: true}, time.Second, 2 * time.Second, 4 * time.Second},
+	} {
+		for range 200 {
+			wait, next := p.reconnect(c.delay, c.up, c.end)
+			if wait < c.least || wait > c.most || next != c.next {
+				t.Fatalf("%s: the wait is %v and the next delay %v, want %v to %v and %v", name, wait, next, c.least, c.most, c.next)
+			}
+		}
+	}
 }
