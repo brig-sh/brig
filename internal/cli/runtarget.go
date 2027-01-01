@@ -125,6 +125,15 @@ func runTarget(opts options, tail []string, wantJSON bool) error {
 		final = agentArgs(cfg, t, args)
 	}
 
+	// Before the approval, so you are not asked to approve a run that is then
+	// refused. The claim is held while you answer: this run is starting the
+	// session. See wrap.Config.ClaimNew.
+	if opts.fresh {
+		if err := cfg.ClaimNew(); err != nil {
+			return err
+		}
+		defer cfg.ReleaseNew()
+	}
 	// A run brig refuses is nothing to approve. Asked first, with the class
 	// the run would exit with.
 	if err := cfg.Refusal(); err != nil {

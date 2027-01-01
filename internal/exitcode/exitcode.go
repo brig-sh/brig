@@ -5,8 +5,8 @@
 // general failure, 2 a usage error, 3 no such profile or sandbox, 4 a runtime
 // that is missing or broken, 5 a boot verification refused, 6 a credential that
 // could not be resolved, 7 a run path that cannot enforce a property the run
-// asks for, 8 a run of a Brigfile target that no approval covers. A caller
-// that only checked "zero or not" keeps working; one that wants to branch on
+// asks for, 8 a run of a Brigfile target that no approval covers, 9 a session
+// that is not as the line required. A caller that only checked "zero or not" keeps working; one that wants to branch on
 // the reason now can.
 //
 // internal/cli/exit.go is the other producer of these numbers -- it
@@ -37,6 +37,7 @@ const (
 	Credentials = 6
 	Capability  = 7
 	Approval    = 8
+	Condition   = 9
 )
 
 // UsageError marks a request brigd refused as malformed: an unknown op, an
@@ -99,6 +100,12 @@ func Of(err error) int {
 	var ar *wrap.ApprovalRequiredError
 	if errors.As(err, &ar) {
 		return Approval
+	}
+	// A session that is not as the request required. brigd has no request that
+	// requires anything of one, so this only keeps the two classifiers in step.
+	var pe *wrap.PreconditionError
+	if errors.As(err, &pe) {
+		return Condition
 	}
 	// Both credential-failure shapes -- a required secret the store did not have
 	// and a store that could not be opened -- are one class here.

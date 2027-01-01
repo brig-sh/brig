@@ -25,8 +25,8 @@ import (
 // paths already produce -- a profile that does not exist, a runtime that is
 // missing or broken, a boot refused over verification, a credential that could
 // not be resolved, a run path that cannot enforce a property the run asks
-// for, a run of a Brigfile target that no approval covers -- and nothing
-// else, because a code no path returns is worse than no code at all.
+// for, a run of a Brigfile target that no approval covers, a session that is
+// not as the line required -- and nothing else, because a code no path returns is worse than no code at all.
 const (
 	exitOK          = 0
 	exitFailure     = 1
@@ -37,6 +37,7 @@ const (
 	exitCredentials = 6
 	exitCapability  = 7
 	exitApproval    = 8
+	exitCondition   = 9
 )
 
 // agentExit carries the agent's own exit status up to main, so brig returns
@@ -123,6 +124,12 @@ func exitCode(err error) int {
 	var ar *wrap.ApprovalRequiredError
 	if errors.As(err, &ar) {
 		return exitApproval
+	}
+	// The line required something of the session that does not hold, as
+	// `brig run --new` does of one that exists. Nothing was done.
+	var pe *wrap.PreconditionError
+	if errors.As(err, &pe) {
+		return exitCondition
 	}
 	// Both credential-failure shapes -- a required secret the store did not have
 	// and a store that could not be opened -- are one class here.

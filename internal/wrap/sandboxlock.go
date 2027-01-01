@@ -65,6 +65,12 @@ type sandboxLock struct {
 // command: brig ran without the lock before, and a state directory that
 // cannot be written must not make a sandbox impossible to remove.
 func (c *Config) lockSandbox(shared bool, busy func()) (*sandboxLock, error) {
+	// A run that claimed a new session holds the lock already, and lets it go
+	// here once the sandbox is up. See ClaimNew.
+	if l := c.claim; l != nil {
+		c.claim = nil
+		return l, nil
+	}
 	if c.lockHeld {
 		return &sandboxLock{c: c, release: func() {}}, nil
 	}

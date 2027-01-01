@@ -87,6 +87,15 @@ Run with no project mounted, even one that this session ran with before:
 brig run --no-project claude
 ```
 
+Start a session only if there is none:
+
+```bash
+brig run --new claude@refactor ~/code/demo
+```
+
+When the session exists, the run exits `9` and changes nothing. See
+[Start a session only once](sessions.md#start-a-session-only-once).
+
 If Brig reads an argument as its own, put the argument after `--` to pass it
 to the agent:
 
@@ -158,7 +167,7 @@ covers boots nothing, exits `8`, and prints the digest of the approval. See
 | `--recreate` | Boot the session's sandbox again on the same guest home, when its configuration changed |
 
 The target line also takes `--image`, `--mem`, `--cpus`, `--network`,
-`--offline`, `--tty`, `--no-tty`, `--publish`, `--skills`, `-d` and `--json`. It refuses `--home`
+`--offline`, `--tty`, `--no-tty`, `--publish`, `--skills`, `-d`, `--new` and `--json`. It refuses `--home`
 and `--no-project`.
 
 ### `brig sh`
@@ -1461,7 +1470,7 @@ the agent.
 | Position | Flags |
 | --- | --- |
 | Global | `--verbose`, `-q`/`--quiet`, `--json` |
-| Run-line | `--image`, `--home`, `--mem`, `--cpus`, `--no-project`, `-d`/`--detach`, `--skills`, `--network`, `--offline`, `--tty`, `--no-tty`, `--user`, `--workdir`, `--pass-env`, `--isolation`, `--publish` and `--json` |
+| Run-line | `--image`, `--home`, `--mem`, `--cpus`, `--no-project`, `--new`, `-d`/`--detach`, `--skills`, `--network`, `--offline`, `--tty`, `--no-tty`, `--user`, `--workdir`, `--pass-env`, `--isolation`, `--publish` and `--json` |
 
 Brig refuses any other flag in the global position by name:
 
@@ -1516,6 +1525,7 @@ On a run line with no ref, `--target`, `--session`, `-f`, `--approve` and
 | `--mem MB` | number | the agent's own (`4096` for most shipped agents) | guest memory |
 | `--cpus N` | number | the agent's own (`4` for most shipped agents) | guest vCPUs |
 | `--no-project` | (none) | off | mount no project this run, even one this session ran with before. On any verb but `run` and `plan`, refused by name as a usage error |
+| `--new` | (none) | off | with `run`: start a new session, and refuse with exit `9` when it exists. Any other verb refuses the flag, and so does a line with `--recreate`. See [Start a session only once](sessions.md#start-a-session-only-once) |
 | `-d`, `--detach` | (none) | off | start the sandbox, print its name and exit, without attaching. Only `run` acts on it. `sh`, `stop`, `rm`, `info` and `plan` accept it and ignore it |
 | `--skills` | (none) | off | copy your own `~/.claude` skills and plugins into the guest home. The host copy is never written. Same as `BRIG_SKILLS=1` |
 | `--network MODE` | `shared`, `isolated` or `offline` | the posture an existing sandbox was started with, then the profile's `network:`, then `isolated` (`shared` on `vz` or `qemu` when nothing names a posture) | the sandbox's network posture. A verb without the flag does not change the posture of a sandbox. If Brig cannot establish the posture of an existing sandbox, name one with this flag or `BRIG_NETWORK`. See [policies.md](policies.md) |
@@ -1667,6 +1677,7 @@ on success, and the usual error line on stderr. See
 | `6` | a required secret was not resolved, or the secret store did not open. A declared secret marked `required: false` produces a warning and no failure |
 | `7` | the runtime and backend cannot enforce a property bound to the sandbox, or cannot confirm they do, or a run that required `--isolation microvm` would not get one. The refusal names the property, the runtime and the backend, or the boundary and the setting. See [Exit 7 cases](#exit-7-cases) |
 | `8` | a run of a Brigfile target that no approval covers. Nothing booted. The refusal names the digest that approves the run. See [The approval](brigfile.md#the-approval) |
+| `9` | the session is not as the line required, and nothing was done: `brig run --new` found that the session exists, or that another command is starting, using or removing it |
 
 [Stability](stability.md) lists this table as stable to script against.
 

@@ -175,6 +175,43 @@ This holds for commands that share a state directory, `~/.brig` or
 `BRIG_STATE_DIR`, and not for the commands of the runtime itself, such as
 `hull rm`.
 
+## Start a session only once
+
+`brig run --new` starts a session, and refuses when the session exists. When
+several scripts start the same session with `--new`, at most one of them gets
+it, and the others know that they did not:
+
+```bash
+brig run --new -d claude@build-42 ~/code/demo
+case $? in
+  0) echo "this script started it" ;;
+  9) echo "another command has it" ;;
+  *) echo "the start failed" ;;
+esac
+```
+
+With `-d`, an exit of `9` always comes from Brig. Without it, the agent can
+exit `9` too.
+
+| The session | `brig run --new` |
+| --- | --- |
+| is not there | starts it |
+| is running, paused or stopped | exits `9` |
+| is on record, and its sandbox is gone | exits `9`. `brig rm` forgets the session |
+| is being started, used or removed by another command | exits `9` at once, and does not wait |
+
+A refused run changes nothing: not the sandbox, the guest home or the records
+of the session. After a start that failed before its sandbox booted, the
+session is not there, and `--new` can start it. Once the sandbox booted, the
+session exists, also when the run then failed.
+
+`brig run --target <name> --new` does the same for a
+[session of a target](#sessions-of-a-brigfile-target). It checks before it asks
+for your approval, and it holds the session while it waits for your answer.
+
+The limits of [Two commands on one session](#two-commands-on-one-session) hold
+here too.
+
 ## Sessions of a Brigfile target
 
 A target of a [Brigfile](brigfile.md) has sessions of its own.

@@ -39,6 +39,7 @@ flags:
       --image IMAGE   guest image to boot
       --home PATH     host directory to mount as the guest home
       --no-project    mount no project this session, even one it ran with last
+      --new           start a new session, and refuse with exit 9 when it exists
       --mem MB        guest memory
       --cpus N        guest vCPUs
   -d, --detach        start the sandbox and exit, without attaching

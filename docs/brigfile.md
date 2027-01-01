@@ -245,7 +245,7 @@ agent. The project is the directory that holds the Brigfile, or the target's
 The line takes no profile and no project. A word before `--` that is not one
 of Brig's flags is a usage error. The line takes `--session`, `-f`,
 `--image`, `--mem`, `--cpus`, `--network`, `--offline`, `--publish`,
-`--skills`, `-d`, `--json`, `--approve` and `--recreate`. It refuses `--home`
+`--skills`, `-d`, `--new`, `--json`, `--approve` and `--recreate`. It refuses `--home`
 and `--no-project`.
 
 Before the run boots anything, it asks for your approval.
