@@ -1755,10 +1755,22 @@ otherwise, with a fixed text for the condition that failed:
   `~/.config/anthropic`.
 - `/etc/claude-code/managed-settings.json` has the digest of the file that the
   host agent wrote. The create mounts it read-only, and the start checks the
-  digest alone. It holds
-  `disableClaudeAiConnectors` and `disableRemoteControl`, both `true`. The CLI
-  gets the same settings with `--settings`, because managed settings that the
-  person's organization serves can take the place of this file.
+  digest alone. The CLI gets the same settings with `--settings`, because managed
+  settings that the person's organization serves can take the place of this file.
+  The file holds five keys:
+  - `disableClaudeAiConnectors`, `true`, turns off the connectors of the person's
+    account.
+  - `disableRemoteControl`, `true`, turns off Remote Control, so nobody drives the
+    session from elsewhere.
+  - `enableArtifact`, `false`, turns off the Artifact tool. The CLI then does not
+    connect the `claude-artifacts` server, which reads and writes pages of the
+    account.
+  - `syncClaudeAiSkills`, `false`, stops the download of the skills of the account.
+  - `syncClaudeAiPlugins`, `false`, stops the download and the load of the plugins
+    of the account, which can bring hooks and MCP servers.
+
+  In such a sandbox Claude Code has no connectors, artifacts, or account skills
+  and plugins.
 - The CLI is version 2.1.339 or later.
 - No settings file in the guest home, and none in `.claude` of the
   [workspace](#the-workspace-of-a-sandbox), names an `apiKeyHelper` or one of the
