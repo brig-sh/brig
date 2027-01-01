@@ -1499,10 +1499,10 @@ cosign verify \
   --certificate-identity-regexp \
     '^https://github\.com/brig-sh/community-images/\.github/workflows/build-images\.yml@refs/heads/main$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  ghcr.io/brig-sh/claude-code-stock:root
+  ghcr.io/brig-sh/claude-code-stock:latest
 ```
 
-The command needs no login. `:root` is a multi-arch index. The
+The command needs no login. `:latest` is a multi-arch index. The
 per-architecture tags (`:arm64`, `:amd64`) and the immutable `:<arch>-<sha>`
 pins are signed the same way and verify with the same command.
 

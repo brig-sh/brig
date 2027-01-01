@@ -37,7 +37,7 @@ WS="$WORK/ws"
 # The guest home the claude-code profile mounts the workspace at, spelled once
 # because six assertions below check it. It follows that profile's guestHome:
 # change it there and this is the single line to match.
-GUEST_HOME=/root
+GUEST_HOME=/home/claude
 
 # Assertions on brig's own output capture it first rather than piping into
 # `grep -q`. grep -q exits at the first match, brig then dies of SIGPIPE
@@ -372,8 +372,7 @@ export BRIG_PROFILE_DIR="$WORK/profiles"
 export BRIG_POLICY_DIR="$WORK/no-policies"
 # Brig's own secret store is read here: it is the login keychain, so on a
 # developer's Mac a stored secret (an imported claude credential, say) reaches
-# these runs, and on CI's Linux host there is none. That is why the stub's
-# stat answers for the root guest the shipped profiles use. hostCredential:,
+# these runs, and on CI's Linux host there is none. hostCredential:,
 # the one profile key that read the keychain outside that store, is removed,
 # and so is BRIG_CREDENTIALS_CMD; the case below is what is left to assert
 # about it.

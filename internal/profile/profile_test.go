@@ -126,20 +126,19 @@ func TestClaudeDeliversItsCredentialIntoATmpfs(t *testing.T) {
 // would resolve to an image carrying a second, unused kernel.
 func TestPublishedImagesMatchProfileNames(t *testing.T) {
 	reset(t)
-	// :root, not :latest, because a rootless Linux install needs the guest on
-	// uid 0 -- see the note on guestHome in each spec. It is a multi-arch
-	// index exactly as :latest is, so the same reference resolves on an arm64
-	// Mac and an amd64 Linux host; an arch-suffixed tag here would silently
-	// pull the wrong architecture on one of the two.
+	// :latest, the build that runs as the image's own account, not :root: see
+	// the note on guestHome in each spec. It is a multi-arch index, so the
+	// same reference resolves on an arm64 Mac and an amd64 Linux host; an
+	// arch-suffixed tag here would silently pull the wrong architecture on
+	// one of the two.
 	published := map[string]string{
-		"claude-code": "ghcr.io/brig-sh/claude-code-stock:root",
-		"codex":       "ghcr.io/brig-sh/codex-stock:root",
-		"gemini":      "ghcr.io/brig-sh/gemini-stock:root",
-		"grok":        "ghcr.io/brig-sh/grok-stock:root",
-		"opencode":    "ghcr.io/brig-sh/opencode-stock:root",
-		"pi":          "ghcr.io/brig-sh/pi-stock:root",
-		// herdr is built on root only, so its default stock image is the root
-		// one and there is no separate :root tag.
+		"claude-code": "ghcr.io/brig-sh/claude-code-stock:latest",
+		"codex":       "ghcr.io/brig-sh/codex-stock:latest",
+		"gemini":      "ghcr.io/brig-sh/gemini-stock:latest",
+		"grok":        "ghcr.io/brig-sh/grok-stock:latest",
+		"opencode":    "ghcr.io/brig-sh/opencode-stock:latest",
+		"pi":          "ghcr.io/brig-sh/pi-stock:latest",
+		// herdr is built on root only, so its :latest is the root build.
 		"herdr": "ghcr.io/brig-sh/herdr-stock:latest",
 	}
 	for name, image := range published {
@@ -189,13 +188,31 @@ func TestLookupAliases(t *testing.T) {
 
 func TestGuestUser(t *testing.T) {
 	reset(t)
-	tmpl, _ := Lookup("codex")
-	if got := tmpl.GuestUser(); got != "root" {
-		t.Errorf("GuestUser() = %q, want root", got)
+	// The account each published image runs as. A profile that named another
+	// would hand /work, the tmpfs volumes and the credential file to a user
+	// the agent is not.
+	for name, want := range map[string]string{
+		"claude-code": "claude",
+		"codex":       "codex",
+		"gemini":      "gemini",
+		"grok":        "grok",
+		"opencode":    "opencode",
+		"pi":          "pi",
+		"herdr":       "root",
+	} {
+		tmpl, ok := Lookup(name)
+		if !ok {
+			t.Fatalf("profile %s is missing", name)
+		}
+		if got := tmpl.GuestUser(); got != want {
+			t.Errorf("%s GuestUser() = %q, want %q", name, got, want)
+		}
+		if home := "/home/" + want; want != "root" && tmpl.GuestHome != home {
+			t.Errorf("%s guestHome = %q, want %q", name, tmpl.GuestHome, home)
+		}
 	}
 
-	// The shipped profiles all end in /root, so they cannot on their own show
-	// that this still takes the LAST element rather than returning a constant.
+	// That this takes the LAST element rather than returning a constant.
 	for home, want := range map[string]string{
 		"/home/agent": "agent",
 		"/root":       "root",
@@ -230,8 +247,9 @@ func TestCloneDoesNotSharePolicy(t *testing.T) {
 	}
 }
 
-// herdr is claude-code with a different image. Its spec repeats claude-code's
-// fields because a spec cannot inherit another, so this is what keeps the two
+// herdr is claude-code with a different image, and with root as its guest
+// account, because sshd only starts a session as root. Its spec repeats
+// claude-code's fields because a spec cannot inherit another, so this is what keeps the two
 // from drifting: a change to how claude-code delivers or withholds a
 // credential -- a secret source, the tmpfs, the denylist -- that is not made
 // to herdr as well would leave herdr handling the same login differently.
@@ -249,8 +267,12 @@ func TestHerdrHandlesCredentialsLikeClaudeCode(t *testing.T) {
 		t.Fatal("herdr profile is missing")
 	}
 	// What herdr is meant to differ in.
+	if herdr.GuestHome != "/root" {
+		t.Errorf("herdr guestHome = %q, want /root: its image runs as root", herdr.GuestHome)
+	}
 	herdr.Name, herdr.Desc, herdr.Image = claude.Name, claude.Desc, claude.Image
+	herdr.GuestHome = claude.GuestHome
 	if !reflect.DeepEqual(claude, herdr) {
-		t.Errorf("herdr differs from claude-code beyond name, desc and image:\nclaude-code: %+v\nherdr:       %+v", claude, herdr)
+		t.Errorf("herdr differs from claude-code beyond name, desc, image and guest home:\nclaude-code: %+v\nherdr:       %+v", claude, herdr)
 	}
 }

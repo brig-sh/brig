@@ -95,7 +95,7 @@ The guest home is a host directory that Brig mounts at the profile's
 
 | `guestHome` | effect |
 | --- | --- |
-| The guest user's `$HOME`, as `/root` is for `claude-code` | bash sources a `.bash_profile` in the guest home. One that shifts breaks `brig sh` on an image that is otherwise fine |
+| The guest user's `$HOME`, as `/home/claude` is for `claude-code` | bash sources a `.bash_profile` in the guest home. One that shifts breaks `brig sh` on an image that is otherwise fine |
 | Below `$HOME`, as `/root/work` is for `ubuntu` | bash does not source a `.bash_profile` there |
 
 ## Paths and kernel interfaces
@@ -121,13 +121,15 @@ set the user separately.
 
 | profiles | `guestHome` | guest user |
 | --- | --- | --- |
-| `claude-code`, `codex`, `gemini`, `grok`, `herdr`, `opencode`, `pi` | `/root` | root |
-| `claude-desktop` | `/home/claude` | `claude` |
+| `claude-code`, `claude-desktop` | `/home/claude` | `claude` |
+| `codex`, `gemini`, `grok`, `opencode`, `pi` | `/home/<profile>` | the profile's name |
+| `herdr` | `/root` | root |
 | `cursor` | `/home/cursor` | `cursor` |
 | `ubuntu` | `/root/work` | The derived name is `work`, which is not an account in that image. Nothing reads it there, because the image already runs as `root` |
 
-A rootless Linux install maps container uid 0 to the invoking user, so a root
-guest can open `/dev/kvm` and own the workspace that it writes.
+hull presents the host user's files to the guest as that account. On Linux
+this needs a hull that resolves a named `USER`: see
+[Limitations of hull on Linux](runtimes.md#limitations-of-hull-on-linux).
 
 The image must meet three requirements:
 
@@ -140,11 +142,11 @@ The image must meet three requirements:
 - **Root must be available to exec as.** Brig mounts and writes credential
   files as root.
 
-On a profile whose guest is root, the agent and those privileged commands
-share one account. The boundary is the VM, not the guest account. Brig
-claims nothing about what the agent can reach inside the sandbox. A
-profile whose `guestHome` sits under a real user's home keeps the two
-accounts apart, and Brig guards that case against planted symlinks.
+A profile whose guest is not root, as the published agent profiles, keeps
+the agent and those privileged commands on two accounts, and Brig guards that
+case against planted symlinks. On a profile whose guest is root, as `herdr`,
+they share one account. The boundary is the VM, not the guest account. Brig
+claims nothing about what the agent can reach inside the sandbox.
 
 ### Where the privilege comes from
 
@@ -199,8 +201,8 @@ from inside the guest:
   was checked, or the run stops.
 - The covered directory stays root-owned until every credential is written,
   and Brig hands it to the guest user last. On a profile whose guest is not
-  root, such as `claude-desktop`, the agent cannot create anything in it until
-  then. On one whose guest is root, such as `claude-code`, this holds nothing
+  root, such as `claude-code`, the agent cannot create anything in it until
+  then. On one whose guest is root, such as `herdr`, this holds nothing
   back.
 
 The checks use the guest's own `sh`, `stat` and `/proc`. They do not hold
@@ -213,7 +215,7 @@ Both are relative to `guestHome`, and neither can escape it.
 
 **The mount covers the guest home entirely.** A host directory is mounted
 over `guestHome`, so anything the image ships there is invisible when the
-sandbox is up. Dotfiles baked into `/root` at image build time never appear.
+sandbox is up. Dotfiles baked into `/home/claude` at image build time never appear.
 Put them somewhere else, or have the agent create them on first run.
 
 **`volumes:` targets do not have to exist in the image.**

@@ -381,7 +381,7 @@ The agent starts logged in.
 ## cosign is not installed
 
 ```
-brig: cannot verify image ghcr.io/brig-sh/claude-code-stock:root: cosign is not installed (`brew install cosign`)
+brig: cannot verify image ghcr.io/brig-sh/claude-code-stock:latest: cosign is not installed (`brew install cosign`)
   ↳ booting it unchecked
 ```
 
@@ -406,7 +406,7 @@ guest image and the kernel it boots are not checked
 The refusal under `BRIG_VERIFY=require`:
 
 ```
-brig: refusing to boot image ghcr.io/brig-sh/claude-code-stock:root: cosign is
+brig: refusing to boot image ghcr.io/brig-sh/claude-code-stock:latest: cosign is
 not installed (`brew install cosign`), so nothing could be checked
 (BRIG_VERIFY=require). Set BRIG_VERIFY=warn to boot it unchecked
 ```
@@ -439,7 +439,7 @@ cosign prints its version, and the next run under `BRIG_VERIFY=warn` or
 ## Cannot reach the registry
 
 ```
-brig: cannot reach the registry to verify image ghcr.io/brig-sh/claude-code-stock:root: <detail>
+brig: cannot reach the registry to verify image ghcr.io/brig-sh/claude-code-stock:latest: <detail>
   ↳ the copy on disk could not be checked against what the registry serves
 brig: Boot the cached copy unverified? [y/N]
 ```
@@ -559,7 +559,7 @@ brig info claude      # shows the image, among other things
 
 | Cause | Fix |
 |---|---|
-| Wrong architecture | Remove the pinned tag, or pin the tag for your machine (`:arm64` or `:amd64`). The published agents default to `:root`, which has builds for `linux/arm64` and `linux/amd64`. |
+| Wrong architecture | Remove the pinned tag, or pin the tag for your machine (`:arm64` or `:amd64`). The published agents default to `:latest`, which has builds for `linux/arm64` and `linux/amd64`. |
 | Registry not reachable | Run again when you can reach the registry. |
 | An image that Brig does not publish, such as `cursor` | Brig says so before it reaches the registry. Build the image yourself and pass `--image`. |
 
@@ -581,7 +581,7 @@ The sandbox boots and does not fail at `could not start the sandbox`.
 ## The signature did not verify
 
 ```
-brig: image ghcr.io/brig-sh/claude-code-stock:root claims to be published by
+brig: image ghcr.io/brig-sh/claude-code-stock:latest claims to be published by
 brig-sh, but its signature DID NOT VERIFY: <detail>
 brig: Boot it anyway? [y/N]
 ```

@@ -100,7 +100,7 @@ A boot can take a minute before the agent starts. On a terminal, Brig shows
 what it is doing on one line of stderr, behind a braille spinner:
 
 ```
-⠼ verifying ghcr.io/brig-sh/claude-code-stock:root... (3s)
+⠼ verifying ghcr.io/brig-sh/claude-code-stock:latest... (3s)
 ```
 
 The line names each slow step in turn: the image and boot-asset checks, the
@@ -1244,7 +1244,7 @@ brigfile  /home/you/code/demo/Brigfile
 profile   claude  builtin:claude-code
 cpus      2                                       from target dev
 mem       4096                                    from profile claude
-image     ghcr.io/brig-sh/claude-code-stock:root  from profile claude
+image     ghcr.io/brig-sh/claude-code-stock:latest  from profile claude
 policies  anthropic  file:.brig/anthropic.yaml
 args      "--continue"
 ```

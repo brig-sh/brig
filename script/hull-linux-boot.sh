@@ -18,8 +18,8 @@
 #
 # Every sandbox is a session of the ubuntu profile, except the policy check's:
 # brig binds a policy only to an agent profile, so that one is a session of the
-# codex profile. Both images run as root, and hull on Linux refuses an image
-# whose USER is a name.
+# codex profile. The ubuntu image runs as root. The codex image runs as the
+# user codex, so the policy check needs a hull that resolves a named USER.
 set -eu
 
 say() { printf 'hull-linux: %s\n' "$*" >&2; }
