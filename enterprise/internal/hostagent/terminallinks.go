@@ -89,6 +89,8 @@ type terminalLinks struct {
 	logf      func(string, ...any)
 	// path is the termsup directory of a boot.
 	path func(boot string) string
+	// dial connects to the supervisor in a termsup directory.
+	dial func(dir string) (programClient, error)
 
 	wg sync.WaitGroup
 
@@ -109,7 +111,7 @@ func (c Config) newTerminalLinks(t *terminals) *terminalLinks {
 	if c.newScreen == nil {
 		return nil
 	}
-	return &terminalLinks{newScreen: c.newScreen, pace: c.terminalPace.resolved(), now: c.Now, logf: t.logf, path: t.path,
+	return &terminalLinks{newScreen: c.newScreen, pace: c.terminalPace.resolved(), now: c.Now, logf: t.logf, path: t.path, dial: dialSupervisor,
 		open: map[string]*terminalLink{}, over: map[string]bool{}}
 }
 

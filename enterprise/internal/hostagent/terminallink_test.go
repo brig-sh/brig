@@ -23,6 +23,7 @@ import (
 
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
+	"github.com/brig-sh/brig/enterprise/internal/termsup"
 	"github.com/brig-sh/brig/enterprise/internal/termwire"
 	"github.com/brig-sh/brig/enterprise/internal/termwire/termwiretest"
 )
@@ -402,6 +403,54 @@ func TestTerminalLinkInputWithADeadSupervisor(t *testing.T) {
 	r.got("exit", func(f seenFrame) bool { return f.payload == termwire.Exit{Kind: termwire.ExitLost} })
 	if conn.told("closed", r.id) != nil {
 		t.Error("a viewer was closed too")
+	}
+}
+
+// onceBroken is a connection to a supervisor whose first input arrives there, and
+// whose sender is told that it did not.
+type onceBroken struct {
+	programClient
+	broken *atomic.Bool
+}
+
+func (c onceBroken) Send(m termsup.Message) error {
+	err := c.programClient.Send(m)
+	if _, input := m.(termsup.Input); input && c.broken.CompareAndSwap(false, true) {
+		return errors.New("broken by the test")
+	}
+	return err
+}
+
+// A send that fails may have arrived. The supervisor lives on and would take the
+// same input again, so what the program got is counted.
+func TestTerminalLinkInputOfAFailedSendGoesOnce(t *testing.T) {
+	x := newLinkEnv(t)
+	log := &termAnswers{}
+	m := x.commander(t, log)
+	var broken atomic.Bool
+	x.dial = func(dir string) (programClient, error) {
+		c, err := dialSupervisor(dir)
+		if err != nil {
+			return nil, err
+		}
+		return onceBroken{c, &broken}, nil
+	}
+	conn := x.served(t, m, log)
+	output := x.watching(t)
+	a := x.browser(t, conn, 1, writes, 1).attach().resume(0, 0)
+	a.sees("ready")
+	n := a.typed(1, "once\n")
+	conn.closed(t, a.id, "broken_stream")
+	// What is typed next reaches the same program, after anything sent again.
+	b := x.browser(t, conn, 2, writes, 2).attach().resume(0, 0)
+	b.acked(b.typed(1, "after\n"))
+	b.sees("got after")
+	if got := strings.Count(output(), "got once"); got != 1 {
+		t.Errorf("the program got the input of the failed send %d times, want once: %q", got, output())
+	}
+	a.look()
+	if slices.ContainsFunc(a.seen, func(f seenFrame) bool { return f.Type == termwire.TypeInputAck && f.Position >= n }) {
+		t.Error("input whose send failed was acknowledged")
 	}
 }
 
