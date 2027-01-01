@@ -1714,9 +1714,9 @@ otherwise, with a fixed text for the condition that failed:
 - The CLI is version 2.1.339 or later.
 - No settings file in the guest home, and none in `.claude` of the
   [workspace](#the-workspace-of-a-sandbox), names an `apiKeyHelper` or one of the
-  variables below. None of them writes an ASCII character as a `\u` escape either,
-  as that can hide such a name. There is no Anthropic profile in
-  `~/.config/anthropic`.
+  variables below. None of them writes an ASCII letter, a digit or an underscore
+  as a `\u` escape either, as that can hide such a name. There is no Anthropic
+  profile in `~/.config/anthropic`.
 
 A sandbox that an earlier Brig created does not meet them, so create it again. A
 person who signed in through an Anthropic profile left one in the sandbox, so its

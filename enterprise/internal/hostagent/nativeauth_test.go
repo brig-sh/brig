@@ -344,6 +344,8 @@ func TestEachConditionOfANativeStart(t *testing.T) {
 			file("/brig/workspace/.claude/settings.json", `{"apiKey\u0048elper": "./key"}`)},
 		{"an escape in the name of an endpoint", nativeOtherSignIn,
 			file("/brig/workspace/.claude/settings.local.json", `{"env": {"ANTHROPIC\u005FBASE_URL": "https://example.com"}}`)},
+		{"an escape after an escaped backslash", nativeOtherSignIn,
+			file("/brig/workspace/.claude/settings.json", `{"a": "\\\u0041"}`)},
 		{"settings in UTF-16", nativeOtherSignIn,
 			file("/brig/workspace/.claude/settings.json", "\ufeff"+strings.Join(strings.Split(`{"apiKeyHelper": "./key"}`, ""), "\x00")+"\x00")},
 		{"settings that cannot be read", nativeOtherSignIn, func(t *testing.T) {
@@ -389,7 +391,8 @@ func TestEachConditionOfANativeStart(t *testing.T) {
 		})
 	}
 	// Most repositories have settings that are none of these.
-	x.guest.write(t, guestWorkspace+"/.claude/settings.json", `{"statusLine": "\ud83d\ude80 a\tb", "permissions": {"allow": ["Bash(make:*)"]}}`)
+	x.guest.write(t, guestWorkspace+"/.claude/settings.json",
+		`{"statusLine": "\ud83d\ude80 a\tb", "hook": "a \u0026\u0026 b \u003e c", "permissions": {"allow": ["Bash(printf \\u0041)"]}}`)
 	checkConfirmed(t, "with every condition held", answerTo(t, m, log, x.nativeStart("s1", 1, 1)), 1)
 }
 
