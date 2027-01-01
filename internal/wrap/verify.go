@@ -861,9 +861,9 @@ const linuxBundleOld = "the Linux runtime bundle's launcher sets BRIG_BOOT_ASSET
 // chose does. So does a record the release's checksums.txt does not list, and
 // a checksums.txt whose signature does not verify. The files are compared with
 // the record first, since that needs no network: a record brig cannot check
-// -- no cosign, no signature files beside it, no answer from Sigstore -- is
-// "cannot check" only for files that match it. That is said under warn, and a
-// refusal under require.
+// -- no cosign, no signature files beside it, no answer from Sigstore, a
+// cosign that could not open its own cache -- is "cannot check" only for files
+// that match it. That is said under warn, and a refusal under require.
 func (c *Config) checkBundleRecord(assets runtime.BootAssets) error {
 	dir := c.bundleRecord
 	if assets.Kernel == "" || assets.Initrd == "" {
@@ -925,7 +925,7 @@ func (c *Config) checkBundleRecord(assets runtime.BootAssets) error {
 		return c.bundleRecordUnread(dir, errors.New(c.VerifyPolicy.CosignMissing()))
 	case verify.Unresolved:
 		return c.bundleRecordUnread(dir,
-			fmt.Errorf("cosign could not reach Sigstore to check the release's signature: %s", res.Detail))
+			fmt.Errorf("cosign could not reach Sigstore, or not set itself up, to check the release's signature: %s", res.Detail))
 	default:
 		fork := "a bundle released from a fork needs BRIG_VERIFY_RUNTIME_IDENTITY set to its release workflow"
 		if !runtime.BootsLinuxBundle(c.Runtime) {

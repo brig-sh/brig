@@ -249,3 +249,75 @@ func TestBlobOutcomes(t *testing.T) {
 		t.Errorf("no cosign is %v, want NoTooling", res.Outcome)
 	}
 }
+
+// The outputs of cosign 3.1.3, without the deprecation notices.
+const (
+	trustedRootWarning = "WARNING: Could not fetch trusted_root.json from the TUF repository. " +
+		"Continuing with individual targets. Error from TUF: error getting live trusted root: "
+	otherSigner = "Error: none of the expected identities matched what was in the certificate, " +
+		"got subjects [%s] with issuer https://token.actions.githubusercontent.com\n"
+	invalidSignature = `Error: searching log query: [POST /api/v1/log/entries/retrieve][400] ` +
+		`searchLogQueryBadRequest {"code":400,"message":"verifying signature: invalid signature"}` + "\n"
+)
+
+// blobSays is what Blob makes of a cosign that printed out and failed.
+func blobSays(t *testing.T, out string) Result {
+	t.Helper()
+	origLook, origRun := lookPath, run
+	t.Cleanup(func() { lookPath, run = origLook, origRun })
+	lookPath = func(string) (string, error) { return "/usr/bin/cosign", nil }
+	run = func([]string, string, ...string) (string, error) {
+		return "Flag --certificate has been deprecated, please use --bundle\n" + out, errors.New("exit status 1")
+	}
+	return RuntimeBundlePolicy().Blob("c.txt", "c.sig", "c.pem")
+}
+
+// A cosign that could not get the keys it checks with has judged no
+// signature, and the detail is the error it ended with, not its warning.
+func TestACosignThatCouldNotSetItselfUpCheckedNothing(t *testing.T) {
+	for name, reason := range map[string]string{
+		"store in use": "getting rekor public keys: creating cached local store: resource temporarily unavailable",
+		"store in use, later key": "getting ctlog public keys: creating cached local store: " +
+			"resource temporarily unavailable",
+		"store in use, last key": "loading certs for keyless verification: getting Fulcio roots: " +
+			"creating cached local store: resource temporarily unavailable",
+		"store not writable": "getting rekor public keys: creating cached local store: " +
+			"open /home/u/.sigstore/root/tuf.db/LOCK: permission denied",
+		"no metadata": "getting rekor public keys: updating local metadata and targets: " +
+			"error updating to TUF remote mirror: tuf: failed to download 13.root.json: EOF",
+	} {
+		want := "Error: setting up clients and keys: " + reason
+		out := trustedRootWarning + "failed to create TUF client failed to load metadata: tuf refresh failed: " +
+			"failed to persist metadata\n" + want + "\nerror during command execution: " + reason + "\n"
+		if res := blobSays(t, out); res.Outcome != Unresolved || res.Detail != want {
+			t.Errorf("%s: %v (%s), want Unresolved with cosign's error", name, res.Outcome, res.Detail)
+		}
+	}
+}
+
+// Negative: everything that is not certainly "could not check" is Failed. A
+// verdict stays one whatever cosign warned of before it, and whatever the
+// certificate it quotes has in its names.
+func TestWhatIsNotCertainlyUncheckedIsFailed(t *testing.T) {
+	for name, out := range map[string]string{
+		"cache warning, then another signer": trustedRootWarning + "failed to create TUF client failed to create " +
+			"initial TUF updater: open tuf_tmp1: permission denied\n" + fmt.Sprintf(otherSigner, "a@example.com"),
+		"cache warning, then a changed file": trustedRootWarning + "tuf refresh failed: failed to persist metadata\n" +
+			invalidSignature,
+		"network warning, then a changed file": trustedRootWarning + "tuf refresh failed: dial tcp: " +
+			"lookup tuf-repo-cdn.sigstore.dev: no such host\n" + invalidSignature,
+		"a signer named after a timeout": fmt.Sprintf(otherSigner,
+			"https://github.com/a/b/.github/workflows/w.yml@refs/heads/Client.Timeout"),
+		"a signer named after a set-up error": fmt.Sprintf(otherSigner,
+			"x\nError: setting up clients and keys: creating cached local store: y"),
+		"the warning alone":               trustedRootWarning + "tuf refresh failed: failed to persist metadata\n",
+		"a set-up error inside another":   "Error: loading verifier from key opts: setting up clients and keys: x\n",
+		"a busy resource of another kind": "Error: reading signature: resource temporarily unavailable\n",
+		"an error brig does not know":     "Error: something new\n",
+		"no output":                       "",
+	} {
+		if res := blobSays(t, out); res.Outcome != Failed {
+			t.Errorf("%s: %v (%s), want Failed", name, res.Outcome, res.Detail)
+		}
+	}
+}
