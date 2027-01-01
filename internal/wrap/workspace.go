@@ -177,6 +177,25 @@ func Marker(dir string) (string, error) {
 	return fmt.Sprintf("%s:%d", real, sys.Ino), nil
 }
 
+// refuseSpacedWorkspace refuses a workspace path with a space or a tab in it,
+// which the guest mount cannot carry.
+func (c *Config) refuseSpacedWorkspace() error {
+	if strings.ContainsAny(c.Workspace, " \t") {
+		return fmt.Errorf("workspace path must not contain spaces: %s", c.Workspace)
+	}
+	return nil
+}
+
+// workspaceRefusal is why PrepareWorkspace refuses the workspace path before it
+// creates anything, or nil. It reads the disk and writes none of it, so a plan
+// and a run of a target ask it without preparing the workspace.
+func (c *Config) workspaceRefusal() error {
+	if err := c.refuseSpacedWorkspace(); err != nil {
+		return err
+	}
+	return c.checkWorkspacePathBeforeCreate()
+}
+
 // PrepareWorkspace makes the host side of the sandbox ready. It runs whether
 // or not a VM has to be started: the workspace lives on the host, and the
 // marker written here is what the stale-share check reads back.
@@ -206,8 +225,8 @@ func (c *Config) PrepareWorkspace() error {
 // other home asks the runtime nothing before the place it always has. An
 // error is taken as no: the home is refused, as it would be at a boot.
 func (c *Config) prepareWorkspace(attachable func() (bool, error)) error {
-	if strings.ContainsAny(c.Workspace, " \t") {
-		return fmt.Errorf("workspace path must not contain spaces: %s", c.Workspace)
+	if err := c.refuseSpacedWorkspace(); err != nil {
+		return err
 	}
 	r, err := c.openWorkspace()
 	if err != nil {
@@ -218,7 +237,7 @@ func (c *Config) prepareWorkspace(attachable func() (bool, error)) error {
 	// Before anything is seeded, so a refused run writes nothing. The one
 	// home let through is the one the running sandbox booted on, which its
 	// own runs have been writing all along.
-	if err := c.workspaceRefusal(r); err != nil {
+	if err := c.workspaceContentRefusal(r); err != nil {
 		if attachable == nil {
 			return err
 		}
@@ -249,7 +268,7 @@ func (c *Config) prepareWorkspace(attachable func() (bool, error)) error {
 // workspaceRefusal refuses a boot whose guest home holds an AWS or gcloud
 // identity file that a route of this run would lose to. See
 // awsWorkspaceRefusal and gcpWorkspaceRefusal.
-func (c *Config) workspaceRefusal(r *workspaceRoot) error {
+func (c *Config) workspaceContentRefusal(r *workspaceRoot) error {
 	if err := c.awsWorkspaceRefusal(r); err != nil {
 		return err
 	}
@@ -319,7 +338,7 @@ func (c *Config) bootRefusal() error {
 		return err
 	}
 	defer func() { _ = r.Close() }()
-	return c.workspaceRefusal(r)
+	return c.workspaceContentRefusal(r)
 }
 
 // seedOnboarding makes a fresh workspace usable without an interactive login,
