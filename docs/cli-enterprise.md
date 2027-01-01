@@ -1620,7 +1620,9 @@ earlier grant again. A session has at most 8 attachments.
 
 The browser and the host agree on keys that the relay does not get. A viewer
 that is too slow, or that comes back too late, is told that output is missing
-and gets the screen as it is now.
+and gets the screen as it is now. So does a writer that comes back to a place
+before a question of the program to its terminal that was answered meanwhile. Its
+own terminal would answer it again, as if the person typed the answer.
 
 What a person types waits while the program does not read. The supervisor takes
 about 1 MiB of it, and the agent holds 1 MiB more for the attachment. Past that

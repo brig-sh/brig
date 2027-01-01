@@ -351,6 +351,9 @@ func (l *terminalLink) frame(message []byte) {
 		v.resumed, v.resume = true, &viewPlace{gen: p.Generation, offset: f.Header.Position}
 	case termwire.Ack:
 		v.drawn(f.Header.Generation, f.Header.Position)
+		if v.writes() && v.gen == l.cur.n && f.Header.Generation == v.gen && f.Header.Position <= v.pos {
+			l.cur.answered = max(l.cur.answered, f.Header.Position)
+		}
 	case termwire.DiffRequest:
 		v.diffs++
 	case termwire.Input:
@@ -474,7 +477,8 @@ func (l *terminalLink) nextAnswerLocked(v *terminalView) (viewFrame, bool) {
 // nextOutputLocked is the next frame of the output as v is to see it: the
 // output itself while v keeps up, and otherwise a gap and a snapshot in its
 // place. It never holds up the reader of the output: a viewer that falls out of
-// the ring has lost its place there.
+// the ring has lost its place there. So has a writer before output whose
+// questions have their answer.
 func (l *terminalLink) nextOutputLocked(v *terminalView) (viewFrame, bool) {
 	if !v.resumed || l.cur.replaying {
 		return viewFrame{}, false
@@ -494,10 +498,10 @@ func (l *terminalLink) nextOutputLocked(v *terminalView) (viewFrame, bool) {
 			l.snapshotLocked(v)
 			return l.nextOutputLocked(v)
 		}
-		// Also one that is held no more: it gets its gap below.
+		// Also one that it cannot go on from: it gets its gap below.
 		v.pos = r.offset
 	}
-	if v.pos < ring.first() {
+	if v.pos < ring.first() || v.writes() && v.pos < l.cur.answered {
 		// A second snapshot for a browser that has not drawn the first would
 		// only fall behind too.
 		if slices.ContainsFunc(v.unackd, func(s viewSpan) bool { return s.snapshot && s.gen == v.gen }) {

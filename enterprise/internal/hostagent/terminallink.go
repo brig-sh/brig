@@ -94,6 +94,11 @@ type generation struct {
 	// skipped is set when output was lost on the way here, so that the screen is
 	// not what the program drew.
 	skipped bool
+	// answered is the offset up to which the questions in the output have their
+	// answer, from the screen model or from the terminal of a writer. The output
+	// before it goes to no writer, whose terminal would answer them once more as
+	// if the person typed it.
+	answered uint64
 	// exit is how it ended, once the last of the output is in the ring.
 	exit *termwire.Exit
 }
@@ -358,10 +363,13 @@ func (l *terminalLink) output(p []byte) {
 	answers := l.cur.screen.Answers()
 	// The terminal of a writer answers what it is sent. Until it has its place
 	// in the output, it is sent nothing.
-	if n := len(answers); n > 0 && !l.cur.replaying && !l.writerLooksLocked() && l.answering+n <= maxWaitingAnswers {
-		l.answering += n
-		l.queue = append(l.queue, inputItem{start: l.cur.start, gen: l.cur.n, data: answers})
-		l.inputW.ping()
+	if n := len(answers); n > 0 && !l.writerLooksLocked() {
+		l.cur.answered = l.cur.ring.end
+		if !l.cur.replaying && l.answering+n <= maxWaitingAnswers {
+			l.answering += n
+			l.queue = append(l.queue, inputItem{start: l.cur.start, gen: l.cur.n, data: answers})
+			l.inputW.ping()
+		}
 	}
 	if len(p) < fullOutput {
 		l.caughtUpLocked()
