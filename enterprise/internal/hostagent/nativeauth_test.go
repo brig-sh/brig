@@ -435,6 +435,103 @@ func TestTheGuestIsAskedWithoutTheLock(t *testing.T) {
 	}
 }
 
+// whileAsked has f run once the guest was asked whether a sign-in stays in it,
+// before the host has the answer.
+func (x *nativeEnv) whileAsked(m *managedCommander, f func()) {
+	m.native = func(rec sandboxRecord, home string) (nativeGuest, error) {
+		g, err := x.ops.nativeGuest(rec, home)
+		ask := g.ask
+		g.ask = func(ctx context.Context, script string, limit time.Duration) (string, error) {
+			out, err := ask(ctx, script, limit)
+			f()
+			return out, err
+		}
+		return g, err
+	}
+}
+
+// An end that comes while the guest is asked ends the start that asked. A
+// credential revoke leaves the sandbox as it was, so nothing that is judged
+// again after the answer would stop the program.
+func TestAnEndWhileTheGuestIsAskedStartsNoProgram(t *testing.T) {
+	for name, end := range map[string]func(x *nativeEnv, m *managedCommander){
+		"a revoke":  func(_ *nativeEnv, m *managedCommander) { m.endTerminalOf(nativeSandbox) },
+		"a refusal": func(x *nativeEnv, _ *managedCommander) { x.terms.endAll(x.stateDir, managedConnector) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newNativeEnv(t)
+			log := &termAnswers{}
+			m := x.nativeCommander(t, log)
+			x.whileAsked(m, func() { end(x, m) })
+			checkRefused(t, "the start", answerTo(t, m, log, x.nativeStart("s1", 1, 1)), failureStartFailed)
+			rec := x.terminalRecord(t)
+			if rec == nil || rec.Generation != 1 || !rec.last().Failed || !rec.Closed {
+				t.Errorf("the record is %+v, want a failed generation 1 with its connection closed", rec)
+			}
+			if x.active(testBootID) || x.guest.started() != "" {
+				t.Error("a program runs")
+			}
+			x.terms.mu.Lock()
+			left := len(x.terms.checking) + len(x.terms.launching)
+			x.terms.mu.Unlock()
+			if left != 0 {
+				t.Errorf("%d starts are still noted as in progress", left)
+			}
+			if name == "a refusal" {
+				return
+			}
+			m.native = x.cfg.contain.native
+			checkConfirmed(t, "the next start", answerTo(t, m, log, x.nativeStart("s2", 2, 2)), 2)
+			if x.terminalRecord(t).Closed {
+				t.Error("the next start has no terminal connection")
+			}
+		})
+	}
+}
+
+// A managed lease that closes while the guest is asked leaves the start for its
+// next delivery.
+func TestALeaseThatClosesWhileTheGuestIsAskedStartsNoProgram(t *testing.T) {
+	x := newNativeEnv(t)
+	log := &termAnswers{}
+	m := x.nativeCommander(t, log)
+	open := m.permitted
+	x.whileAsked(m, func() { m.permitted = func() bool { return false } })
+	start := x.nativeStart("s1", 1, 1)
+	m.handle(t.Context(), start)
+	if got := log.of(start.ID); len(got) != 0 {
+		t.Errorf("the start is answered %+v", got)
+	}
+	if x.terminalRecord(t) != nil || x.active(testBootID) || x.guest.started() != "" {
+		t.Error("a program was started")
+	}
+	m.permitted, m.native = open, x.cfg.contain.native
+	checkConfirmed(t, "its next delivery", answerTo(t, m, log, start), 1)
+}
+
+// A sandbox that does not run, and a start that comes too late, are answered
+// start_failed: the guest is not asked, as no answer would say where a sign-in
+// goes.
+func TestAGuestThatCannotAnswerIsNotAsked(t *testing.T) {
+	for name, change := range map[string]func(x *nativeEnv){
+		"stopped":          func(x *nativeEnv) { x.rt.set(nativeSandbox, stateStopped) },
+		"paused":           func(x *nativeEnv) { x.rt.set(nativeSandbox, statePaused) },
+		"past its stop_at": func(x *nativeEnv) { x.nativeRecord(t, func(r *sandboxRecord) { r.StopAt = x.clock.now() }) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newNativeEnv(t)
+			log := &termAnswers{}
+			m := x.nativeCommander(t, log)
+			x.whileAsked(m, func() { t.Error("the guest was asked") })
+			change(x)
+			checkRefused(t, "the start", answerTo(t, m, log, x.nativeStart("s1", 1, 1)), failureStartFailed)
+			if rec := x.terminalRecord(t); rec == nil || rec.Generation != 1 {
+				t.Errorf("the record is %+v, want generation 1 used up", rec)
+			}
+		})
+	}
+}
+
 // What the guest prints is taken only in the exact shape of the script.
 func TestTheAnswerOfTheGuestIsReadStrictly(t *testing.T) {
 	g := nativeGuest{home: "/root", config: "/brig/claude"}

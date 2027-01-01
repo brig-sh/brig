@@ -115,6 +115,10 @@ type terminals struct {
 	// launching are the starts in progress, by boot id: from before their
 	// record is on disk until their supervisor is, or they have failed.
 	launching map[string]*terminalLaunch
+	// checking are the starts whose guest is being asked, before they are in
+	// launching. The sandbox is not locked then, so there can be several of a
+	// boot.
+	checking map[*terminalCheck]struct{}
 	// refused is set once the deployment refused this host.
 	refused bool
 }
@@ -126,12 +130,20 @@ type terminalLaunch struct {
 	ended bool
 }
 
+// terminalCheck is a start of boot whose guest is being asked. ended is set by
+// an end that came since.
+type terminalCheck struct {
+	boot  string
+	ended bool
+}
+
 func newTerminals(stateDir string, logf func(string, ...any)) *terminals {
 	dir := filepath.Join(stateDir, hostlease.HostDirName, "terminal")
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
 	}
-	return &terminals{dir: dir, logf: logf, wake: make(chan struct{}, 1), launching: map[string]*terminalLaunch{}}
+	return &terminals{dir: dir, logf: logf, wake: make(chan struct{}, 1), launching: map[string]*terminalLaunch{},
+		checking: map[*terminalCheck]struct{}{}}
 }
 
 // path is the termsup directory of a boot. The boot id is the host's own, from
@@ -173,6 +185,26 @@ func (t *terminals) begin(boot, start string) (ended func() bool, done func()) {
 		}
 }
 
+// check notes that the guest of boot is asked about a start that is not in
+// progress yet. The caller holds the lock of the sandbox, and lets go of it
+// after. ended says whether an end came since. It goes on to say so until done,
+// so that no end is missed between the answer and begin.
+func (t *terminals) check(boot string) (ended func() bool, done func()) {
+	c := &terminalCheck{boot: boot}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.checking[c] = struct{}{}
+	return func() bool {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			return c.ended || t.refused
+		}, func() {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			delete(t.checking, c)
+		}
+}
+
 // launches reports whether the start of boot is in progress.
 func (t *terminals) launches(boot, start string) bool {
 	t.mu.Lock()
@@ -197,11 +229,17 @@ func (t *terminals) endBoot(boot string) {
 
 // end tells the program of boot to end, and does not wait for it: the caller
 // stops the sandbox next, and must be as fast as for one without a terminal. An
-// end that comes while a start is in progress ends that one too.
+// end that comes while a start is in progress, or while its guest is asked, ends
+// that one too.
 func (t *terminals) end(boot string) {
 	t.mu.Lock()
 	if l := t.launching[boot]; l != nil {
 		l.ended = true
+	}
+	for c := range t.checking {
+		if c.boot == boot {
+			c.ended = true
+		}
 	}
 	t.mu.Unlock()
 	if err := termsup.Stop(t.path(boot)); err != nil && !errors.Is(err, fs.ErrNotExist) {

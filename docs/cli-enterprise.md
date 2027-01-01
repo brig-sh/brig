@@ -1654,7 +1654,8 @@ sign-in stays in guest memory. It runs when all of this holds, and is refused as
 - That directory, `/brig/claude`, is on a tmpfs, and so is
   `~/.config/anthropic`.
 - `/etc/claude-code/managed-settings.json` has the digest of the file that the
-  host agent wrote. It is a read-only mount, and holds
+  host agent wrote. The create mounts it read-only, and the start checks the
+  digest alone. It holds
   `disableClaudeAiConnectors` and `disableRemoteControl`, both `true`. The CLI
   gets the same settings with `--settings`, because managed settings that the
   person's organization serves can take the place of this file.

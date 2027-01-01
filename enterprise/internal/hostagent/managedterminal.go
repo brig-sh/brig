@@ -113,13 +113,14 @@ func (m *managedCommander) madeStart(cmd hoststmt.ManagedCommand) (bool, error) 
 // start can come under another command id, and after the journal has forgotten
 // the first.
 func (m *managedCommander) startTerminal(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord, unlock func()) (res managedResult, answered bool) {
-	return m.startProgram(ctx, cmd, record, unlock, false)
+	return m.startProgram(ctx, cmd, record, unlock, nil)
 }
 
-// startProgram is startTerminal. checked says that the guest was asked whether a
-// native sign-in stays in it, which is done without the lock: all that comes
-// before is then judged again.
-func (m *managedCommander) startProgram(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord, unlock func(), checked bool) (res managedResult, answered bool) {
+// startProgram is startTerminal. checked is nil until the guest was asked whether
+// a native sign-in stays in it, which is done without the lock: all that comes
+// before is then judged again. It says whether an end came since the lock was
+// let go.
+func (m *managedCommander) startProgram(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord, unlock func(), checked func() bool) (res managedResult, answered bool) {
 	a := cmd.TerminalStart
 	rec, refusal, err := m.terminalBoot(cmd, a.BootID)
 	if err != nil {
@@ -170,10 +171,20 @@ func (m *managedCommander) startProgram(ctx context.Context, cmd hoststmt.Manage
 	if a.Workspace != hoststmt.ManagedWorkspaceEmpty {
 		return (&terminalRefusal{failureWorkspaceNotReady, "no workspace was prepared, and this version of brig prepares none; nothing was started"}).answer(record), true
 	}
+	// blocked is why an accepted start launches nothing.
+	var blocked error
 	if want.native() {
 		why := m.nativeRefusal(rec)
-		if why == "" && !checked {
-			// A stop or a kill does not wait for the guest's answer.
+		if why == "" && checked == nil {
+			// A guest that does not run cannot answer, which is no word on where a
+			// sign-in goes.
+			blocked = m.startable(cmd, rec)
+		}
+		if why == "" && checked == nil && blocked == nil {
+			// A stop, a kill or a revoke does not wait for the guest's answer, and
+			// is found here after it.
+			ended, done := m.terminals.check(rec.BootID)
+			defer done()
 			unlock()
 			if why = m.checkGuest(ctx, rec); why == "" {
 				relock := sync.OnceFunc(m.locks.lock(cmd.Sandbox))
@@ -181,7 +192,7 @@ func (m *managedCommander) startProgram(ctx context.Context, cmd hoststmt.Manage
 				if !m.permitted() {
 					return m.leaveTerminal(cmd, "the managed lease no longer allows it", nil)
 				}
-				return m.startProgram(ctx, cmd, record, relock, true)
+				return m.startProgram(ctx, cmd, record, relock, ended)
 			}
 			if m.signalled() || ctx.Err() != nil {
 				return m.leaveTerminal(cmd, "the agent is stopping", nil)
@@ -195,9 +206,23 @@ func (m *managedCommander) startProgram(ctx context.Context, cmd hoststmt.Manage
 		return m.leaveTerminal(cmd, "the agent is stopping", nil)
 	}
 
+	over := checked != nil && checked()
+	if over {
+		blocked = errEndedFirst
+	}
+
 	ended, done := m.terminals.begin(rec.BootID, a.Start)
 	defer done()
-	t.Generation, t.Closed = a.Generation, false
+	if over {
+		// begin allows the boot a terminal connection again, which an end that
+		// came before this start was accepted took away.
+		m.terminals.links.end(rec.BootID)
+	}
+	if begun := ended; checked != nil {
+		// An end can have come between the last look and begin.
+		ended = func() bool { return begun() || checked() }
+	}
+	t.Generation, t.Closed = a.Generation, over
 	t.Starts = append(t.Starts, want)
 	if n := len(t.Starts) - maxTerminalStarts; n > 0 {
 		t.Starts = t.Starts[n:]
@@ -208,7 +233,10 @@ func (m *managedCommander) startProgram(ctx context.Context, cmd hoststmt.Manage
 	}
 	// The generation is used up from here on, whatever comes.
 	unlock()
-	if err := m.launchTerminal(cmd, rec, want, ended); err != nil {
+	if blocked == nil {
+		blocked = m.launchTerminal(cmd, rec, want, ended)
+	}
+	if err := blocked; err != nil {
 		m.noteFailedStart(rec, want)
 		failed := want
 		failed.Failed = true
@@ -263,6 +291,26 @@ func (m *managedCommander) leaveTerminal(cmd hoststmt.ManagedCommand, why string
 	return managedResult{}, false
 }
 
+// errEndedFirst is of a start that an end came for before its launch.
+var errEndedFirst = errors.New("it was told to end first")
+
+// startable is why nothing can start in the sandbox of rec now, or nil.
+func (m *managedCommander) startable(cmd hoststmt.ManagedCommand, rec sandboxRecord) error {
+	if cmd.Expired(m.now()) {
+		return fmt.Errorf("the command is past its not_after")
+	}
+	if !m.now().Before(rec.StopAt) {
+		return fmt.Errorf("the stop_at of the sandbox has passed")
+	}
+	switch _, state, err := m.sandboxState(rec.Sandbox); {
+	case err != nil:
+		return fmt.Errorf("the sandbox list could not be read: %w", err)
+	case state != stateRunning:
+		return fmt.Errorf("the sandbox reads back as %s, not running", state)
+	}
+	return nil
+}
+
 // launchTerminal starts the supervisor of an accepted start. The start is noted
 // as in progress, so ended says whether an end came since. What an end before
 // that left is a stop time that has passed or a sandbox that does not run.
@@ -282,14 +330,8 @@ func (m *managedCommander) launchTerminal(cmd hoststmt.ManagedCommand, rec sandb
 		return err
 	}
 	// After the load, which takes a while.
-	if !m.now().Before(rec.StopAt) {
-		return fmt.Errorf("the stop_at of the sandbox has passed")
-	}
-	switch _, state, err := m.sandboxState(rec.Sandbox); {
-	case err != nil:
-		return fmt.Errorf("the sandbox list could not be read: %w", err)
-	case state != stateRunning:
-		return fmt.Errorf("the sandbox reads back as %s, not running", state)
+	if err := m.startable(cmd, rec); err != nil {
+		return err
 	}
 	if err := hoststmt.EnsureDir(m.terminals.dir); err != nil {
 		return err
@@ -305,7 +347,7 @@ func (m *managedCommander) launchTerminal(cmd hoststmt.ManagedCommand, rec sandb
 		return fmt.Errorf("the sandbox under the name %s is no longer the boot of the command, by brig's boot records", rec.Sandbox)
 	}
 	if ended() {
-		return fmt.Errorf("it was told to end first")
+		return errEndedFirst
 	}
 	_, err = termsup.Start(dir, termsup.Job{
 		Session: rec.Terminal.Session, BootID: rec.BootID, Generation: int(s.Generation), StartID: s.Start,
