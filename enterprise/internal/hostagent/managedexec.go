@@ -24,11 +24,16 @@ import (
 )
 
 const (
-	// execPollEvery is how often a running exec's directory is looked at.
-	execPollEvery = time.Second
-	// execReadTries is how many looks in a row may fail before the exec is
-	// answered as one whose state cannot be read.
-	execReadTries = 30
+	// execPollEvery is how often a running exec's directory is looked at, and
+	// execPollSoon how often in the first execPollSoonFor of a new one: most
+	// commands are short, and their answer waits for the next look.
+	execPollEvery   = time.Second
+	execPollSoon    = 200 * time.Millisecond
+	execPollSoonFor = 10 * time.Second
+	// execReadFor is how long the looks may fail without a break before the exec
+	// is answered as one whose state cannot be read. It is a time and not a
+	// count, so that more frequent looks do not give up sooner.
+	execReadFor = 29 * time.Second
 	// maxExecOutput is the most output an answer carries: the deployment
 	// keeps no more of a stream than its last 32 KiB.
 	maxExecOutput = 32 << 10
@@ -106,7 +111,7 @@ func (m *managedCommander) exec(ctx context.Context, cmd hoststmt.ManagedCommand
 	// Before the caller posts the result, which settles the command: the
 	// deployment takes no output after it.
 	defer out.finish()
-	return m.awaitExec(ctx, dir, record)
+	return m.awaitExec(ctx, dir, record, seen)
 }
 
 // checkExec makes every check a new exec must pass before it runs, and
@@ -218,12 +223,19 @@ func execJob(a hoststmt.ManagedExecArgs, values controlroom.EnvValues) execsup.J
 }
 
 // awaitExec waits for the supervisor in dir to end, and words its outcome.
-// answered is false when ctx ended first: the supervisor runs on.
-func (m *managedCommander) awaitExec(ctx context.Context, dir string, record managedRecord) (res managedResult, answered bool) {
+// answered is false when ctx ended first: the supervisor runs on. takenUp is
+// whether an agent before this one started the exec.
+func (m *managedCommander) awaitExec(ctx context.Context, dir string, record managedRecord, takenUp bool) (res managedResult, answered bool) {
 	fail := func(detail string) (managedResult, bool) {
 		return managedResult{Detail: detail, Result: record}, true
 	}
-	for failed := 0; ; {
+	began := time.Now()
+	// unread is how long the looks have failed since the last that did not.
+	for unread := time.Duration(0); ; {
+		every := execPollEvery
+		if !takenUp && time.Since(began) < execPollSoonFor {
+			every = execPollSoon
+		}
 		st, err := execsup.Inspect(dir)
 		switch {
 		case errors.Is(err, fs.ErrNotExist), err == nil && st.Status == execsup.Lost && emptyDir(dir):
@@ -232,9 +244,10 @@ func (m *managedCommander) awaitExec(ctx context.Context, dir string, record man
 		case err != nil:
 			// One failed look says nothing of the command, and the answer is
 			// for good.
-			if failed++; failed >= execReadTries {
+			if unread >= execReadFor {
 				return fail("the state of the command could not be read: " + cleanReason(err))
 			}
+			unread += every
 		case st.Status == execsup.Finished && st.Outcome.Failure != "":
 			return fail(st.Outcome.Failure)
 		case st.Status == execsup.Finished:
@@ -245,9 +258,9 @@ func (m *managedCommander) awaitExec(ctx context.Context, dir string, record man
 		case st.Status == execsup.Lost:
 			return fail("the supervisor of the command ended without recording an outcome")
 		default:
-			failed = 0
+			unread = 0
 		}
-		if !m.sleep(ctx, execPollEvery) {
+		if !m.sleep(ctx, every) {
 			return managedResult{}, false
 		}
 	}

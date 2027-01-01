@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"slices"
@@ -31,6 +32,11 @@ const reasonWrongCommand = "wrong_command"
 // journalPruneEvery is how often a running agent prunes its managed command
 // journal of lines past their keep time.
 const journalPruneEvery = time.Hour
+
+// pollSoon is the wait after a poll that brought a new command, which others
+// often follow, and the least time between any two polls. pollGap is the wait
+// in every other case, but for a slot that frees: see takeAndWait.
+const pollSoon = 100 * time.Millisecond
 
 // managedCapabilities is what every managed host announces on every poll. The
 // deployment replaces its record of them with each poll, so the list is sent
@@ -256,7 +262,16 @@ type managedCommander struct {
 	// heldKills is each kill or credential revoke that ended a create, by
 	// command id, until it is answered. mu guards it too.
 	heldKills map[string]heldKill
-	wg        sync.WaitGroup
+	// left holds the count of each class whose bound kept the last poll's answer
+	// from being taken whole, and slotFreed ends the wait of the poll loop once
+	// a slot of such a class frees. Both are nil before the first poll. mu guards
+	// both.
+	left      map[*int]bool
+	slotFreed context.CancelFunc
+	// known is when a poll last listed each command, for the commands this agent
+	// or one before it has seen. Only the poll loop uses it.
+	known map[string]time.Time
+	wg    sync.WaitGroup
 }
 
 // heldKill is a kill or a credential revoke that ended a create and is not
@@ -658,6 +673,7 @@ func (m *managedCommander) run(ctx context.Context) {
 		return
 	case <-m.ready:
 	}
+	m.known = m.journaled()
 	var pruned time.Time
 	backoff := time.Duration(0)
 	closed := false
@@ -673,6 +689,7 @@ func (m *managedCommander) run(ctx context.Context) {
 			if err := m.journal.prune(now); err != nil {
 				m.logf("could not prune the managed command journal: %s", cleanReason(err))
 			}
+			maps.DeleteFunc(m.known, func(_ string, listed time.Time) bool { return now.Sub(listed) >= managedKeep })
 			if m.terminals != nil {
 				if err := m.terminals.prune(m.host.stateDir); err != nil {
 					m.logf("could not prune the state of ended interactive programs: %s", cleanReason(err))
@@ -720,14 +737,76 @@ func (m *managedCommander) run(ctx context.Context) {
 			continue
 		}
 		backoff, grantRefused = 0, false
-		m.registerCreates(cmds)
-		for _, cmd := range cmds {
-			m.dispatch(ctx, cmd)
-		}
-		if !m.sleep(ctx, pollGap) {
+		if !m.takeAndWait(ctx, cmds) {
 			return
 		}
 	}
+}
+
+// takeAndWait hands out the commands of a poll's answer, and waits until the
+// next poll is due. It reports whether the loop goes on.
+//
+// The deployment lists an open command on each poll until it is answered, and
+// answers such a poll at once. Only a command that was not listed before
+// shortens the wait, therefore: shortened for any command, one long exec would
+// have the agent poll without a pause.
+func (m *managedCommander) takeAndWait(ctx context.Context, cmds []controlroom.Command) bool {
+	// Made before any command is handed out, so that a slot that frees before
+	// the wait begins ends it too.
+	slot, freed := context.WithCancel(ctx)
+	defer freed()
+	m.mu.Lock()
+	m.left, m.slotFreed = map[*int]bool{}, freed
+	m.mu.Unlock()
+	m.registerCreates(cmds)
+	tookNew := false
+	for _, cmd := range cmds {
+		_, known := m.known[cmd.ID]
+		if m.dispatch(ctx, cmd) && !known {
+			tookNew = true
+		}
+	}
+	now := m.now()
+	for _, cmd := range cmds {
+		m.known[cmd.ID] = now
+	}
+	m.mu.Lock()
+	left := len(m.left) > 0
+	m.mu.Unlock()
+	switch {
+	case tookNew:
+		return m.sleep(ctx, pollSoon)
+	case left:
+		// The first part is not cut short: slots that free one after the other
+		// would otherwise each bring a poll.
+		if !m.sleep(ctx, pollSoon) {
+			return false
+		}
+		m.sleep(slot, pollGap-pollSoon)
+		return ctx.Err() == nil
+	}
+	return m.sleep(ctx, pollGap)
+}
+
+// journaled returns the commands that the journals hold as the agent starts,
+// each as listed now. A journal that cannot be read only makes a command in it
+// look new, which shortens one wait.
+func (m *managedCommander) journaled() map[string]time.Time {
+	now, ids := m.now(), map[string]time.Time{}
+	if err := m.journal.each(func(e managedEntry) { ids[e.ID] = now }); err != nil {
+		m.logf("could not read the managed command journal for the commands taken before: %s", cleanReason(err))
+	}
+	if m.host != nil {
+		if _, _, err := lastCommandIn(m.host.scan, m.host.stateDir, func(e CommandEntry) bool {
+			if e.Deployment == m.host.deployment {
+				ids[e.ID] = now
+			}
+			return false
+		}); err != nil {
+			m.logf("could not read the command journal for the commands taken before: %s", cleanReason(err))
+		}
+	}
+	return ids
 }
 
 // servesTerminal reports whether this host starts programs on a terminal, and
@@ -768,8 +847,9 @@ func (m *managedCommander) capabilities() []string {
 }
 
 // dispatch starts one delivered command in its own goroutine, unless it is
-// already in flight or the bound of its class is reached.
-func (m *managedCommander) dispatch(ctx context.Context, raw controlroom.Command) {
+// already in flight or the bound of its class is reached. It reports whether it
+// did, and notes in left a bound that kept it from doing so.
+func (m *managedCommander) dispatch(ctx context.Context, raw controlroom.Command) (taken bool) {
 	// A run's values come only with an exec. They are secrets, so on any
 	// other command they are dropped here, before anything could log or
 	// journal them.
@@ -781,7 +861,7 @@ func (m *managedCommander) dispatch(ctx context.Context, raw controlroom.Command
 		// No result can be addressed to it, so the deployment would never
 		// hear what a command run under this id did.
 		m.logf("dropped a delivered command whose id is not valid")
-		return
+		return false
 	}
 	// The class is what the statement claims, before it is verified. It only
 	// picks which bound the command counts against.
@@ -805,9 +885,16 @@ func (m *managedCommander) dispatch(ctx context.Context, raw controlroom.Command
 	}
 	// The deployment delivers a command on each poll until it is answered,
 	// so one still being acted on comes again meanwhile.
-	if m.inFlight[raw.ID] || (count != nil && *count >= bound) {
+	if m.inFlight[raw.ID] {
 		m.mu.Unlock()
-		return
+		return false
+	}
+	if count != nil && *count >= bound {
+		if m.left != nil {
+			m.left[count] = true
+		}
+		m.mu.Unlock()
+		return false
 	}
 	m.inFlight[raw.ID] = true
 	if count != nil {
@@ -828,11 +915,15 @@ func (m *managedCommander) dispatch(ctx context.Context, raw controlroom.Command
 			delete(m.inFlight, raw.ID)
 			if count != nil {
 				*count--
+				if m.left[count] {
+					m.slotFreed()
+				}
 			}
 			m.mu.Unlock()
 		}()
 		held = m.handle(ctx, raw)
 	}()
+	return true
 }
 
 // handle sends one command by the type its statement claims. A host command

@@ -181,6 +181,20 @@ func (j *managedJournal) find(id string) (e managedEntry, ok bool, err error) {
 	return e, ok, err
 }
 
+// each calls fn with every line of the journal.
+func (j *managedJournal) each(fn func(managedEntry)) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	_, err := j.scan(j.path(), 0, func(b []byte) bool {
+		var line managedEntry
+		if json.Unmarshal(b, &line) == nil {
+			fn(line)
+		}
+		return true
+	})
+	return err
+}
+
 // removedSince reports whether the journal holds a remove of sandbox that was
 // confirmed at or after since. A journal that cannot be read is an error, as
 // for find: taken as holding none, a sandbox that was removed would be booted

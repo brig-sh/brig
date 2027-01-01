@@ -968,6 +968,10 @@ func (c *Config) ended() error {
 	return context.Cause(c.ctx)
 }
 
+// readyPollEvery is the pause between two probes of a booted guest. A run waits
+// up to this long after the guest could have answered.
+const readyPollEvery = 100 * time.Millisecond
+
 // waitReady waits for the in-guest agent, until the run's context ends if it
 // has one.
 //
@@ -988,7 +992,7 @@ func (c *Config) waitReady() bool {
 		if c.ended() != nil || time.Now().After(deadline) {
 			return false
 		}
-		time.Sleep(300 * time.Millisecond)
+		time.Sleep(readyPollEvery)
 	}
 }
 
