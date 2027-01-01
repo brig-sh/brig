@@ -87,6 +87,10 @@ const signInProfile = "claude-code"
 // profile of the Anthropic API rather than through its own config directory.
 const anthropicConfigDir = ".config/anthropic"
 
+// pluginMarks is where pluginScript notes, in the home, which plugins the guest
+// has.
+const pluginMarks = ".brig-plugins"
+
 // signInVolumes are the volumes of claude-code in a sandbox with no credential
 // of the host. A person signs in to the program in the guest there, and that
 // sign-in may not reach host disk. So no path of the program's directory is
@@ -95,12 +99,16 @@ const anthropicConfigDir = ".config/anthropic"
 // e-mail address after a sign-in. They start empty in memory and go at a stop.
 //
 // The second place the CLI can keep a sign-in in is in the home, which is a
-// share of the host, so it is covered with memory too.
+// share of the host, so it is covered with memory too. So are the marks of the
+// plugins: they would outlive the plugins at a stop, and the next run would
+// start without them.
 func signInVolumes(volumes []profile.Volume) []profile.Volume {
 	out := slices.DeleteFunc(slices.Clone(volumes), func(v profile.Volume) bool {
 		return v.Kind == profile.VolumeHostMount
 	})
-	return append(out, profile.Volume{Kind: profile.VolumeTmpfs, Path: anthropicConfigDir})
+	return append(out,
+		profile.Volume{Kind: profile.VolumeTmpfs, Path: anthropicConfigDir},
+		profile.Volume{Kind: profile.VolumeTmpfs, Path: pluginMarks})
 }
 
 // seedStateScript copies the state file $1 to $2 for the user $3, unless the

@@ -116,7 +116,7 @@ func TestAClaudeSandboxWithoutHostCredentialsBindsNothingOfItsHome(t *testing.T)
 				t.Errorf("%s: %s is mounted from the host", when, point)
 			}
 		}
-		for _, point := range []string{"/brig/claude", "/root/.config/anthropic"} {
+		for _, point := range []string{"/brig/claude", "/root/.config/anthropic", "/root/.brig-plugins"} {
 			if g.guest.fstype[point] != "tmpfs" {
 				t.Errorf("%s: %s is on %q, want tmpfs", when, point, g.guest.fstype[point])
 			}
