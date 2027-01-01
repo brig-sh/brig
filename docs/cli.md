@@ -137,6 +137,7 @@ brig run --target <name> [--session <name>] [-f <path>] [flags] [-- args...]
   sandbox for `projectDir: none`. The line takes no ref and no project.
 - The arguments after `--` replace the target's `args`. With no `--`, the
   agent gets the target's `args`.
+  With `-d` no agent runs, so arguments after `--` are refused.
 - A word before `--` that is not one of Brig's flags is a usage error.
 - With no ref and no `--target`, `brig run` runs the Brigfile's
   `defaultTarget`. A Brigfile with no `defaultTarget` lists its targets and
@@ -1516,7 +1517,7 @@ On a run line with no ref, `--target`, `--session`, `-f`, `--approve` and
 | `--mem MB` | number | the agent's own (`4096` for most shipped agents) | guest memory |
 | `--cpus N` | number | the agent's own (`4` for most shipped agents) | guest vCPUs |
 | `--no-project` | (none) | off | mount no project this run, even one this session ran with before. On any verb but `run` and `plan`, refused by name as a usage error |
-| `-d`, `--detach` | (none) | off | start the sandbox, print its name and exit, without attaching. Only `run` acts on it. `sh`, `stop`, `rm`, `info` and `plan` accept it and ignore it |
+| `-d`, `--detach` | (none) | off | start the sandbox, print its name and exit, without attaching. No agent runs, so agent arguments after the project are refused. Only `run` acts on it. `sh`, `stop`, `rm`, `info` and `plan` accept it and ignore it |
 | `--skills` | (none) | off | copy your own `~/.claude` skills and plugins into the guest home. The host copy is never written. Same as `BRIG_SKILLS=1` |
 | `--network MODE` | `shared`, `isolated` or `offline` | the posture an existing sandbox was started with, then the profile's `network:`, then `isolated` (`shared` on `vz` or `qemu` when nothing names a posture) | the sandbox's network posture. A verb without the flag does not change the posture of a sandbox. If Brig cannot establish the posture of an existing sandbox, name one with this flag or `BRIG_NETWORK`. See [policies.md](policies.md) |
 | `--tty` | (none) | off | run the agent or the command on a guest terminal, even when Brig's stdin or stdout is not a terminal. Refused together with `--no-tty` as a usage error. `run`, `sh` and `exec` take both flags; a verb that runs no command refuses them |
