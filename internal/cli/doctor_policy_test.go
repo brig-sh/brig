@@ -32,6 +32,8 @@ func recordingCosign(t *testing.T) string {
 		t.Fatal(err)
 	}
 	t.Setenv("BRIG_COSIGN_BIN", bin)
+	// The lock on cosign's cache is kept under the home directory.
+	t.Setenv("HOME", t.TempDir())
 	t.Setenv("BRIG_VERIFY", "warn")
 	// Unset, so a developer shell that sets any of them cannot decide these
 	// tests. Unset and not empty: a per-agent variable set to "" is found

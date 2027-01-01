@@ -41,6 +41,12 @@ func TestMain(m *testing.M) {
 			panic(err)
 		}
 	}
+	// The lock on cosign's cache is under ~/.brig whatever BRIG_STATE_DIR says.
+	// Without this a case with a stand-in cosign leaves one in the home of
+	// whoever runs the tests, and waits for the cosign of their brig.
+	if err := os.Setenv("HOME", filepath.Join(gw, "home")); err != nil {
+		panic(err)
+	}
 	// Load reads which policies bind a profile from the policy directory.
 	// Without this a policy that whoever runs the tests attached to
 	// claude-code forces the network or refuses the run in cases that have

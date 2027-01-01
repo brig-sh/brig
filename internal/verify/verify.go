@@ -74,6 +74,9 @@ type Policy struct {
 	Issuer string
 	// Cosign is the binary to run.
 	Cosign string
+	// Waiting hears that a check waits for another cosign. It is not part of
+	// what counts as ours, and nil says nothing.
+	Waiting *WaitNotice
 }
 
 // DefaultPolicy matches what brig-sh/community-images publishes and
@@ -231,8 +234,9 @@ type Result struct {
 	Ours bool
 	// Detail is cosign's own output when it failed, trimmed.
 	Detail string
-	// TimedOut reports that cosign was cut off at cosignTimeout. Detail then
-	// says so in brig's words, and the outcome is the one any other error at
+	// TimedOut reports that cosign was cut off at cosignTimeout, or was not
+	// started because others held its cache for cosignLockWait. Detail then
+	// says which in brig's words, and the outcome is the one any other error at
 	// that step gets: Unresolved for the resolve, Failed for the signature
 	// check. Blob is the exception: it is Unresolved, as a Blob that could
 	// not reach Sigstore is. Callers read it to word the refusal, not to
@@ -425,7 +429,7 @@ func (p Policy) Image(ref string) Result {
 		subject,
 	)
 	if errors.Is(err, errTimedOut) {
-		return Result{Policy: p, Outcome: Failed, Image: ref, TimedOut: true, Detail: p.timeoutDetail(ref)}
+		return Result{Policy: p, Outcome: Failed, Image: ref, TimedOut: true, Detail: p.timeoutDetail(ref, err)}
 	}
 	if err != nil {
 		return Result{Policy: p, Outcome: Failed, Image: ref, Detail: firstLine(out, err)}
@@ -478,7 +482,7 @@ func (p Policy) Verify(ref, localDigest string) Result {
 	digest, err := p.resolveDigest(ref)
 	if errors.Is(err, errTimedOut) {
 		return Result{Policy: p, Outcome: Unresolved, Image: ref, Ours: ours, TimedOut: true,
-			Detail: p.timeoutDetail(ref)}
+			Detail: p.timeoutDetail(ref, err)}
 	}
 	if err != nil {
 		return Result{Policy: p, Outcome: Unresolved, Image: ref, Ours: ours, Detail: err.Error()}
@@ -493,7 +497,7 @@ func (p Policy) Verify(ref, localDigest string) Result {
 	)
 	if errors.Is(verr, errTimedOut) {
 		return Result{Policy: p, Outcome: Failed, Image: ref, Digest: digest, Ours: ours, TimedOut: true,
-			Detail: p.timeoutDetail(ref)}
+			Detail: p.timeoutDetail(ref, verr)}
 	}
 	if verr != nil {
 		return Result{Policy: p, Outcome: Failed, Image: ref, Digest: digest, Ours: ours, Detail: firstLine(out, verr)}
@@ -639,7 +643,8 @@ const cosignInstallDocs = "https://docs.sigstore.dev/cosign/system_config/instal
 // without a cosign on PATH.
 var lookPath = exec.LookPath
 
-// cosignTimeout bounds every cosign invocation. The registry is on the other
+// cosignTimeout bounds every cosign invocation, from when cosign starts: the
+// wait for another cosign before that has a limit of its own. The registry is on the other
 // end of each one, and a dial that never completes is the ordinary shape of an
 // outage; without a bound that outage would sit on the boot path for as long
 // as the network stack cares to wait. A cosign that is cut off here keeps the

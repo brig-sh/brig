@@ -1564,6 +1564,12 @@ line names the digest instead of the tag it came from.
 Every cosign call is bounded, so an outage fails in seconds and does not hang
 the boot.
 
+Brig runs one cosign at a time for each Sigstore cache, which is `TUF_ROOT` or
+`~/.sigstore/root`, because a cosign that finds its cache in use fails. The
+other starts wait for their turn, for at most 2 minutes each time. A check that
+does not get its turn is one that cosign did not answer. The lock is a file in
+`~/.brig/locks`.
+
 Pinning is for images under `ghcr.io/brig-sh/`. An image Brig did not publish
 carries no signature of ours, so Brig makes no cosign call for it. It boots
 by tag, with one line that says whose image it is.
