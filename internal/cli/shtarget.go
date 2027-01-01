@@ -65,11 +65,16 @@ func shTarget(verb string, opts options, tail []string, wantJSON bool) error {
 	}
 	if jsonRun != nil {
 		jsonRun.ref, jsonRun.sandbox = ref.String(), cfg.VMName
+		jsonRun.instance = cfg.BootedInstance
 		cfg.NoSpinner = true
 	}
 	// Before the runtime is asked about the sandbox: this runtime cannot see
 	// a sandbox another one booted. See (*Config).RuntimeRefusal.
 	if err := cfg.RuntimeRefusal(); err != nil {
+		return err
+	}
+	cfg.Instance = opts.instance
+	if err := checkInstance(verb, cfg); err != nil {
 		return err
 	}
 	if err := wrap.PausedRefusal(cfg.Runtime, cfg.VMName); err != nil {
@@ -83,6 +88,7 @@ func shTarget(verb string, opts options, tail []string, wantJSON bool) error {
 		return notFoundf("%s is not running, and `brig %s --target` does not start it: a run of a target "+
 			"boots only what you approve. `%s` starts it", ref, verb, ref.command("run"))
 	}
+	cfg.NoteInstance()
 	// As `brig sh <ref>` does: a change the guest made to the project's .git
 	// is named before the reader follows with git on the host.
 	wrap.CheckSandboxGit(cfg.VMName, verbosity)

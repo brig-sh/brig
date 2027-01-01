@@ -43,6 +43,7 @@ func TestOfClassifiesEachErrorClass(t *testing.T) {
 		{"a hull run path that cannot enforce a property", hullCapabilityRefusal(runtime.CannotEnforce), 7},
 		{"a hull run path whose answer is unknown", hullCapabilityRefusal(runtime.Unknown), 7},
 		{"a target run with no approval", &wrap.ApprovalRequiredError{Err: errors.New("approve it")}, Approval},
+		{"an instance of a sandbox that is gone", &wrap.NoSandboxError{Err: errors.New("gone")}, NotFound},
 		{"a session that is not as required", &wrap.PreconditionError{Err: errors.New("it exists")}, Condition},
 		{"a wrapped approval refusal keeps its class",
 			wrapped(&wrap.ApprovalRequiredError{Err: errors.New("approve it")}), Approval},

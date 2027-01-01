@@ -119,6 +119,12 @@ type Config struct {
 	// removing this sandbox. Zero waits until it is done: a person can end
 	// the wait, and a program that cannot sets this. See sandboxlock.go.
 	LockWait time.Duration
+	// Instance, when set, is the boot of the sandbox the command is for. A
+	// stop, a removal or an exec of any other is refused, and so is a boot.
+	// See instance.go.
+	Instance string
+	// instance is the boot this command made or found. See BootedInstance.
+	instance string
 	// lockHeld is set while this command holds the sandbox lock.
 	lockHeld bool
 	// claim is the lock of a run that requires a new session, until

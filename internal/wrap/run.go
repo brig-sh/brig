@@ -245,6 +245,11 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		return err
 	}
 	defer lock.unlock()
+	// Before anything is written: a line that names an instance uses that boot
+	// while it runs, or does nothing.
+	if err := c.instanceUp(); err != nil {
+		return err
+	}
 	// Before anything is prepared or booted: a name that sanitises onto a
 	// sandbox another name already owns is refused here rather than dropped
 	// into that sandbox's home directory. See slugclaim.go.
@@ -325,6 +330,9 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// run that might have been fine; proceeding costs the state of one that was.
 	running, err := c.Runtime.Running(c.VMName)
 	if err == nil && !running {
+		if err := c.notStarted("the sandbox is not running"); err != nil {
+			return err
+		}
 		// This run boots, unless another did while it waited.
 		waited, lockErr := lock.exclusive()
 		if lockErr != nil {
@@ -346,6 +354,7 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		}
 		// The boot the checks below are about.
 		checked := recordedBoot(c.VMName)
+		c.NoteInstance()
 		if c.netRecovery == networkAbsent {
 			return fmt.Errorf("sandbox %s appeared after its network was inspected; run the command again "+
 				"to recover its posture before reusing it", c.VMName)
@@ -403,6 +412,7 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		if c.asksSize() {
 			resize = c.sizeChange(bootedSize())
 		}
+		restart := ""
 		switch stale := c.projectShareStale(); {
 		case c.postureChanged() || c.networkStale():
 			if c.netRecovery == networkRecovered && !c.netExplicit {
@@ -414,14 +424,14 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			// were fixed when it booted, so a policy attached since is not in
 			// force on this sandbox -- and returning here would print a POLICY
 			// row for rules nothing is applying.
-			c.warnf("%s", c.networkRestart())
+			restart = c.networkRestart()
 		case resize != "":
 			// The size is fixed at boot too: no runtime brig drives resizes a
 			// live guest. Before the readiness wait, since a guest that is
 			// about to be replaced need not be waited for.
-			c.warnf("%s", notice.New(resize).
+			restart = notice.New(resize).
 				Note("a sandbox's size is fixed when it boots, so brig restarts it").
-				Note("%s", disconnects))
+				Note("%s", disconnects).String()
 		case !ready():
 			// A wait that ended with the run's context says nothing of the
 			// guest, so it is no reason to restart it.
@@ -431,16 +441,16 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			// A guest that cannot be reached has said nothing about its mount.
 			// Its log goes with the restart, so it is read here.
 			c.warnGuestLog()
-			c.warnf("%s", notice.New("the running sandbox is not answering").
+			restart = notice.New("the running sandbox is not answering").
 				Note("its guest may have failed while booting").
-				Note("brig restarts it, and %s", disconnects))
+				Note("brig restarts it, and %s", disconnects).String()
 		case stale != "":
 			// Ahead of the answer of the marker read: this restart is owed
 			// whatever the guest says about its home, so a read that fails
 			// cannot refuse it.
-			c.warnf("%s", notice.New(stale).
+			restart = notice.New(stale).
 				Note("a share cannot be attached to a live sandbox, so brig restarts it").
-				Note("%s", disconnects))
+				Note("%s", disconnects).String()
 		case ask() == mountUnknown:
 			// Other sessions may be using this sandbox, and a restart
 			// disconnects them. A guest that did not answer has said nothing
@@ -449,9 +459,9 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 				"does not restart it under the sessions using it; run the command again, or "+
 				"`brig stop` the sandbox so the next run boots it", c.VMName, c.Workspace)
 		case mount == mountStale:
-			c.warnf("%s", notice.New("the running sandbox is not mounting "+c.Workspace+": its share went stale").
+			restart = notice.New("the running sandbox is not mounting "+c.Workspace+": its share went stale").
 				Note("the directory was renamed or replaced, or the workspace changed").
-				Note("brig restarts it, and %s", disconnects))
+				Note("brig restarts it, and %s", disconnects).String()
 		default:
 			if err := c.lateRelaxationRefusal(); err != nil {
 				return err
@@ -527,6 +537,11 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			}
 			return c.deliverSecretFiles()
 		}
+		why, _, _ := strings.Cut(restart, "\n")
+		if err := c.notStarted("the sandbox needs a restart (" + why + ")"); err != nil {
+			return err
+		}
+		c.warnf("%s", restart)
 		// Nor is a sandbox taken down for a boot that the run told to end will
 		// not make.
 		if err := c.ended(); err != nil {
@@ -577,6 +592,11 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	if err := c.holdNoHostCredentials(); err != nil {
 		return err
 	}
+	// Ahead of the stop, so a run that cannot do it leaves the sandbox as it is.
+	if err := c.dropInstance(); err != nil {
+		return err
+	}
+	c.instance = ""
 	if running {
 		_ = c.Runtime.Stop(c.VMName)
 		_ = c.Runtime.Remove(c.VMName)
@@ -1342,6 +1362,19 @@ func (c *Config) Stop() error {
 	if err := c.runtimeRefusal(); err != nil {
 		return err
 	}
+	// A stop takes no lock, so that nothing holds up the end of a sandbox that
+	// may be hostile. One that names an instance has a condition to check, and
+	// no run may boot the sandbox again between the check and the stop.
+	if c.Instance != "" {
+		lock, err := c.lockSandbox(true, nil)
+		if err != nil {
+			return fmt.Errorf("the sandbox was not stopped: %w", err)
+		}
+		defer lock.unlock()
+		if err := c.instanceRefusal(); err != nil {
+			return fmt.Errorf("the sandbox was not stopped: %w", err)
+		}
+	}
 	// First, so a sandbox that will not stop holds no token that still works.
 	c.forgetRoutes()
 	err := c.Runtime.Stop(c.VMName)
@@ -1711,6 +1744,11 @@ func (c *Config) Exec(set creds.Set, argv []string, tty bool) error {
 	if err := c.execEnvCollision(set); err != nil {
 		return err
 	}
+	// The last look before the runtime takes the command. It finds the sandbox
+	// by name, so a replacement after this one is not caught.
+	if err := c.CheckInstance(); err != nil {
+		return err
+	}
 	return c.Runtime.Replace(c.execSpec(set, argv, tty))
 }
 
@@ -1724,6 +1762,10 @@ func (c *Config) ExecAttached(set creds.Set, argv []string, tty bool) (int, erro
 		return 0, err
 	}
 	if err := c.execEnvCollision(set); err != nil {
+		return 0, err
+	}
+	// As in Exec.
+	if err := c.CheckInstance(); err != nil {
 		return 0, err
 	}
 	return c.Runtime.Attach(c.execSpec(set, argv, tty))

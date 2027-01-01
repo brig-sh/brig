@@ -47,6 +47,9 @@ type BootRecord struct {
 	// in a record written before a boot, which holds no more than Home and
 	// NoHostCredentials.
 	BootedAt time.Time `json:"bootedAt"`
+	// Instance is the random ID of this boot, and "" in a record an older
+	// release wrote. See instance.go.
+	Instance string `json:"instance,omitempty"`
 	// Home is the guest home of the boot. It is recorded before the boot too,
 	// while the session index says nothing yet: a host agent goes by it to leave
 	// a person's sandbox alone while it boots. Empty in a record of an older
@@ -228,6 +231,7 @@ func (c *Config) recordBootHome() (undo func()) {
 // record. The record is returned all the same, because the boot happened.
 func (c *Config) recordBoot() BootRecord {
 	rec := c.bootRecord(time.Now())
+	rec.Instance = newInstance()
 	err := updateBoots(func(all map[string]BootRecord) bool {
 		all[c.VMName] = rec
 		return true
@@ -235,7 +239,10 @@ func (c *Config) recordBoot() BootRecord {
 	if err != nil {
 		c.warnf("could not record what %s was booted with: %v", c.VMName, err)
 		c.endUnrecorded()
+		// No later command could find it, so it is not one to hand out.
+		rec.Instance = ""
 	}
+	c.instance = rec.Instance
 	return rec
 }
 

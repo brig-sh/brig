@@ -212,6 +212,56 @@ for your approval, and it holds the session while it waits for your answer.
 The limits of [Two commands on one session](#two-commands-on-one-session) hold
 here too.
 
+## Act on one boot of a sandbox
+
+A ref names whatever sandbox the session has now. Another command can remove
+the session and start it again, and the ref then names a new sandbox. To act
+only on the sandbox that you started, name its instance:
+
+```bash
+id=$(brig --json run -d claude@build-42 ~/code/demo | jq -r .data.instance)
+brig sh --instance "$id" claude@build-42 make test
+brig rm --instance "$id" claude@build-42
+```
+
+Each boot has an instance ID of its own, which is random. A sandbox that you
+stop and start again has a new one, and so has a sandbox that Brig restarts.
+`brig --json run`, `brig --json sh` and `brig --json ls` print it, `ls` as
+`boot.instance`.
+
+| Command | With `--instance` |
+| --- | --- |
+| `brig sh` | runs the command only in that boot. It starts and restarts nothing |
+| `brig stop` | stops only that boot |
+| `brig rm` | removes only that boot, with the guest home as `brig rm` does. That boot can be stopped |
+
+| Exit | When |
+| --- | --- |
+| `9` | the sandbox is another boot. For `brig sh`, also when it is not running or needs a restart. Also when Brig has no record of the boot, as when an older release made it |
+| `3` | the sandbox is not there |
+| `2` | the ID is empty or is not an instance ID, so a variable that is not set never removes a sandbox |
+
+Brig clears the ID of the old boot before it starts the sandbox again. When it
+cannot write that record, as on a full disk, it does not start the sandbox.
+
+`brig sh` also exits with the status of the command it ran, so a `9` or a `3`
+can be the command's own. Under `--json`, `data.stage` is `brig` when Brig
+refused and `agent` when the command ran.
+
+A refused command changes nothing. It revokes no session token either.
+
+With `--instance`, `stop` and `rm` wait for a command that is starting or
+removing the sandbox, since they cannot tell before then which boot it is. To
+end a sandbox at once, leave the flag out.
+
+`--instance` keeps commands of yours apart. It does not protect a sandbox from
+a program that runs as you, and these cases get past it:
+
+- `brig sh` checks, and then the runtime finds the sandbox by name. A sandbox
+  replaced between the two gets the command.
+- Brig does not see a sandbox that was replaced with `hull` itself.
+- The limits of [Two commands on one session](#two-commands-on-one-session).
+
 ## Sessions of a Brigfile target
 
 A target of a [Brigfile](brigfile.md) has sessions of its own.

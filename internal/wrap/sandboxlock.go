@@ -115,6 +115,11 @@ func (l *sandboxLock) exclusive() (waited bool, err error) {
 
 func (c *Config) waitSandboxLock(shared bool, busy func()) (func(), error) {
 	unlocked := func(err error) (func(), error) {
+		// What a line that names an instance asks for holds only under the
+		// lock.
+		if c.Instance != "" {
+			return nil, fmt.Errorf("--instance needs a lock on the sandbox %s: %w", c.VMName, err)
+		}
 		c.warnf("could not lock the sandbox %s, so another brig command on it is not held back: %v", c.VMName, err)
 		return func() {}, nil
 	}
@@ -170,11 +175,23 @@ func (c *Config) waitSandboxLock(shared bool, busy func()) (func(), error) {
 // sandbox is stopped before the wait, so a removal ends the sandbox no later
 // than a stop would. What the runtime says about that stop is dropped: the
 // removal stops it again once it has the lock.
+//
+// A removal that names an instance only waits: until it has the lock it does
+// not know whether the sandbox is the one it may stop.
 func (c *Config) LockForRemoval() (func(), error) {
-	l, err := c.lockSandbox(false, func() {
+	busy := func() {
 		c.forgetRoutes()
 		_ = c.Runtime.Stop(c.VMName)
-	})
+	}
+	if c.Instance != "" {
+		busy = nil
+	}
+	l, err := c.lockSandbox(false, busy)
+	if err == nil {
+		if err = c.instanceRefusal(); err != nil {
+			l.unlock()
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("the sandbox was not removed: %w", err)
 	}
