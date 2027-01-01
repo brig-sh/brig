@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // nodeWidePrefix is where the bundle's install.sh unpacks as root. A var for
@@ -91,6 +92,18 @@ func InBundleTree(bin string) bool {
 		bin = resolved
 	}
 	info, err := os.Stat(filepath.Join(filepath.Dir(filepath.Dir(bin)), "etc", "brig-env.sh"))
+	return err == nil && info.Mode().IsRegular()
+}
+
+// IsBundleGuest says whether dir is the share/guest of a runtime bundle's tree,
+// which is where that tree's brig-env.sh points BRIG_BOOT_ASSETS. Any other
+// directory in that variable is one somebody named.
+func IsBundleGuest(dir string) bool {
+	prefix, ok := strings.CutSuffix(filepath.Clean(dir), filepath.FromSlash("/share/guest"))
+	if !ok {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(prefix, "etc", "brig-env.sh"))
 	return err == nil && info.Mode().IsRegular()
 }
 

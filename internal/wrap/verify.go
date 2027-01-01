@@ -864,6 +864,9 @@ const linuxBundleOld = "the Linux runtime bundle's launcher sets BRIG_BOOT_ASSET
 // -- no cosign, no signature files beside it, no answer from Sigstore, a
 // cosign that could not open its own cache -- is "cannot check" only for files
 // that match it. That is said under warn, and a refusal under require.
+//
+// The files and the record are read and compared on every start. Only the
+// answer about the signature may be a remembered one; see recordSignature.
 func (c *Config) checkBundleRecord(assets runtime.BootAssets) error {
 	dir := c.bundleRecord
 	if assets.Kernel == "" || assets.Initrd == "" {
@@ -915,10 +918,10 @@ func (c *Config) checkBundleRecord(assets runtime.BootAssets) error {
 		policy = verify.RuntimeBundlePolicy()
 	}
 	policy.Cosign = c.VerifyPolicy.Cosign
-	policy.Waiting = c.waitNotice()
 	end := c.phase("verifying the signed record of " + rec.Release)
-	res := policy.Blob(rec.Checksums, rec.Signature, rec.Cert)
+	check, remembered := c.recordSignature(policy, rec)
 	end()
+	res := check.res
 	switch res.Outcome {
 	case verify.Verified:
 	case verify.NoTooling:
@@ -933,6 +936,10 @@ func (c *Config) checkBundleRecord(assets runtime.BootAssets) error {
 		}
 		return c.bundleRecordDiffers(dir,
 			fmt.Sprintf("the signature on the release's checksums.txt did not verify (%s); %s", res.Detail, fork))
+	}
+	if remembered {
+		c.progressf("boot assets: the signature on %s was verified by this process %s ago", rec.Release,
+			bootCheckNow().Sub(check.at).Round(time.Second))
 	}
 	c.verified = append(c.verified, "boot assets")
 	whose := "the runtime bundle's signed record"

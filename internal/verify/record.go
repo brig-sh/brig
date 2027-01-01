@@ -51,6 +51,21 @@ type BundleRecord struct {
 	// Checksums, Signature and Cert are the paths of the release's
 	// checksums.txt and its signature files, for Blob.
 	Checksums, Signature, Cert string
+	// Signed are the digests of those three files as ReadBundleRecord read
+	// them.
+	Signed SignedFiles
+}
+
+// SignedFiles are the digests of a release's checksums.txt, its signature and
+// its certificate: all that a check of the signature reads from the record. A
+// file that could not be hashed has "".
+type SignedFiles struct {
+	Checksums, Signature, Cert string
+}
+
+// Known reports whether all three files were hashed.
+func (f SignedFiles) Known() bool {
+	return f.Checksums != "" && f.Signature != "" && f.Cert != ""
 }
 
 // UnlistedRecordError is a RecordFile that the release's checksums.txt beside
@@ -155,9 +170,20 @@ func ReadBundleRecord(dir string) (*BundleRecord, error) {
 	if rec.Release == "" {
 		return nil, &UnlistedRecordError{Dir: dir, Digest: digest}
 	}
-	for _, path := range []string{rec.Signature, rec.Cert} {
-		if _, err := os.Stat(path); err != nil {
+	rec.Signed.Checksums = sha256Digest(listRaw)
+	for _, f := range []struct {
+		path   string
+		digest *string
+	}{{rec.Signature, &rec.Signed.Signature}, {rec.Cert, &rec.Signed.Cert}} {
+		info, err := os.Stat(f.path)
+		if err != nil {
 			return nil, fmt.Errorf("the release's signature files are not beside %s: %w", RecordFile, err)
+		}
+		// One that cannot be read is no error here. cosign says so when it
+		// checks the signature, and that is a refusal. Only a regular file,
+		// because a pipe would hold the run, and cosign is cut off on one.
+		if info.Mode().IsRegular() {
+			*f.digest, _ = FileDigest(f.path)
 		}
 	}
 	return rec, nil
