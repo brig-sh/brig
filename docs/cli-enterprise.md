@@ -1532,7 +1532,7 @@ not confirmed names the reason in `failure`:
 | `wrong_generation` | both | A start whose generation is not the last one plus one, or that comes while a program runs. An end whose generation is not the last one. |
 | `start_conflict` | start | The start id was used with other args, or the boot has another session. |
 | `workspace_not_ready` | start | The start names a commit. Only `empty` is served. |
-| `auth_not_isolated` | start | The start asks for `native` auth, and a condition of [a native sign-in](#a-native-sign-in) does not hold. The detail says which. |
+| `auth_not_isolated` | start | The start asks for `native` auth, and a condition of [a native sign-in](#a-native-sign-in) does not hold, or it asks for `none` after a `native` start in the same boot. The detail says which. |
 | `start_failed` | start | The host cannot show that the program started. The sandbox does not run, is paused, or is no longer the boot of the command. Or its stop time or the command's `not_after` has passed, the runtime's client could not be started, or the supervisor died first. |
 | `wrong_session` | end | The boot has no such session. |
 | `end_unconfirmed` | end | The host cannot show that the program ended. |
@@ -1641,7 +1641,9 @@ input, and the browser can attach again.
 #### A native sign-in
 
 With `auth` set to `none`, a program starts with no sign-in, and nobody is told
-whether a person makes one. With `native`, the start is for a person who signs in
+whether a person makes one. After a `native` start, the host refuses a `none`
+start in the same boot as `auth_not_isolated`, because the sign-in stays in guest
+memory until the sandbox stops. With `native`, the start is for a person who signs in
 to Claude Code themself, in the terminal, and the host first makes sure that the
 sign-in stays in guest memory. It runs when all of this holds, and is refused as
 `auth_not_isolated` otherwise, with a fixed text for the condition that failed:

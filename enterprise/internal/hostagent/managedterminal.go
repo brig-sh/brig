@@ -193,6 +193,11 @@ func (m *managedCommander) startProgram(ctx context.Context, cmd hoststmt.Manage
 		}
 		return (&terminalRefusal{failureWrongGeneration, detail}).answer(record), true
 	}
+	// The sign-in of an earlier start is in the guest until its boot ends. Every
+	// start after a native one is held to be native too, so the last one tells.
+	if t.last().native() && !want.native() {
+		return (&terminalRefusal{failureAuthNotIsolated, nativeEarlier}).answer(record), true
+	}
 	if a.Workspace != hoststmt.ManagedWorkspaceEmpty {
 		return (&terminalRefusal{failureWorkspaceNotReady, "no workspace was prepared, and this version of brig prepares none; nothing was started"}).answer(record), true
 	}
