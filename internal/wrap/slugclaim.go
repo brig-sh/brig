@@ -5,6 +5,7 @@ import (
 	"os"
 
 	"github.com/brig-sh/brig/internal/notice"
+	"github.com/brig-sh/brig/internal/runtime"
 )
 
 // The session-claim index: which session name owns each sandbox.
@@ -31,7 +32,8 @@ import (
 // sandbox and the workspace both include the profile. It is also the key rm and
 // reset already have in hand, so releasing a claim sits beside ForgetSandbox
 // on both paths. Same file conventions as the session index (see index.go):
-// atomic write, an unusable file treated as empty, and a bookkeeping failure
+// atomic write, a change made under the lock beside the file (see
+// updateEntries), an unusable file treated as empty, and a bookkeeping failure
 // never fatal to a command that would otherwise work.
 //
 // A file of its own, and not the session index: this is the one question that
@@ -70,6 +72,12 @@ const slugClaimIndexName = "slug-claims.json"
 // rememberSession, which is the write that would otherwise replace the file
 // the old claims are still in -- see the read in claimSlug, which is where
 // that ordering is arranged.
+//
+// Both files are locked while it runs, slug-claims.json first, and both are
+// looked at again once they are. Two first commands after an upgrade get here
+// at once, and the slower one would delete the session the faster one has
+// recorded by then, or replace its claim with the old ones. Nothing takes the
+// two locks in the other order: see updateEntries.
 func migrateSlugClaims() {
 	path, err := indexPath(slugClaimIndexName)
 	if err != nil {
@@ -81,6 +89,25 @@ func migrateSlugClaims() {
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		return
 	}
+	// Without a lock first: nearly every host has nothing to migrate.
+	if len(readIndex[string](sessionIndexName)) == 0 {
+		return
+	}
+	old, err := indexPath(sessionIndexName)
+	if err != nil {
+		return
+	}
+	beforeStoreLock()
+	for _, p := range []string{path, old} {
+		unlock, err := runtime.LockBeside(p)
+		if err != nil {
+			return
+		}
+		defer unlock()
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		return
+	}
 	claims := readIndex[string](sessionIndexName)
 	if len(claims) == 0 {
 		return
@@ -89,10 +116,6 @@ func migrateSlugClaims() {
 		// Dropped like the rest of the bookkeeping: the claims stay where they
 		// are and the next command tries again. Nothing has been deleted yet,
 		// which is why the write comes first.
-		return
-	}
-	old, err := indexPath(sessionIndexName)
-	if err != nil {
 		return
 	}
 	_ = os.Remove(old)
@@ -129,19 +152,26 @@ func (c *Config) claimSlug() error {
 		return nil
 	}
 	owner, taken := index[c.VMName]
+	if !taken {
+		// Looked up again under the lock: another name that lands on this
+		// sandbox can have claimed it since the read above.
+		err := updateEntries(slugClaimIndexName, c.warnf, func(index map[string]string) bool {
+			if owner, taken = index[c.VMName]; taken {
+				return false
+			}
+			index[c.VMName] = c.RawName
+			return true
+		})
+		if err != nil {
+			c.warnf("%s", notice.Newf("could not record %s as the owner of %s: %v", c.RawName, c.VMName, err).
+				Note("a later run whose name lands on the same sandbox is not refused"))
+		}
+	}
 	if taken && owner != c.RawName {
 		return fmt.Errorf("session %q becomes %q, the sandbox session %q already "+
 			"uses (%s). Sharing it would put both agents in one home directory with "+
 			"whichever credentials arrived last, so run one under a different label, as <agent>@<label>",
 			c.RawName, c.Slug, owner, c.VMName)
-	}
-	if owner == c.RawName {
-		return nil
-	}
-	index[c.VMName] = c.RawName
-	if err := writeIndex(slugClaimIndexName, index); err != nil {
-		c.warnf("%s", notice.Newf("could not record %s as the owner of %s: %v", c.RawName, c.VMName, err).
-			Note("a later run whose name lands on the same sandbox is not refused"))
 	}
 	return nil
 }
@@ -151,10 +181,12 @@ func (c *Config) claimSlug() error {
 // ForgetSandbox's: a removal that worked must not report a failure because a
 // bookkeeping file could not be rewritten.
 func ForgetSlugClaim(vmName string) {
-	index := readSlugClaimIndex()
-	if _, ok := index[vmName]; !ok {
+	if _, ok := readSlugClaimIndex()[vmName]; !ok {
 		return
 	}
-	delete(index, vmName)
-	_ = writeIndex(slugClaimIndexName, index)
+	_ = updateEntries(slugClaimIndexName, warnStderr, func(index map[string]string) bool {
+		_, ok := index[vmName]
+		delete(index, vmName)
+		return ok
+	})
 }
