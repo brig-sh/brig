@@ -637,3 +637,26 @@ func (x *linkEnv) watching(t *testing.T) func() string {
 	}()
 	return func() string { mu.Lock(); defer mu.Unlock(); return string(all) }
 }
+
+// beside types text into the program at its supervisor, beside the agent.
+func (x *linkEnv) beside(t *testing.T, text string) {
+	t.Helper()
+	c, err := termsup.Dial(x.terms.path(testBootID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	if err := c.Send(termsup.Input{Data: []byte(text)}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// detach ends the attachment as the relay does when its browser is gone, and
+// returns once the agent knows.
+func (b *browser) detach() {
+	b.t.Helper()
+	b.conn.text(map[string]any{"type": "detach", "attachment": b.id})
+	if !waitFor(b.t, func() bool { return b.x.logged("terminal attachment " + b.id + " of " + managedSandbox + " is over") }) {
+		b.t.Fatalf("attachment %s is not over\n%s", b.id, b.x.out)
+	}
+}

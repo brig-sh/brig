@@ -539,6 +539,66 @@ func TestTerminalLinkLosesItsConnectionDuringOutput(t *testing.T) {
 	}
 }
 
+// A question in the output is answered once. A writer that comes back to a place
+// before one that has its answer gets the screen in place of it, as its terminal
+// would answer again, as if the person typed it. A reader, whose terminal
+// answers nothing, and a writer that is past it get the output.
+func TestTerminalLinkAsksNoWriterAnOldQuestion(t *testing.T) {
+	for _, name := range []string{"the model answered", "the model of an earlier agent answered", "another writer answered"} {
+		t.Run(name, func(t *testing.T) {
+			x := newLinkEnv(t)
+			conn, stop := x.up(t)
+			output := x.watching(t)
+			a := x.browser(t, conn, 1, writes, 1).attach().resume(0, 0)
+			a.sees("ready")
+			left := a.next
+			if name == "another writer answered" {
+				a.typed(1, "ask\n")
+				a.sees(cursorQuestion)
+				a.acked(a.typed(1, "after\n"))
+				a.detach()
+			} else {
+				a.detach()
+				x.beside(t, "ask\n")
+				if !waitFor(t, func() bool { return strings.Contains(output(), "got answered") }) {
+					t.Fatalf("the model did not answer: %q", output())
+				}
+			}
+			if name == "the model of an earlier agent answered" {
+				stop()
+				x.runAgent(t)
+				conn = x.relay.conn(t, 2)
+			}
+			b := x.browser(t, conn, 2, writes, 2).attach().resume(1, left)
+			b.sees("[screen")
+			if gap := b.seen[0]; gap.Type != termwire.TypeGap || gap.Position != left || b.place(termwire.TypeSnapshot) != 1 {
+				t.Errorf("the writer got %+v first, want a gap from %d and a snapshot", gap, left)
+			}
+			b.acked(b.typed(1, "on\n"))
+			b.sees("got on")
+			if slices.ContainsFunc(b.seen, func(f seenFrame) bool {
+				o, ok := f.payload.(termwire.Output)
+				return ok && bytes.Contains(o.Data, []byte(cursorQuestion))
+			}) {
+				t.Error("the writer was sent a question that had its answer")
+			}
+
+			r := x.browser(t, conn, 3, reads, 0).attach().resume(1, left)
+			r.sees("got on")
+			if r.place(termwire.TypeSnapshot) >= 0 || !bytes.Contains(r.text, []byte(cursorQuestion)) {
+				t.Errorf("the reader got %+v first and %q, want the output from %d on", r.seen[0], r.text, left)
+			}
+			b.detach()
+			c := x.browser(t, conn, 4, writes, 3).attach().resume(1, b.next)
+			c.acked(c.typed(1, "last\n"))
+			c.sees("got last")
+			if c.place(termwire.TypeSnapshot) >= 0 {
+				t.Errorf("a writer past every question got %+v first, want the output", c.seen[0])
+			}
+		})
+	}
+}
+
 // flood writes without end.
 const flood = `echo ready; exec yes 0123456789012345678901234567890123456789012345678901234567890123456789`
 
