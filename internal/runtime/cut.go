@@ -280,9 +280,9 @@ func (h *hull) requireNetworkCut(ctx context.Context) error {
 	if deadline, ok := ctx.Deadline(); ok {
 		wait = min(wait, time.Until(deadline))
 	}
-	report, asked := hullReportWithin(h.bin, wait)
+	report, asked := hullReportWith(h.bin, wait, reportsCut)
 	switch {
-	case asked && report.Gateway != nil && report.Gateway.Cut:
+	case asked && reportsCut(report):
 		return nil
 	case ctx.Err() != nil:
 		return ctx.Err()

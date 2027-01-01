@@ -777,6 +777,40 @@ func TestAGatewayThatCannotBeStoppedKeepsItsNetwork(t *testing.T) {
 	}
 }
 
+// Negative: the same when the Remove before the boot gave the /30 back, and the
+// boot was assigned one again.
+func TestAGatewayThatOutlivedARemoveKeepsTheNetworkOfTheBoot(t *testing.T) {
+	r := newCutRig(t)
+	listenAt(r.t, r.sock)
+	err := r.boot("isolated")
+	if err == nil || !strings.Contains(err.Error(), "could not be stopped") || r.ran() != "" {
+		t.Fatalf("boot = %v, ran %q; want a gateway that could not be stopped", err, r.ran())
+	}
+	if _, ok := lookupSandboxNet(cutName); !ok {
+		t.Error("the network of a gateway still up was given back")
+	}
+}
+
+// A gateway that is only slow does not come up later on a /30 given back.
+func TestAGatewayThatIsTooSlowDoesNotComeUpLater(t *testing.T) {
+	r := newCutRig(t)
+	old := gatewayReadyTimeout
+	gatewayReadyTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { gatewayReadyTimeout = old })
+	t.Setenv("BRIG_TEST_CUT_GATEWAY_DELAY", "2s")
+	if err := r.boot("isolated"); err == nil || !strings.Contains(err.Error(), "did not come up") {
+		t.Fatalf("boot = %v, want a gateway that did not come up", err)
+	}
+	if index, ok := lookupSandboxNet(cutName); ok {
+		t.Errorf("network %d is still held", index)
+	}
+	for end := time.Now().Add(3 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		if gatewayReachable(r.sock) {
+			t.Fatal("the gateway came up after the boot had failed")
+		}
+	}
+}
+
 // Negative: a gateway of the sandbox's own says nothing of a guest that may be
 // on the shared network.
 func TestASharedAddressOutweighsALiveGatewayOfItsOwn(t *testing.T) {

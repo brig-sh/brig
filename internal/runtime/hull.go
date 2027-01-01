@@ -840,6 +840,13 @@ func (h *hull) releaseUnbooted(name string) {
 	releaseSandboxNet(name)
 }
 
+// ownGatewayAnswers reports whether a gateway of the sandbox's own is up. A
+// socket path that cannot be made counts as one that is.
+func ownGatewayAnswers(name string) bool {
+	sock, err := isolatedSocket(name)
+	return err != nil || gatewayReachable(sock)
+}
+
 // joinGateway picks the gateway a networked sandbox joins on net, starting it
 // if nothing serves it yet, and returns its control socket and the address the
 // guest takes on it. isolated says the gateway is this sandbox's own. release
@@ -870,8 +877,11 @@ func (h *hull) joinGateway(name, net string, policy Egress, cut bool) (sock, cid
 		if err != nil {
 			// A /30 this boot assigned goes back, since no guest will join a
 			// gateway on it. One held before stays: an old gateway that could not
-			// be stopped may still serve it.
-			if !held {
+			// be stopped may still serve it. So does one whose gateway still
+			// answers: the Remove before a boot gives the /30 back whether or not
+			// it could stop the gateway, and this boot may have been assigned the
+			// same one.
+			if !held && !ownGatewayAnswers(name) {
 				releaseSandboxNet(name)
 			}
 			return "", "", false, nil, err

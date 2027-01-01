@@ -59,10 +59,12 @@ import (
 //
 // vz needs none of this: it gets NAT from vmnet directly.
 
+// gatewayReadyTimeout bounds the wait for a gateway we just started. It is a
+// local process opening two unix sockets, so this is generous. A variable so a
+// test can shorten it.
+var gatewayReadyTimeout = 10 * time.Second
+
 const (
-	// gatewayReadyTimeout bounds the wait for a gateway we just started. It
-	// is a local process opening two unix sockets, so this is generous.
-	gatewayReadyTimeout = 10 * time.Second
 	gatewayPollInterval = 100 * time.Millisecond
 
 	// gatewayStopTimeout bounds the wait for one to go away. Nothing is
@@ -659,9 +661,13 @@ func startGateway(bin, sock, subnet, gatewayIP string, policy Egress, spec strin
 	// success from where we stand. What matters is whether a gateway is
 	// reachable when the wait is over, so that is the only thing checked.
 	pid := 0
+	exited := make(chan struct{})
 	if err := cmd.Start(); err == nil {
 		pid = cmd.Process.Pid
-		go func() { _ = cmd.Wait() }()
+		go func() {
+			defer close(exited)
+			_ = cmd.Wait()
+		}()
 	}
 
 	deadline := time.Now().Add(gatewayReadyTimeout)
@@ -677,6 +683,16 @@ func startGateway(bin, sock, subnet, gatewayIP string, policy Egress, spec strin
 			return sock, nil
 		}
 		time.Sleep(gatewayPollInterval)
+	}
+	// One of a sandbox's own that is only slow would come up later, on a /30
+	// its caller gives back. Nothing else waits for it. The shared gateway is
+	// left: the next boot joins it.
+	if spec != "" && pid != 0 {
+		_ = cmd.Process.Kill()
+		select {
+		case <-exited:
+		case <-time.After(gatewayStopTimeout):
+		}
 	}
 	return "", fmt.Errorf("the network gateway did not come up at %s within %s; see %s",
 		sock, gatewayReadyTimeout, logPath)
