@@ -340,6 +340,17 @@ func TestEachConditionOfANativeStart(t *testing.T) {
 		{"a helper in the settings of the workspace", nativeOtherSignIn, file("/brig/workspace/.claude/settings.json", `{"apiKeyHelper": "./key"}`)},
 		{"another endpoint in the local settings of the workspace", nativeOtherSignIn,
 			file("/brig/workspace/.claude/settings.local.json", `{"env": {"ANTHROPIC_BASE_URL": "https://example.com"}}`)},
+		{"an escape in the name of a helper", nativeOtherSignIn,
+			file("/brig/workspace/.claude/settings.json", `{"apiKey\u0048elper": "./key"}`)},
+		{"an escape in the name of an endpoint", nativeOtherSignIn,
+			file("/brig/workspace/.claude/settings.local.json", `{"env": {"ANTHROPIC\u005FBASE_URL": "https://example.com"}}`)},
+		{"settings in UTF-16", nativeOtherSignIn,
+			file("/brig/workspace/.claude/settings.json", "\ufeff"+strings.Join(strings.Split(`{"apiKeyHelper": "./key"}`, ""), "\x00")+"\x00")},
+		{"settings that cannot be read", nativeOtherSignIn, func(t *testing.T) {
+			if err := os.MkdirAll(x.guest.path("/brig/workspace/.claude/settings.json"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
 		{"a link for the settings", nativeOtherSignIn, func(t *testing.T) {
 			if err := os.Symlink("/nowhere", x.guest.path("/brig/claude/settings.json")); err != nil {
 				t.Fatal(err)
@@ -377,6 +388,8 @@ func TestEachConditionOfANativeStart(t *testing.T) {
 			x.guest.write(t, "/etc/claude-code/managed-settings.json", string(managedSettings))
 		})
 	}
+	// Most repositories have settings that are none of these.
+	x.guest.write(t, guestWorkspace+"/.claude/settings.json", `{"statusLine": "\ud83d\ude80 a\tb", "permissions": {"allow": ["Bash(make:*)"]}}`)
 	checkConfirmed(t, "with every condition held", answerTo(t, m, log, x.nativeStart("s1", 1, 1)), 1)
 }
 
