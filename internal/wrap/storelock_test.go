@@ -31,7 +31,7 @@ type lockedStore struct {
 	damaged string
 }
 
-// lockedStores are the session index and the git watch index. dir is the
+// lockedStores are the session index, the git watch index and the slug claims. dir is the
 // project every look is taken in. It has no .git, so a look costs no git.
 func lockedStores(dir string) []lockedStore {
 	return []lockedStore{
@@ -62,6 +62,22 @@ func lockedStores(dir string) []lockedStore {
 				return ok
 			},
 			damaged: `{"other": {"project": "/p", "files": {}}`,
+		},
+		{
+			name: slugClaimIndexName,
+			add: func(sandbox string) string {
+				var errOut bytes.Buffer
+				c := &Config{Err: &errOut, Verbosity: Normal, VMName: sandbox, Slug: sandbox, RawName: sandbox}
+				if err := c.claimSlug(); err != nil {
+					return err.Error()
+				}
+				return errOut.String()
+			},
+			remove: ForgetSlugClaim,
+			has: func(sandbox string) bool {
+				return readIndex[string](slugClaimIndexName)[sandbox] != ""
+			},
+			damaged: `{"other": "other"`,
 		},
 	}
 }
@@ -269,8 +285,13 @@ func skipIfRoot(t *testing.T) {
 // aside, whole, says where, and records itself in a new one.
 func TestADamagedStoreIsMovedAside(t *testing.T) {
 	for _, s := range lockedStores(t.TempDir()) {
+		shape := `{"brig-gone": "Gone"}`
+		if s.name == slugClaimIndexName {
+			// That is the shape of the claims themselves.
+			shape = `{"brig-gone": {"home": "/homes/gone"}}`
+		}
 		for kind, content := range map[string]string{
-			"cut short": s.damaged, "another shape": `{"brig-gone": "Gone"}`, "a list": `[]`,
+			"cut short": s.damaged, "another shape": shape, "a list": `[]`,
 		} {
 			t.Run(s.name+"/"+kind, func(t *testing.T) {
 				path := filepath.Join(isolateState(t), s.name)
