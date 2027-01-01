@@ -974,6 +974,17 @@ func (c *Config) ended() error {
 	return context.Cause(c.ctx)
 }
 
+// The pauses between the probes of waitReady, as variables for tests: one of
+// readyFirstPauses after each of the first probes, and readyPause after every
+// later one. Most guests answer about half a second after the runtime's start,
+// and a fixed 300 ms left one that had just become ready waiting for most of
+// another pause. A guest that takes long is asked no more often than before.
+var (
+	readyFirstPauses = []time.Duration{25 * time.Millisecond, 50 * time.Millisecond,
+		100 * time.Millisecond, 200 * time.Millisecond}
+	readyPause = 300 * time.Millisecond
+)
+
 // waitReady waits for the in-guest agent, until the run's context ends if it
 // has one.
 //
@@ -987,14 +998,18 @@ func (c *Config) waitReady() bool {
 	end := c.phase("waiting for sandbox " + c.VMName + " to answer")
 	defer end()
 	deadline := time.Now().Add(c.ReadyTimeout)
-	for {
+	for probes := 0; ; probes++ {
 		if c.Runtime.Probe(runtime.ExecSpec{Name: c.VMName, Cmd: []string{"/bin/true"}, Ctx: c.ctx}) {
 			return true
 		}
 		if c.ended() != nil || time.Now().After(deadline) {
 			return false
 		}
-		time.Sleep(300 * time.Millisecond)
+		pause := readyPause
+		if probes < len(readyFirstPauses) {
+			pause = readyFirstPauses[probes]
+		}
+		time.Sleep(pause)
 	}
 }
 
