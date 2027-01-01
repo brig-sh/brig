@@ -361,8 +361,10 @@ func fakerProfile(t *testing.T) (state string) {
 func TestManagedLoadTellsOfTheBoot(t *testing.T) {
 	homes := newSandboxHomes(fakerProfile(t), managedConnector)
 	var told []wrap.BootedRun
+	answered := 0
 	l, err := sandboxOps{rt: &bootRuntime{}, logf: t.Logf}.load(createRequest{Profile: "faker", Name: "build-1",
-		Home: homes.path("brig-faker-build-1"), CPUs: 1, MemMB: 512, Policies: &wrap.PolicySet{}, Booted: func(b wrap.BootedRun) { told = append(told, b) }})
+		Home: homes.path("brig-faker-build-1"), CPUs: 1, MemMB: 512, Policies: &wrap.PolicySet{}, Booted: func(b wrap.BootedRun) { told = append(told, b) },
+		Answered: func() { answered++ }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -372,6 +374,9 @@ func TestManagedLoadTellsOfTheBoot(t *testing.T) {
 	}
 	if len(told) != 1 || told[0].Sandbox != l.Sandbox || told[0].Ref != "faker@build-1" || told[0].Boot.BootedAt.IsZero() {
 		t.Errorf("told of %+v, want the one boot of %s", told, l.Sandbox)
+	}
+	if answered != 1 {
+		t.Errorf("told %d times that the guest answered, want 1", answered)
 	}
 }
 
