@@ -264,6 +264,8 @@ type linkEnv struct {
 	*termEnv
 	relay *fakeRelay
 	pub   *compsig.PublicKey
+	// dial takes the place of the one to a supervisor, for served.
+	dial func(dir string) (programClient, error)
 
 	smu     sync.Mutex
 	screens []*fakeScreen
@@ -372,6 +374,9 @@ func (x *linkEnv) served(t *testing.T, m *managedCommander, log *termAnswers) *h
 	x.out = &syncBuffer{}
 	x.terms.logf = func(f string, a ...any) { fmt.Fprintf(x.out, f+"\n", a...) }
 	x.terms.links = cfg.newTerminalLinks(x.terms)
+	if x.dial != nil {
+		x.terms.links.dial = x.dial
+	}
 	cfg.terminals = x.terms
 	cfg.serveTerminals(p, m, x.terms.logf)
 	t.Cleanup(func() {

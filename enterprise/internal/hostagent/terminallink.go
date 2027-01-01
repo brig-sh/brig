@@ -275,10 +275,25 @@ func (l *terminalLink) programState(start string) (st termsup.State, gone bool) 
 	return st, st.Status != termsup.Starting && st.Status != termsup.Running
 }
 
+// programClient is what the connections need of a termsup.Client.
+type programClient interface {
+	Send(termsup.Message) error
+	Next() (termsup.Message, error)
+	Close() error
+}
+
+func dialSupervisor(dir string) (programClient, error) {
+	c, err := termsup.Dial(dir)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
 // programConn is a connection to a supervisor that the end of the session
 // closes, whatever waits on it.
 type programConn struct {
-	*termsup.Client
+	programClient
 	stop func() bool
 }
 
@@ -291,11 +306,11 @@ var errOtherProgram = errors.New("the supervisor holds another program")
 
 // dialProgram connects to the supervisor of the program of start.
 func (l *terminalLink) dialProgram(start string) (*programConn, error) {
-	client, err := termsup.Dial(l.links.path(l.boot))
+	client, err := l.links.dial(l.links.path(l.boot))
 	if err != nil {
 		return nil, err
 	}
-	c := &programConn{Client: client, stop: context.AfterFunc(l.ctx, func() { client.Close() })}
+	c := &programConn{programClient: client, stop: context.AfterFunc(l.ctx, func() { client.Close() })}
 	m, err := c.Next()
 	if r, ok := m.(termsup.Report); err == nil && (!ok || r.StartID != start) {
 		err = errOtherProgram
