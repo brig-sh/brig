@@ -40,7 +40,7 @@ const (
 	nativeNotInMemory  = "the directory the program keeps its sign-in in is not on guest memory; nothing was started"
 	nativeNoSettings   = "the managed settings of the program are not in force; nothing was started"
 	nativeOldProgram   = "the program is older than 2.1.339 or did not tell its version; nothing was started"
-	nativeOtherSignIn  = "the guest home, or the settings in it or in the workspace, name an apiKeyHelper, an Anthropic profile or a credential variable, or write a letter as a \\u escape, so a start with a sign-in needs a new sandbox; nothing was started"
+	nativeOtherSignIn  = "the guest home, or the settings in it or in the workspace, name an apiKeyHelper, an Anthropic profile or a credential variable, or write a letter, a digit or an underscore as a \\u escape, so a start with a sign-in needs a new sandbox; nothing was started"
 	nativeEarlier      = "an earlier start of this boot was for a sign-in, so a start without one needs a new sandbox; nothing was started"
 	nativeNoAnswer     = "the sandbox did not answer what it was asked before a sign-in; nothing was started"
 )
@@ -175,7 +175,9 @@ func (m *managedCommander) checkGuest(ctx context.Context, rec sandboxRecord) st
 // that the guest can write to, and the names it looks for are those that sign
 // the program in another way, or put a variable that isolatedScript took out
 // back. JSON can write a letter of such a name as \u0041, so an escape of an
-// ASCII character is a hit too. Without the NULs, UTF-16 reads as ASCII. grep
+// ASCII letter, a digit or an underscore is a hit too. The escape of another
+// character is not, as many programs write & and < so, and neither is a u0041
+// after an escaped backslash. Without the NULs, UTF-16 reads as ASCII. grep
 // exits 1 when there is none, and any other answer, or a file that could not be
 // read to its end, counts as a hit.
 const nativeCheckScript = `printf 'version %s\n' "$(timeout -k 1 8 claude --version </dev/null 2>/dev/null | head -c 100 | head -n 1)"
@@ -183,7 +185,7 @@ printf 'settings %s\n' "$(timeout -k 1 2 sha256sum /etc/claude-code/managed-sett
 other=no
 for f in "$CLAUDE_CONFIG_DIR/settings.json" "$CLAUDE_CONFIG_DIR/settings.local.json" "$HOME/.claude/settings.json" "$HOME/.claude/settings.local.json" ` + guestWorkspace + `/.claude/settings.json ` + guestWorkspace + `/.claude/settings.local.json; do
 	[ -e "$f" ] || [ -L "$f" ] || continue
-	timeout -k 1 1 cat "$f" 2>/dev/null | tr -d '\000' | grep -aqE 'apiKeyHelper|ANTHROPIC_|CLAUDE_CODE_OAUTH_|CLAUDE_CODE_USE_|GH_TOKEN|GITHUB_TOKEN|\\u00[2-7]'
+	timeout -k 1 1 cat "$f" 2>/dev/null | tr -d '\000' | LC_ALL=C grep -aqE 'apiKeyHelper|ANTHROPIC_|CLAUDE_CODE_OAUTH_|CLAUDE_CODE_USE_|GH_TOKEN|GITHUB_TOKEN|(^|[^\\])(\\\\)*\\u00(3[0-9]|[46][1-9A-Fa-f]|[57][0-9Aa]|5[Ff])'
 	[ "${PIPESTATUS[*]}" = '0 0 1' ] || other=yes
 done
 [ -z "$(timeout -k 1 1 ls -A "$HOME/.config/anthropic" 2>/dev/null | head -c 1)" ] || other=yes
