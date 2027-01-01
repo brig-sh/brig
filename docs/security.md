@@ -1702,13 +1702,18 @@ paragraph of this section says:
 | Result | `warn` | `require` |
 | --- | --- | --- |
 | A file the record does not list, a record the release does not list, or a signature that does not verify | Refuses | Refuses |
-| Files match a record Brig cannot check (no cosign, no signature files beside it, or no answer from Sigstore) | States it and boots | Refuses |
+| Files match a record Brig cannot check (no cosign, no signature files beside it, no answer from Sigstore, or a cosign that could not set itself up) | States it and boots | Refuses |
 
 The bundle chose those files, so the first row refuses under both modes. To
 put the files back, reinstall the bundle with `install.sh`.
 
 The first two checks need no network, so a changed file refuses even where
 the signature cannot be checked.
+
+Brig counts a cosign that failed as one that could not check only when its
+error says that it ended before it judged the signature: it got no answer, or
+could not fetch its keys or open its own cache. Every other failure, one that
+Brig does not know among them, is a signature that does not verify.
 
 On hull on Linux, a `SHA256SUMS` alone takes a named
 directory to this check, so a bundle with a signature file missing is
