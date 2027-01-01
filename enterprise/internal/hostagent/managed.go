@@ -1156,6 +1156,9 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	// not know looks for no kill, and would boot what the kill was for. An exec
 	// is the other exception, judged in checkExec: its values are handed out
 	// once, so a redelivery could not run it, and it is answered failed instead.
+	// A native terminal_start that an end came to while its guest was asked is
+	// the third, judged in startProgram: a redelivery would start a program after
+	// its end.
 	if !m.permitted() && cmd.Kind != hoststmt.ManagedExec {
 		m.logf("did not run managed command %s: the managed lease no longer allows it", id)
 		if ended := creating.ended(); ended != nil && creating.journaled == nil {
