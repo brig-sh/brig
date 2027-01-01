@@ -1402,8 +1402,8 @@ asks again.
 
 A version 1 create, of type `brig.managed-host-command/v1`, asks for a sandbox
 that holds no credential of the host and that the host stops by itself at a
-signed time. Everything above about a create holds for it too. It holds to four things more,
-and boots nothing when it cannot:
+signed time. Everything above about a create holds for it too. It holds to five
+things more, and boots nothing when it cannot:
 
 - **No credential of the host enters.** Brig starts the sandbox without the
   secrets, the forwarded variables, the file bindings and the routes that its
@@ -1422,6 +1422,9 @@ and boots nothing when it cannot:
   the create is answered `stop_at_not_armed`. That word also covers a time that
   passed before the sandbox was up: the host then ends the start and removes what
   it booted.
+- **No introspection sensor is attached.** The sensor writes what a sandbox sends
+  and receives to a file of the host. A create fails when `HULL_INTROSPECT` is
+  set in the environment of the agent to anything but `0`.
 
 A version 1 create boots at most once. When the agent dies once the record is
 written, the next agent confirms a create whose start had finished. It answers
