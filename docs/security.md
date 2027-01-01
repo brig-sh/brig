@@ -2134,6 +2134,12 @@ These are its limits:
 - **The guest home is still a directory of the host.** What the CLI, or a command
   it runs, writes there outside the two directories above is on the host's disk
   until the sandbox is removed.
+- **The memory at `~/.config/anthropic` can come loose.** Its place is in the
+  guest home, which is a directory of the host. When something on the host
+  renames or replaces the directory under it, the guest kernel can drop it, and a
+  sign-in through an Anthropic profile would then go to the host's disk. Brig
+  looks at this only before a start. The CLI's own directory, where the login of
+  a claude.ai account goes, is in no directory of the host.
 - **Guest memory can reach the host's swap.** Brig refuses a guest that has swap
   of its own. It does not control the swap or the hibernation of the host, nor
   who can read the memory of the virtual machine there.
