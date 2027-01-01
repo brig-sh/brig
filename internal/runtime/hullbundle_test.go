@@ -74,7 +74,8 @@ func TestAHullBeforeBootAssetsIsRefusedBeforeTheFetch(t *testing.T) {
 	dir := filepath.Join(filepath.Dir(bin), "assets")
 	for _, replace := range []bool{false, true} {
 		if replace {
-			if err := os.Mkdir(dir, 0o755); err != nil {
+			// The first resolve may have made it, to lock it.
+			if err := os.MkdirAll(dir, 0o755); err != nil {
 				t.Fatal(err)
 			}
 			for _, name := range []string{bootKernelName(), bootInitrdName} {

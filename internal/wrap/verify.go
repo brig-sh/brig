@@ -535,13 +535,20 @@ func (c *Config) checkBootDigests(assets runtime.BootAssets) error {
 	// The registry is asked for the bundle's manifest, which can take seconds.
 	comparing := "checking the kernel and initrd against " + c.bundleRef
 	end := c.phase(comparing)
+	// Another start may be fetching into the directory at this moment. Files
+	// hashed half-written differ from every bundle, so the comparison, and the
+	// question whose files they are, wait for that fetch and keep the next one
+	// out.
+	release := c.holdBootAssets(assets)
 	differ, source, fallback, err := compareBootDigests(c.bundleRef, c.bundleDigest, assets)
+	stale := differ != "" && c.staleBundle(assets)
+	release()
 	end()
 	// Files an earlier fetch left, of a bundle the tag named before it moved,
 	// are fetched again: brig chose the directory and fetches into it, so
 	// replacing them is its own business. A run after every publish refused
 	// until somebody deleted them by hand.
-	if differ != "" && c.staleBundle(assets) {
+	if stale {
 		if rerr := c.refetchBootAssets(assets); rerr != nil {
 			var hull *runtime.HullBundleError
 			if errors.As(rerr, &hull) {
@@ -551,7 +558,9 @@ func (c *Config) checkBootDigests(assets runtime.BootAssets) error {
 				"one that verified, %s, and fetching that one failed: %v", filepath.Dir(assets.Kernel), bundle, rerr)
 		}
 		end := c.phase(comparing)
+		release := c.holdBootAssets(assets)
 		differ, source, fallback, err = compareBootDigests(c.bundleRef, c.bundleDigest, assets)
+		release()
 		end()
 	}
 	switch {
@@ -567,6 +576,16 @@ func (c *Config) checkBootDigests(assets runtime.BootAssets) error {
 	c.progressf("boot assets: %s and %s match the digests %s lists for %s",
 		filepath.Base(assets.Kernel), filepath.Base(assets.Initrd), source, c.bundleDigest)
 	return nil
+}
+
+// holdBootAssets keeps other starts from fetching over assets until release is
+// called. A directory somebody named is never fetched into, so nothing is held
+// there.
+func (c *Config) holdBootAssets(assets runtime.BootAssets) (release func()) {
+	if assets.Named {
+		return func() {}
+	}
+	return runtime.HoldBootAssets(filepath.Dir(assets.Kernel), c.runtimeNotice())
 }
 
 // verifiedBootRef is the boot bundle at the digest whose signature verified,

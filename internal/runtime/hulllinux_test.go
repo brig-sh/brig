@@ -557,6 +557,13 @@ func TestLinuxHullResolvesBootAssetsThroughOras(t *testing.T) {
 	h := &hull{bin: hullBin, linux: true}
 	ref := "ghcr.io/brig-sh/boot-assets@sha256:" + strings.Repeat("a", 64)
 	for _, replace := range []bool{false, true} {
+		if replace {
+			// A replace of files that already are the bundle it names does
+			// nothing, so these are not.
+			if err := os.WriteFile(filepath.Join(want, bootKernelName()), []byte("older"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
 		got, err := h.ResolveBootAssets(BootFetch{Ref: ref, Replace: replace}, nil, nil)
 		if err != nil {
 			t.Fatalf("replace %v: %v", replace, err)
