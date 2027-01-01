@@ -1669,7 +1669,8 @@ terminal. What git does not run for it is in
 The diff has what was changed, deleted and added, also files that `git add` was
 never run on. It leaves these out:
 
-- **New files that a `.gitignore` in the workspace ignores.** The other places that
+- **New files that a `.gitignore` in the workspace ignores**, a new `.gitignore` too
+  if it lists itself. The other places that
   git reads such rules from, `.git/info/exclude` and the user's git config, do not
   count, so a file ignored only there is in the diff.
 - **The content of binary files.** It says only that they differ. Git takes a file

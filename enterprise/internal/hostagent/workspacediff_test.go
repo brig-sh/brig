@@ -585,35 +585,29 @@ func TestWorkspaceDiffOfNewNames(t *testing.T) {
 	}
 }
 
-// While a large diff goes out, a program that floods the terminal goes on being
-// seen: between the first and the last part of the diff there is output.
-func TestWorkspaceDiffHoldsUpNoOutput(t *testing.T) {
+// A large diff comes whole beside a program that floods the terminal, and the
+// output goes on after it. Whether output also comes between two parts depends on
+// the room in the window of the browser: TestADiffTakesTurnsWithTheOutput has that.
+func TestALargeDiffBesideAFlood(t *testing.T) {
 	x := newDiffEnv(t)
 	// Not before it is told to, or "ready" can be gone before the browser is there.
 	x.runs(strings.Replace(flood, "; exec", "; read -r go; exec", 1))
 	b, _, _ := x.attached(t)
 	b.typed(1, "go\n")
-	x.file(t, x.workspace()+"/big", strings.Repeat(strings.Repeat("y", 1023)+"\n", 4<<10))
+	b.sees("0123456789")
+	line := strings.Repeat("y", 1023) + "\n"
+	x.file(t, x.workspace()+"/big", strings.Repeat(line, 4<<10))
 	var diffs []string
 	b.send(1, 0, termwire.DiffRequest{})
 	if !waitFor(t, func() bool {
 		diffs, _ = b.answers()
 		b.ack()
 		return len(diffs) == 1
-	}) || len(diffs[0]) < 4<<20 {
+	}) || strings.Count(diffs[0], "\n+"+line[:1023]) != 4<<10 {
 		t.Fatalf("the diff did not come whole\n%s", x.out)
 	}
-	first := b.place(termwire.TypeDiff)
-	between := 0
-	for _, f := range b.seen[first:] {
-		if d, ok := f.payload.(termwire.Diff); ok && d.Index+1 == d.Count {
-			break
-		} else if !ok {
-			between++
-		}
-	}
-	if between == 0 {
-		t.Error("no output came between the parts of the diff")
+	if at := b.next; !waitFor(t, func() bool { b.look(); b.ack(); return b.next > at+2*viewWindow }) {
+		t.Errorf("the output stopped after the diff\n%s", x.out)
 	}
 }
 

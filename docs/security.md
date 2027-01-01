@@ -2132,7 +2132,9 @@ These are its limits:
   terminal sequences in it.
 - **The diff leaves things out**: ignored files, the content of binary files and
   what is inside a nested repository. A `.gitignore` or `.gitattributes` that the
-  program wrote counts for that, and is itself in the diff.
+  program wrote counts for that. The diff need not show that file: a new
+  `.gitignore` can list itself, or the `.gitattributes` beside it. So a file that is
+  missing from the diff can still be in the workspace.
 
 ### A sign-in inside a managed sandbox
 
