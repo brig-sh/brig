@@ -3,10 +3,10 @@ name: CI
 # Build, vet and test on every change, and prove the release config still
 # assembles before a tag depends on it.
 #
-# Linux only, deliberately. brig is pure Go with no cgo, so one ubuntu runner
-# cross-compiles every target including darwin/arm64; a macOS runner would buy
-# nothing here and self-hosted mac capacity is for work that genuinely needs a
-# Mac.
+# The tests run on Linux and on macOS, on hosted runners. Everything else runs
+# on Linux only: brig is pure Go with no cgo, so one ubuntu runner
+# cross-compiles every target. No job here boots a VM, so none needs the
+# self-hosted Macs.
 
 on:
   push:
@@ -68,9 +68,6 @@ jobs:
           files: coverage.out
           fail_ci_if_error: false
 
-      # The macOS path is the one that ships first, and it is also the one no
-      # Linux runner can execute. Compiling it is the part CI can do, and it
-      # catches a darwin-only build tag going stale.
       # Drives the real binary end to end -- workspace preparation, credential
       # resolution, boot, readiness, share check, exec -- against a stub
       # runtime, so everything except the VM itself is covered on a Linux
@@ -107,6 +104,41 @@ jobs:
 
       - name: cross-compile linux/amd64
         run: GOOS=linux GOARCH=amd64 go build ./...
+
+  # The tests again on macOS. The keychain and the other darwin-only code run
+  # nowhere else in CI, and a test can also pass on Linux and fail here: TMPDIR
+  # is long on macOS, and a unix socket path can be 103 bytes at most. The race
+  # detector stays with the Linux jobs, to keep this one short.
+  macos:
+    name: macos (${{ matrix.module }})
+    runs-on: macos-15
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - module: core
+            dir: .
+          - module: enterprise
+            dir: enterprise
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+          cache: true
+          cache-dependency-path: ${{ matrix.dir }}/go.sum
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        run: go test ./...
 
   # Brig Enterprise is a module of its own under enterprise/, which the root
   # ./... does not enter. It builds against the core beside it, so a core

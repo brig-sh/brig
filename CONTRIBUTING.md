@@ -49,6 +49,8 @@ CI does not call `make`. It runs these steps
   before a tag depends on it.
 - In `enterprise/`, a separate job: `gofmt -l .`, `go vet ./...`,
   `go test -race ./...` and `script/smoke.sh`.
+- On a hosted macOS runner, for the root module and for `enterprise/`:
+  `go vet ./...` and `go test ./...`. No VM boots there.
 
 `gofmt` and `go vet` are the only static checks. The repository has no
 `golangci-lint` configuration and no lint target in the Makefile.
