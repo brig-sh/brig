@@ -116,11 +116,35 @@ func (m *managedCommander) startTerminal(ctx context.Context, cmd hoststmt.Manag
 	return m.startProgram(ctx, cmd, record, unlock, nil)
 }
 
+// guestWord is what was found without the lock about a native start.
+type guestWord struct {
+	// blocked is why nothing can start in the sandbox, or nil. Its guest gave no
+	// word on where a sign-in goes then.
+	blocked error
+	// why is why a sign-in does not stay in the guest, "" when it does.
+	why string
+	// ended says whether an end came since the lock was let go.
+	ended func() bool
+}
+
+// askGuest finds the word on a start in the sandbox of rec, which takes as long
+// as the runtime and the guest do.
+func (m *managedCommander) askGuest(ctx context.Context, cmd hoststmt.ManagedCommand, rec sandboxRecord, ended func() bool) *guestWord {
+	w := &guestWord{blocked: m.startable(cmd, rec), ended: ended}
+	if w.blocked != nil {
+		return w
+	}
+	if w.why = m.checkGuest(ctx, rec); w.why != "" {
+		// A sandbox that stopped while it was asked says nothing of a sign-in.
+		w.blocked = m.startable(cmd, rec)
+	}
+	return w
+}
+
 // startProgram is startTerminal. checked is nil until the guest was asked whether
 // a native sign-in stays in it, which is done without the lock: all that comes
-// before is then judged again. It says whether an end came since the lock was
-// let go.
-func (m *managedCommander) startProgram(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord, unlock func(), checked func() bool) (res managedResult, answered bool) {
+// before is then judged again.
+func (m *managedCommander) startProgram(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord, unlock func(), checked *guestWord) (res managedResult, answered bool) {
 	a := cmd.TerminalStart
 	rec, refusal, err := m.terminalBoot(cmd, a.BootID)
 	if err != nil {
@@ -176,39 +200,36 @@ func (m *managedCommander) startProgram(ctx context.Context, cmd hoststmt.Manage
 	if want.native() {
 		why := m.nativeRefusal(rec)
 		if why == "" && checked == nil {
-			// A guest that does not run cannot answer, which is no word on where a
-			// sign-in goes.
-			blocked = m.startable(cmd, rec)
-		}
-		if why == "" && checked == nil && blocked == nil {
-			// A stop, a kill or a revoke does not wait for the guest's answer, and
-			// is found here after it.
+			// A stop, a kill or a revoke waits neither for the runtime nor for the
+			// guest, and is found here after them.
 			ended, done := m.terminals.check(rec.BootID)
 			defer done()
 			unlock()
-			if why = m.checkGuest(ctx, rec); why == "" {
-				relock := sync.OnceFunc(m.locks.lock(cmd.Sandbox))
-				defer relock()
-				if !m.permitted() {
-					return m.leaveTerminal(cmd, "the managed lease no longer allows it", nil)
-				}
-				return m.startProgram(ctx, cmd, record, relock, ended)
-			}
-			if m.signalled() || ctx.Err() != nil {
-				return m.leaveTerminal(cmd, "the agent is stopping", nil)
-			}
+			word := m.askGuest(ctx, cmd, rec, ended)
+			relock := sync.OnceFunc(m.locks.lock(cmd.Sandbox))
+			defer relock()
+			return m.startProgram(ctx, cmd, record, relock, word)
 		}
-		if why != "" {
+		if why == "" {
+			blocked, why = checked.blocked, checked.why
+		}
+		switch {
+		case checked != nil && checked.ended():
+			// Nothing else counts. Left for its next delivery, the start would
+			// launch a program after its end.
+		case checked != nil && !m.permitted():
+			return m.leaveTerminal(cmd, "the managed lease no longer allows it", nil)
+		case m.signalled() || ctx.Err() != nil:
+			return m.leaveTerminal(cmd, "the agent is stopping", nil)
+		case blocked == nil && why != "":
 			return (&terminalRefusal{failureAuthNotIsolated, why}).answer(record), true
 		}
 	}
-	if m.signalled() || ctx.Err() != nil {
-		return m.leaveTerminal(cmd, "the agent is stopping", nil)
-	}
-
-	over := checked != nil && checked()
+	over := checked != nil && checked.ended()
 	if over {
 		blocked = errEndedFirst
+	} else if m.signalled() || ctx.Err() != nil {
+		return m.leaveTerminal(cmd, "the agent is stopping", nil)
 	}
 
 	ended, done := m.terminals.begin(rec.BootID, a.Start)
@@ -220,7 +241,7 @@ func (m *managedCommander) startProgram(ctx context.Context, cmd hoststmt.Manage
 	}
 	if begun := ended; checked != nil {
 		// An end can have come between the last look and begin.
-		ended = func() bool { return begun() || checked() }
+		ended = func() bool { return begun() || checked.ended() }
 	}
 	t.Generation, t.Closed = a.Generation, over
 	t.Starts = append(t.Starts, want)

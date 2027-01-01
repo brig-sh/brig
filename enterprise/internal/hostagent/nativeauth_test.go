@@ -5,6 +5,7 @@ package hostagent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -438,13 +439,19 @@ func TestTheGuestIsAskedWithoutTheLock(t *testing.T) {
 // whileAsked has f run once the guest was asked whether a sign-in stays in it,
 // before the host has the answer.
 func (x *nativeEnv) whileAsked(m *managedCommander, f func()) {
+	x.answerAs(m, func(out string, err error) (string, error) {
+		f()
+		return out, err
+	})
+}
+
+// answerAs has f change what the host gets of the guest's answer.
+func (x *nativeEnv) answerAs(m *managedCommander, f func(out string, err error) (string, error)) {
 	m.native = func(rec sandboxRecord, home string) (nativeGuest, error) {
 		g, err := x.ops.nativeGuest(rec, home)
 		ask := g.ask
 		g.ask = func(ctx context.Context, script string, limit time.Duration) (string, error) {
-			out, err := ask(ctx, script, limit)
-			f()
-			return out, err
+			return f(ask(ctx, script, limit))
 		}
 		return g, err
 	}
@@ -507,6 +514,71 @@ func TestALeaseThatClosesWhileTheGuestIsAskedStartsNoProgram(t *testing.T) {
 	}
 	m.permitted, m.native = open, x.cfg.contain.native
 	checkConfirmed(t, "its next delivery", answerTo(t, m, log, start), 1)
+}
+
+// An end counts whatever else comes while the guest is asked. A start that was
+// left for its next delivery would launch a program after its end.
+func TestAnEndWhileTheGuestIsAskedIsNotLost(t *testing.T) {
+	for name, also := range map[string]func(x *nativeEnv, m *managedCommander){
+		"the lease closes":  func(_ *nativeEnv, m *managedCommander) { m.permitted = func() bool { return false } },
+		"the agent stops":   func(_ *nativeEnv, m *managedCommander) { m.signalled = func() bool { return true } },
+		"the sandbox stops": func(x *nativeEnv, _ *managedCommander) { x.rt.set(nativeSandbox, stateStopped) },
+		"the guest fails":   func(*nativeEnv, *managedCommander) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newNativeEnv(t)
+			log := &termAnswers{}
+			m := x.nativeCommander(t, log)
+			x.answerAs(m, func(string, error) (string, error) {
+				m.endTerminalOf(nativeSandbox)
+				also(x, m)
+				return "", errors.New("the guest did not answer")
+			})
+			checkRefused(t, "the start", answerTo(t, m, log, x.nativeStart("s1", 1, 1)), failureStartFailed)
+			if rec := x.terminalRecord(t); rec == nil || !rec.last().Failed || !rec.Closed {
+				t.Errorf("the record is %+v, want a failed start with its connection closed", rec)
+			}
+		})
+	}
+}
+
+// A sandbox that stops while its guest is asked is no word on a sign-in.
+func TestASandboxThatStopsWhileItsGuestIsAskedDidNotStart(t *testing.T) {
+	x := newNativeEnv(t)
+	log := &termAnswers{}
+	m := x.nativeCommander(t, log)
+	x.answerAs(m, func(string, error) (string, error) {
+		x.rt.set(nativeSandbox, stateStopped)
+		return "", errors.New("the sandbox is gone")
+	})
+	checkRefused(t, "the start", answerTo(t, m, log, x.nativeStart("s1", 1, 1)), failureStartFailed)
+}
+
+// The list of the runtime can take long, and a stop, a kill or a revoke of the
+// sandbox must not wait for it.
+func TestANativeStartReadsTheListWithoutTheLock(t *testing.T) {
+	x := newNativeEnv(t)
+	log := &termAnswers{}
+	m := x.nativeCommander(t, log)
+	list, reads := m.list, 0
+	m.list = func() ([]brigruntime.Instance, error) {
+		reads++
+		free := make(chan struct{})
+		go func() {
+			m.locks.lock(nativeSandbox)()
+			close(free)
+		}()
+		select {
+		case <-free:
+		case <-time.After(2 * time.Second):
+			t.Error("the list is read under the lock of the sandbox")
+		}
+		return list()
+	}
+	checkConfirmed(t, "the start", answerTo(t, m, log, x.nativeStart("s1", 1, 1)), 1)
+	if reads == 0 {
+		t.Error("the list was not read")
+	}
 }
 
 // A sandbox that does not run, and a start that comes too late, are answered
