@@ -39,8 +39,8 @@ type signIns struct {
 	homes   sandboxHomes
 	terms   *terminals
 	now     func() time.Time
-	// every is signInEvery, and look signInLook.
-	every, look time.Duration
+	// every is signInEvery, look signInLook and limit signInLimit.
+	every, look, limit time.Duration
 
 	mu sync.Mutex
 	of map[string]*signIn // by boot id
@@ -59,7 +59,7 @@ type signIn struct {
 
 func newSignIns(guest func(sandboxRecord, string) (nativeGuest, error), records sandboxRecords, homes sandboxHomes, terms *terminals, now func() time.Time) *signIns {
 	return &signIns{guest: guest, records: records, homes: homes, terms: terms, now: now,
-		every: signInEvery, look: signInLook, of: map[string]*signIn{}}
+		every: signInEvery, look: signInLook, limit: signInLimit, of: map[string]*signIn{}}
 }
 
 // state is the word for the start of boot. It is unknown for one that does not
@@ -95,7 +95,7 @@ func (s *signIns) first(ctx context.Context) {
 	answered := make(chan struct{})
 	open := s.askDue(ctx)
 	go func() { defer close(answered); open.Wait() }()
-	limit := time.NewTimer(signInLimit)
+	limit := time.NewTimer(s.limit)
 	defer limit.Stop()
 	select {
 	case <-answered:
@@ -180,7 +180,7 @@ func (s *signIns) askOne(ctx context.Context, e *signIn, rec sandboxRecord, star
 	}
 	if guest != nil {
 		// The error can hold words of the guest, so it is dropped as well.
-		if out, err := guest.ask(ctx, signInScript, signInLimit); err == nil {
+		if out, err := guest.ask(ctx, signInScript, s.limit); err == nil {
 			state = signInState(out, s.now())
 		}
 	}
