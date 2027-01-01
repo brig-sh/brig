@@ -2130,8 +2130,8 @@ These are its limits:
   commit without having it. It can also replace git, the objects or the output, so a
   diff shows what the guest says that it changed. Read it as such, and expect
   terminal sequences in it.
-- **The diff leaves things out**: ignored files, the content of binary files and
-  what is inside a nested repository. A `.gitignore` or `.gitattributes` that the
+- **The diff leaves things out**: ignored files, files with a name that git refuses,
+  the content of binary files and what is inside a nested repository. A `.gitignore` or `.gitattributes` that the
   program wrote counts for that. The diff need not show that file: a new
   `.gitignore` can list itself, or the `.gitattributes` beside it. So a file that is
   missing from the diff can still be in the workspace.

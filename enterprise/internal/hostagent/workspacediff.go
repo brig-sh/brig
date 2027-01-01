@@ -35,17 +35,30 @@ type linkDiff struct {
 }
 
 // requestDiffLocked has the diff made for v, or refused when there is one
-// already.
+// already. While the managed gate is closed the request waits, as input does, and
+// has the session's place. It ends with v, so no longer than the last grant of v.
 func (l *terminalLink) requestDiffLocked(v *terminalView) {
 	if l.diff != nil {
 		v.busy++
 		return
 	}
-	ctx, end := context.WithTimeout(l.ctx, l.pace.diff)
+	ctx, end := context.WithCancel(l.ctx)
 	d := &linkDiff{v: v, end: end}
 	l.diff = d
 	l.wg.Go(func() {
 		defer end()
+		for !l.host.open() && sleepCtx(ctx, l.pace.tick) {
+		}
+		if ctx.Err() != nil {
+			// Nobody waits for it any more, so the runtime is asked nothing.
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.diff = nil
+			return
+		}
+		// The time that git gets starts here.
+		ctx, stop := context.WithTimeout(ctx, l.pace.diff)
+		defer stop()
 		parts, failure := l.host.diff(ctx, l.sandbox, l.boot)
 		l.mu.Lock()
 		defer l.mu.Unlock()
