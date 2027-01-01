@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
+	"sync"
 
 	"github.com/brig-sh/brig/internal/verify"
 )
@@ -150,6 +151,13 @@ func orasPull(dir string, fetch BootFetch, notice, progress io.Writer) error {
 // it fetched with oras.
 const fetchRecordName = "provenance.json"
 
+// fetchRecordMu is held while this process reads and rewrites a fetch record.
+// The host agent boots several sandboxes at once from one directory: two boots
+// would write the one temporary file of writeRecord, which is named by the
+// process, and a fill could put back the record of a bundle that a fetch had
+// just replaced. It covers work on local files only, and never a download.
+var fetchRecordMu sync.Mutex
+
 // writeFetchRecord records which bundle oras fetched into dir, in the shape
 // hull writes for its own fetches, so wrap reads both the same way. hull on
 // Linux checks the kernel and initrd against this record before it boots, by
@@ -161,6 +169,8 @@ const fetchRecordName = "provenance.json"
 // tag records nothing it could vouch for, so an older record is removed rather
 // than left describing other files.
 func writeFetchRecord(dir, ref string) error {
+	fetchRecordMu.Lock()
+	defer fetchRecordMu.Unlock()
 	_, digest, pinned := strings.Cut(ref, "@")
 	if !pinned {
 		if err := os.Remove(filepath.Join(dir, fetchRecordName)); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -201,7 +211,7 @@ func writeFetchRecord(dir, ref string) error {
 // and a rename, as hull writes its own. Every run reads this one file, so a
 // write in place could be read half-done by a run started at the same time,
 // or left half-done by a brig that died, and hull refuses a boot against
-// either.
+// either. The caller holds fetchRecordMu.
 func writeRecord(root *os.Root, raw []byte) error {
 	tmp := fmt.Sprintf(".%s.%d.tmp", fetchRecordName, os.Getpid())
 	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
@@ -234,6 +244,8 @@ func writeRecord(root *os.Root, raw []byte) error {
 // as regular files. No record is no error. An error says the record needed a
 // size and did not get it.
 func fillFetchRecordSizes(dir string) error {
+	fetchRecordMu.Lock()
+	defer fetchRecordMu.Unlock()
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err

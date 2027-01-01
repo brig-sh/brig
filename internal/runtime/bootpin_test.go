@@ -390,3 +390,35 @@ func TestFillBootRecordSaysWhenItCannotFill(t *testing.T) {
 		t.Errorf("the notice does not say what happened and what to do: %q", got)
 	}
 }
+
+// Several boots of one process complete the record at once, as the host agent's
+// do. None fails, the record is whole, and no temporary file is left.
+func TestBootsOfOneProcessCompleteTheRecordTogether(t *testing.T) {
+	for range 20 {
+		dir := t.TempDir()
+		sizelessRecord(t, dir, "")
+		errs := make(chan error)
+		const boots = 16
+		for range boots {
+			go func() { errs <- fillFetchRecordSizes(dir) }()
+		}
+		for range boots {
+			if err := <-errs; err != nil {
+				t.Errorf("a boot could not complete the record: %v", err)
+			}
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, fetchRecordName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !json.Valid(raw) || strings.Count(string(raw), `"size":6`) != 2 {
+			t.Errorf("the record is %s, want both sizes", raw)
+		}
+		if left, _ := filepath.Glob(filepath.Join(dir, "."+fetchRecordName+"*")); len(left) != 0 {
+			t.Errorf("temporary files were left: %q", left)
+		}
+		if t.Failed() {
+			return
+		}
+	}
+}

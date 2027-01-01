@@ -601,14 +601,9 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// The kernel and initrd are found, and fetched when missing, before the
 	// summary. Inside Run the fetch came after it, and the summary spoke for
 	// files not yet on disk (#234).
-	bootAssets, err := c.resolveBootAssets()
+	bootAssets, err := c.readyBootAssets()
 	if err != nil {
-		return fmt.Errorf("could not start the sandbox: %w", err)
-	}
-	// The files just resolved are the ones the runtime boots, so they are
-	// the ones compared with the bundle whose signature verified above.
-	if err := c.checkBootDigests(bootAssets); err != nil {
-		return &VerifyRefusedError{Err: err}
+		return err
 	}
 	// Both checks are in, so the run can state the outcome in one line. Here
 	// rather than inside either check, because there is one answer for the step
@@ -1895,6 +1890,48 @@ func (c *Config) publishLive() error {
 		}
 	}
 	return nil
+}
+
+// bootAssetsTurn holds one value while a run of this process resolves and
+// checks the boot assets in the directory brig chose. See readyBootAssets.
+var bootAssetsTurn = make(chan struct{}, 1)
+
+// readyBootAssets resolves the boot assets and compares them with the bundle
+// that verified, one run at a time in this process.
+//
+// The host agent starts several sandboxes at once, and they all boot from the
+// one directory. The first of them downloads the kernel and initrd into it, and
+// the check can replace an older bundle there. A second run would take a file
+// that is still arriving for one that is there, or compare one half replaced.
+// Both steps are in one turn, since the check is of the files as resolved.
+//
+// A directory that BRIG_BOOT_ASSETS names is never written, so a run of one
+// takes no turn. The wait ends with the context of the run: a create whose
+// sandbox is to be killed must not wait for the download of another.
+func (c *Config) readyBootAssets() (runtime.BootAssets, error) {
+	if c.Profile.GenericBoot && os.Getenv("BRIG_BOOT_ASSETS") == "" {
+		// nil when the run has no context, which then never ends the wait.
+		var done <-chan struct{}
+		if c.ctx != nil {
+			done = c.ctx.Done()
+		}
+		select {
+		case bootAssetsTurn <- struct{}{}:
+			defer func() { <-bootAssetsTurn }()
+		case <-done:
+			return runtime.BootAssets{}, fmt.Errorf("could not start the sandbox: %w", c.ended())
+		}
+	}
+	assets, err := c.resolveBootAssets()
+	if err != nil {
+		return runtime.BootAssets{}, fmt.Errorf("could not start the sandbox: %w", err)
+	}
+	// The files just resolved are the ones the runtime boots, so they are
+	// the ones compared with the bundle whose signature verified.
+	if err := c.checkBootDigests(assets); err != nil {
+		return runtime.BootAssets{}, &VerifyRefusedError{Err: err}
+	}
+	return assets, nil
 }
 
 // resolveBootAssets finds the kernel and initrd a genericBoot profile boots,
