@@ -101,7 +101,8 @@ can only report, when the host enrolled, the signing key id with its algorithm
 and the reporting key id with its custody, whether the reporting agent runs,
 when it last reported and why it stopped, your answer to containment at login, the last containment command
 (its op, sandbox, issuer, time and outcome), then the stored lease: its state (current, expired or none), expiry,
-policy scope and policy revision. For a managed host it says where the host's
+policy scope and policy revision, or none for a policy that binds nothing,
+such as one of routes only. For a managed host it says where the host's
 own key is, and for a key in the TPM whether the TPM still holds it: it opens
 the TPM for that record only, and waits at most 10 seconds on it, so a TPM
 that does not answer leaves the rest printed. It shows a lease only after it
