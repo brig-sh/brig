@@ -137,6 +137,7 @@ brig run --target <name> [--session <name>] [-f <path>] [flags] [-- args...]
   sandbox for `projectDir: none`. The line takes no ref and no project.
 - The arguments after `--` replace the target's `args`. With no `--`, the
   agent gets the target's `args`.
+  With `-d` no agent runs, so arguments after `--` are refused.
 - A word before `--` that is not one of Brig's flags is a usage error.
 - With no ref and no `--target`, `brig run` runs the Brigfile's
   `defaultTarget`. A Brigfile with no `defaultTarget` lists its targets and

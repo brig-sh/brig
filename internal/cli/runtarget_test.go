@@ -676,6 +676,31 @@ func TestBareRunUsesTheDefaultTarget(t *testing.T) {
 	}
 }
 
+// -d runs no agent, so arguments typed after -- are refused before anything
+// boots, with --target and with the default target. The target's own args are
+// fine with -d.
+func TestRunTargetDetachRefusesTypedArguments(t *testing.T) {
+	for _, line := range [][]string{
+		{"run", "--target", "dev", "-d", "--", "-p", "say hi"},
+		{"run", "-d", "--", "-p", "say hi"},
+	} {
+		rt := runHost(t, nil)
+		_, _, err := runQuiet(t, line...)
+		if err == nil || !strings.Contains(err.Error(), "Drop -d to run target dev with them") {
+			t.Errorf("%v: %v, want a refusal that says to drop -d", line, err)
+		}
+		if len(rt.have) != 0 {
+			t.Errorf("%v booted %v", line, rt.have)
+		}
+	}
+
+	rt := runHost(t, nil)
+	approveDev(t, "-d")
+	if len(rt.have) != 1 {
+		t.Errorf("-d with only the target's own args booted %v, want one sandbox", rt.have)
+	}
+}
+
 // A line that names a target takes no profile, no project and no flag of
 // the agent's before --.
 func TestRunTargetLineTakesNoProfileOrStrayWord(t *testing.T) {

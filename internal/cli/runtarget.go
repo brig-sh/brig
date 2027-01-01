@@ -108,6 +108,12 @@ func runTarget(opts options, tail []string, wantJSON bool) error {
 	if t.IsGUI() && len(args) > 0 {
 		return fmt.Errorf("target %s runs a graphical agent, which takes no arguments", tr.resolved.Name)
 	}
+	// As in runAgent: -d runs no agent, so arguments typed on the line would be
+	// dropped. The target's own args are no request of this run, so they pass.
+	if opts.detach && len(tail) > 0 {
+		return fmt.Errorf("-d starts the sandbox and runs no agent, so it takes no agent arguments. "+
+			"Drop -d to run target %s with them", tr.resolved.Name)
+	}
 	// As on `brig run <profile>`: a graphical agent runs in its own window,
 	// so the terminal flags decide nothing.
 	if t.IsGUI() && opts.ttyMode != wrap.TTYAuto {
