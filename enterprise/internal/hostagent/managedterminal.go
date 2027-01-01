@@ -134,8 +134,9 @@ func (m *managedCommander) askGuest(ctx context.Context, cmd hoststmt.ManagedCom
 	if w.blocked != nil {
 		return w
 	}
-	if w.why = m.checkGuest(ctx, rec); w.why != "" {
-		// A sandbox that stopped while it was asked says nothing of a sign-in.
+	if w.why = m.checkGuest(ctx, rec); w.why == nativeNoAnswer {
+		// A sandbox that stopped while it was asked says nothing of a sign-in. A
+		// guest that did answer is refused for what it said.
 		w.blocked = m.startable(cmd, rec)
 	}
 	return w

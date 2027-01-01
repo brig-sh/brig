@@ -554,6 +554,23 @@ func TestASandboxThatStopsWhileItsGuestIsAskedDidNotStart(t *testing.T) {
 	checkRefused(t, "the start", answerTo(t, m, log, x.nativeStart("s1", 1, 1)), failureStartFailed)
 }
 
+// A guest that answered is refused for what it said, and the generation is not
+// used up, though its sandbox stops right after.
+func TestARefusalOfTheGuestStandsWhenItsSandboxStops(t *testing.T) {
+	x := newNativeEnv(t)
+	log := &termAnswers{}
+	m := x.nativeCommander(t, log)
+	x.guest.write(t, "/brig/claude/settings.json", `{"apiKeyHelper": "/bin/key"}`)
+	x.answerAs(m, func(out string, err error) (string, error) {
+		x.rt.set(nativeSandbox, stateStopped)
+		return out, err
+	})
+	checkRefused(t, "the start", answerTo(t, m, log, x.nativeStart("s1", 1, 1)), failureAuthNotIsolated)
+	if rec := x.terminalRecord(t); rec != nil {
+		t.Errorf("the record is %+v, want none", rec)
+	}
+}
+
 // The list of the runtime can take long, and a stop, a kill or a revoke of the
 // sandbox must not wait for it.
 func TestANativeStartReadsTheListWithoutTheLock(t *testing.T) {
