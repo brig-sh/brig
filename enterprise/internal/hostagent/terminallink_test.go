@@ -308,18 +308,26 @@ func (b *browser) pasted(n int) {
 	}
 }
 
-// backedUp types more than a supervisor takes for a program that does not read,
-// and less than an attachment may have waiting, and returns once the supervisor
-// has all that it takes at once.
+// backedUp types until the supervisor takes no more for a program that does not
+// read, and then less than an attachment may have waiting. How much that is
+// depends on how fast the supervisor passes the first of it on.
 func (b *browser) backedUp() {
 	b.t.Helper()
-	const taken = (1 << 20) / paste
-	// In two steps, as the agent passes it on more slowly than it comes.
-	b.pasted(taken / 2)
-	b.acked(taken / 2)
-	b.pasted(taken - taken/2)
-	b.acked(taken)
-	b.pasted(8)
+	const most = 3 << 20
+	for range most / paste {
+		n := b.typed(1, strings.Repeat("a", paste))
+		took := func() bool {
+			b.look()
+			return slices.ContainsFunc(b.seen, func(f seenFrame) bool { return f.Type == termwire.TypeInputAck && f.Position >= n })
+		}
+		for until := time.Now().Add(2 * time.Second); !took(); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(until) {
+				b.pasted(7)
+				return
+			}
+		}
+	}
+	b.t.Fatalf("a supervisor takes %d bytes for a program that does not read", most)
 }
 
 // A program that does not read holds up its input alone: a resize, a renewal
