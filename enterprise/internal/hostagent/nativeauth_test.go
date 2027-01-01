@@ -51,6 +51,7 @@ esac
 	done
 	echo "config $CLAUDE_CONFIG_DIR"
 	echo "core $(ulimit -S -c) $(ulimit -H -c)"
+	echo "updates off: $DISABLE_UPDATES"
 } >"$root/started.tmp"
 mv "$root/started.tmp" "$root/started"
 trap 'exit 3' HUP TERM; echo ready; while :; do sleep 0.02; done
@@ -233,7 +234,7 @@ func TestANativeStartHoldsNoOtherSignIn(t *testing.T) {
 	if !waitFor(t, func() bool { return x.guest.started() != "" }) {
 		t.Fatal("the program did not start")
 	}
-	if got, want := x.guest.started(), "config "+x.guest.path("/brig/claude")+"\ncore 0 0\n"; got != want {
+	if got, want := x.guest.started(), "config "+x.guest.path("/brig/claude")+"\ncore 0 0\nupdates off: 1\n"; got != want {
 		t.Errorf("the program notes\n%swant\n%s", got, want)
 	}
 	for _, call := range x.guest.execs(t) {
