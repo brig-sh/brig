@@ -331,27 +331,35 @@ func TestPauseAndCutSupportReadTheReport(t *testing.T) {
 	}
 }
 
-// The host agent outlives an upgrade of hull in place.
+// The host agent outlives an upgrade of hull in place. Each question has a hull
+// of its own, and is the only one asked after the upgrade: any other would
+// refresh the report for it.
 func TestPauseAndCutSupportSeeAnUpgradeInPlace(t *testing.T) {
-	old, _ := reportHull(t, `{"version": "v0.3.3"}`, 0, "")
-	newer, _ := reportHull(t, `{"version": "v9.0.0", "capabilities": {"gateway": {"cut": true}, "pause": {"hvi": true}}}`, 0, "")
-	h := &hull{bin: old}
-	if SupportsPause(h) || SupportsNetworkCut(h) {
-		t.Fatal("the old hull was read as supporting pause or cut")
+	supported := func(err error) bool {
+		var u *UnsupportedError
+		return !errors.As(err, &u)
 	}
-	var u *UnsupportedError
-	if err := h.Pause(context.Background(), "brig-a"); !errors.As(err, &u) {
-		t.Fatalf("Pause on the old hull = %v, want unsupported", err)
-	}
-	if err := os.Rename(newer, old); err != nil {
-		t.Fatal(err)
-	}
-	// The stub lists no sandbox, so the pause is not confirmed.
-	if err := h.Pause(context.Background(), "brig-a"); err == nil || errors.As(err, &u) {
-		t.Errorf("Pause after the upgrade = %v, want the verb to be run", err)
-	}
-	if !SupportsPause(h) || !SupportsNetworkCut(h) {
-		t.Error("the upgraded hull is still read as it was before")
+	for name, asks := range map[string]func(*hull) bool{
+		"SupportsPause":      func(h *hull) bool { return SupportsPause(h) },
+		"SupportsNetworkCut": func(h *hull) bool { return SupportsNetworkCut(h) },
+		// The stub lists no sandbox, so neither is confirmed once it runs.
+		"Pause":  func(h *hull) bool { return supported(h.Pause(context.Background(), "brig-a")) },
+		"Resume": func(h *hull) bool { return supported(h.Resume(context.Background(), "brig-a")) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			old, _ := reportHull(t, `{"version": "v0.3.3"}`, 0, "")
+			newer, _ := reportHull(t, `{"version": "v9.0.0", "capabilities": {"gateway": {"cut": true}, "pause": {"hvi": true}}}`, 0, "")
+			h := &hull{bin: old}
+			if asks(h) {
+				t.Fatal("the old hull was read as supporting it")
+			}
+			if err := os.Rename(newer, old); err != nil {
+				t.Fatal(err)
+			}
+			if !asks(h) {
+				t.Error("the upgraded hull is still read as it was before")
+			}
+		})
 	}
 }
 
