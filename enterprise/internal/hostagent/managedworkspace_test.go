@@ -419,7 +419,6 @@ func TestABundleThatIsNotTheOneSigned(t *testing.T) {
 		"no byte":           {func([]byte) http.HandlerFunc { return send(nil, 0) }, failureBundleMismatch},
 		"declared too large": {func(b []byte) http.HandlerFunc { return send(b, hoststmt.ManagedMaxBundleBytes+1) },
 			failureBundleTooLarge},
-		"cut off": {func(b []byte) http.HandlerFunc { return send(b[:len(b)/2], len(b)) }, failureBundleUnavailable},
 		"refused": {func([]byte) http.HandlerFunc {
 			return func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusNotFound)
@@ -449,6 +448,78 @@ func TestABundleThatIsNotTheOneSigned(t *testing.T) {
 			}
 			log := &termAnswers{}
 			x.checkNotReady(t, x.workspaceCommander(t, log), log)
+		})
+	}
+}
+
+// A read that can pass the next time starts again from the first byte. The waits
+// double, and are as long as the deployment asked for, within a bound.
+func TestABundleIsReadAgain(t *testing.T) {
+	x := newWorkspaceEnv(t)
+	log := &termAnswers{}
+	m := x.workspaceCommander(t, log)
+	// More than the bundle, so that what a try leaves behind would show.
+	partial := append(bytes.Clone(x.bundle), 0)
+	fails := []error{
+		controlroom.ErrUnreachable,
+		&controlroom.StatusError{Status: http.StatusServiceUnavailable},
+		&controlroom.StatusError{Status: http.StatusTooManyRequests, RetryAfter: 30 * time.Second},
+		&controlroom.StatusError{Status: http.StatusBadGateway, RetryAfter: time.Hour},
+	}
+	whole := m.bundle
+	m.bundle = func(ctx context.Context, id string, w io.Writer, limit int64) (int64, error) {
+		if len(fails) == 0 {
+			return whole(ctx, id, w, limit)
+		}
+		err := fails[0]
+		fails = fails[1:]
+		n, _ := w.Write(partial)
+		return int64(n), err
+	}
+	var waits []time.Duration
+	m.sleep = func(_ context.Context, d time.Duration) bool { waits = append(waits, d); return true }
+	x.checkReady(t, answerTo(t, m, log, x.prepare("p1", x.args())))
+	if want := []time.Duration{2 * time.Second, 4 * time.Second, 30 * time.Second, time.Minute}; !slices.Equal(waits, want) {
+		t.Errorf("waited %v, want %v", waits, want)
+	}
+}
+
+// The tries end with the time for them, and with the sandbox that they are for.
+func TestABundleIsNotReadAgainForEver(t *testing.T) {
+	for name, tc := range map[string]struct {
+		during  func(m *managedCommander) (timeLeft bool)
+		failure string
+	}{
+		"the time is over": {func(*managedCommander) bool { return false }, failureBundleUnavailable},
+		"the lease went": {func(m *managedCommander) bool {
+			m.permitted = func() bool { return false }
+			return true
+		}, failureCheckoutFailed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newWorkspaceEnv(t)
+			log := &termAnswers{}
+			m := x.workspaceCommander(t, log)
+			reads, sleep, permitted := 0, m.sleep, m.permitted
+			m.bundle = func(ctx context.Context, _ string, _ io.Writer, _ int64) (int64, error) {
+				reads++
+				if end, ok := ctx.Deadline(); !ok || time.Until(end) > workspaceFetchLimit {
+					t.Errorf("the read ends at %v (%v)", end, ok)
+				}
+				return 0, controlroom.ErrUnreachable
+			}
+			m.sleep = func(ctx context.Context, _ time.Duration) bool {
+				if _, ok := ctx.Deadline(); !ok {
+					t.Error("the wait has no end")
+				}
+				return tc.during(m)
+			}
+			checkRefused(t, name, answerTo(t, m, log, x.prepare("p1", x.args())), tc.failure)
+			if reads != 1 || len(x.execs()) != 0 {
+				t.Errorf("%d reads and the guest asked %q, want one and never", reads, x.execs())
+			}
+			m.sleep, m.permitted = sleep, permitted
+			x.checkNotReady(t, m, log)
 		})
 	}
 }

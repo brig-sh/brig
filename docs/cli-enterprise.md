@@ -1621,8 +1621,10 @@ goes over that connection.
 
 The command names the boot, the commit, and the size and the SHA-256 digest of a
 git bundle of at most 500 MiB. The agent reads the bundle from the deployment, over
-its own connection, and checks the size and the digest of all of it. Only then does
-it hand the bytes to the guest. Git runs in the guest alone, as the user of the
+its own connection, and checks the size and the digest of all of it. A read that
+breaks off, gets no answer, or is answered 429 or 5xx starts again from the first
+byte, for at most 10 minutes. Only once all of it is checked does the agent hand
+the bytes to the guest. Git runs in the guest alone, as the user of the
 program. What it does not run there is in
 [The workspace of a managed sandbox](security.md#the-workspace-of-a-managed-sandbox).
 
@@ -1635,7 +1637,7 @@ names the reason in `failure`, and a start that names the commit is then refused
 | `failure` | When |
 | --- | --- |
 | `wrong_boot` | The boot id is not that of the sandbox now under the name, the host has no such sandbox, or a version 0 create made it. |
-| `bundle_unavailable` | The deployment did not answer with the bundle within 10 minutes, or the host could not keep it. |
+| `bundle_unavailable` | The deployment refused the bundle, or did not send all of it within 10 minutes, or the host could not keep it. |
 | `bundle_mismatch` | The bundle has another size or another digest than the command. |
 | `bundle_too_large` | The bundle is larger than 500 MiB. |
 | `disk_full` | The disk of the host or of the sandbox is full. |

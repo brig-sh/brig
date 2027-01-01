@@ -766,7 +766,7 @@ func (c *Client) CommandBundle(ctx context.Context, id string, w io.Writer, limi
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return 0, &StatusError{Status: resp.StatusCode}
+		return 0, statusError(resp, nil)
 	}
 	if resp.ContentLength > limit {
 		return resp.ContentLength, nil

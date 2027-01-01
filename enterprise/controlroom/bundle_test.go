@@ -111,6 +111,23 @@ func TestCommandBundleFollowsNoRedirect(t *testing.T) {
 	}
 }
 
+// A refusal carries the wait that the deployment asked for, and none of its words.
+func TestCommandBundleThatIsRefused(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"words of the server"}}`))
+	}))
+	defer srv.Close()
+	c, _ := NewClient(srv.URL, "the-key", nil)
+	var got bytes.Buffer
+	_, err := c.CommandBundle(t.Context(), "c1", &got, 100)
+	var se *StatusError
+	if !errors.As(err, &se) || se.Status != http.StatusServiceUnavailable || se.RetryAfter != 7*time.Second || se.Message != "" || got.Len() != 0 {
+		t.Errorf("the refusal is %#v, with %q written", err, got.String())
+	}
+}
+
 func TestCommandBundleThatIsCutOff(t *testing.T) {
 	stuck := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

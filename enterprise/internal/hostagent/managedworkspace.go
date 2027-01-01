@@ -9,13 +9,16 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"syscall"
 	"time"
 
+	"github.com/brig-sh/brig/enterprise/controlroom"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 	brigruntime "github.com/brig-sh/brig/internal/runtime"
@@ -195,7 +198,7 @@ func (m *managedCommander) fillWorkspace(ctx context.Context, cmd hoststmt.Manag
 	if err != nil {
 		return notPrepared("the sandbox could not be resolved: " + cleanReason(err))
 	}
-	bundle, refusal := m.fetchBundle(ctx, cmd)
+	bundle, refusal := m.fetchBundle(ctx, cmd, rec)
 	if refusal != nil {
 		return refusal
 	}
@@ -258,7 +261,7 @@ func bundleDir(stateDir, connector string) string {
 // file has no name from the moment it is made, so whatever ends this agent, the
 // system frees it. An agent that dies between the two leaves an empty file, which
 // the next one deletes: see Config.managedCommander.
-func (m *managedCommander) fetchBundle(ctx context.Context, cmd hoststmt.ManagedCommand) (f *os.File, refusal *terminalRefusal) {
+func (m *managedCommander) fetchBundle(ctx context.Context, cmd hoststmt.ManagedCommand, rec sandboxRecord) (f *os.File, refusal *terminalRefusal) {
 	a := cmd.WorkspacePrepare
 	f, err := unnamedFile(m.bundles)
 	if err != nil {
@@ -270,11 +273,11 @@ func (m *managedCommander) fetchBundle(ctx context.Context, cmd hoststmt.Managed
 			f = nil
 		}
 	}()
-	limited, cancel := context.WithTimeout(ctx, workspaceFetchLimit)
-	defer cancel()
 	sum := sha256.New()
-	n, err := m.bundle(limited, cmd.Command, io.MultiWriter(f, sum), a.BundleBytes+1)
+	n, refusal, err := m.readBundle(ctx, cmd, rec, f, sum)
 	switch {
+	case refusal != nil:
+		return f, refusal
 	case ctx.Err() != nil:
 		return f, prepareEnded(ctx)
 	case isDiskFull(err):
@@ -292,6 +295,48 @@ func (m *managedCommander) fetchBundle(ctx context.Context, cmd hoststmt.Managed
 		return f, hostDisk(err)
 	}
 	return f, nil
+}
+
+// readBundle reads the bundle of cmd into f and sum, and returns its size. A read
+// that can pass the next time starts again from the first byte, until
+// workspaceFetchLimit is over or nothing may be done for rec any more.
+func (m *managedCommander) readBundle(ctx context.Context, cmd hoststmt.ManagedCommand, rec sandboxRecord, f *os.File, sum hash.Hash) (int64, *terminalRefusal, error) {
+	limited, cancel := context.WithTimeout(ctx, workspaceFetchLimit)
+	defer cancel()
+	backoff := pollRetryMin
+	for {
+		n, err := m.bundle(limited, cmd.Command, io.MultiWriter(f, sum), cmd.WorkspacePrepare.BundleBytes+1)
+		again, asked := passing(err)
+		if !again {
+			return n, nil, err
+		}
+		wait := max(backoff, min(asked, pollRetryMax))
+		m.logf("could not read the bundle of %s: %s; trying again in %s", cmd.Command, cleanReason(err), wait)
+		if !m.sleep(limited, wait) {
+			return n, nil, err
+		}
+		if refusal := m.workspaceBlocked(ctx, rec); refusal != nil {
+			return n, refusal, nil
+		}
+		backoff = min(2*backoff, pollRetryMax)
+		sum.Reset()
+		if err := f.Truncate(0); err != nil {
+			return 0, hostDisk(err), nil
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return 0, hostDisk(err), nil
+		}
+	}
+}
+
+// passing is whether a read of a bundle that failed with err can pass the next
+// time, and the wait that the deployment asked for, or 0.
+func passing(err error) (bool, time.Duration) {
+	var status *controlroom.StatusError
+	if errors.As(err, &status) {
+		return status.Status == http.StatusTooManyRequests || status.Status >= 500, status.RetryAfter
+	}
+	return errors.Is(err, controlroom.ErrUnreachable), 0
 }
 
 // unnamedFile makes a file in dir that only its descriptor reaches.

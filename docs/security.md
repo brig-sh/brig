@@ -2089,7 +2089,8 @@ untrusted, and git runs programs that a repository and its config name. So:
   reaches the guest before all of it was checked. The host does not look into it.
 - **The host keeps no copy.** While it checks the bundle, the bytes are in a file
   that has no name and that only the agent's user can read, outside every directory
-  a guest sees. The system frees it when the agent ends, however it ends.
+  a guest sees. The system frees it once the agent and the `hull exec` that it
+  started for the guest have ended, however they end.
 - **The workspace is in the sandbox's root filesystem**, not in a shared directory
   of the host. It goes with the sandbox. The runtime keeps that filesystem in its
   own storage on the host's disk.
