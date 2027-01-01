@@ -1632,7 +1632,7 @@ names the reason in `failure`, and a start that names the commit is then refused
 | `bundle_mismatch` | The bundle has another size or another digest than the command. |
 | `bundle_too_large` | The bundle is larger than 500 MiB. |
 | `disk_full` | The disk of the host or of the sandbox is full. |
-| `checkout_failed` | Git in the guest did not end on the commit within 10 minutes. Also a command that is too late, a second one with other args, and a prepare that was ended. The detail says which. |
+| `checkout_failed` | Git in the guest did not end on the commit within 10 minutes, or reported an error. Also a command that is too late, a second one with other args, and a prepare that was ended. The detail says which. |
 
 A stop, a remove, a kill, a credential revoke and the stop time do not wait for a
 prepare. They end it. So does an agent that stops, or dies: the next one answers the
@@ -1712,8 +1712,9 @@ otherwise, with a fixed text for the condition that failed:
   gets the same settings with `--settings`, because managed settings that the
   person's organization serves can take the place of this file.
 - The CLI is version 2.1.339 or later.
-- No settings file in the guest home names an `apiKeyHelper` or one of the
-  variables below, and there is no Anthropic profile in `~/.config/anthropic`.
+- No settings file in the guest home, and none in `.claude` of the
+  [workspace](#the-workspace-of-a-sandbox), names an `apiKeyHelper` or one of the
+  variables below. There is no Anthropic profile in `~/.config/anthropic`.
 
 A sandbox that an earlier Brig created does not meet them, so create it again. A
 person who signed in through an Anthropic profile left one in the sandbox, so its

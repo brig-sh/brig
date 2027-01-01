@@ -547,6 +547,12 @@ func TestAGuestThatDoesNotCheckTheCommitOut(t *testing.T) {
 		"a full disk that git names": {func(t *testing.T, x *workspaceEnv) {
 			shim(t, x, `case "$*" in *unbundle*) echo "`+words+`: No space left on device" >&2; exit 128 ;; esac`)
 		}, failureDiskFull, false},
+		"a file that the disk had no room for": {func(t *testing.T, x *workspaceEnv) {
+			shim(t, x, `case "$*" in *checkout*) '`+x.git+`' "$@"; echo "error: unable to write file `+words+`" >&2; exit 0 ;; esac`)
+		}, failureDiskFull, false},
+		"an error after a warning, with status 0": {func(t *testing.T, x *workspaceEnv) {
+			shim(t, x, `case "$*" in *checkout*) '`+x.git+`' "$@"; printf 'warning: w\nerror: `+words+`\n' >&2; exit 0 ;; esac`)
+		}, failureCheckoutFailed, false},
 		"another failure of git": {func(t *testing.T, x *workspaceEnv) {
 			shim(t, x, `case "$*" in *checkout*) echo `+words+` >&2; exit 28 ;; esac`)
 		}, failureCheckoutFailed, false},
@@ -750,7 +756,7 @@ func TestWhatStopsASandboxEndsItsPrepare(t *testing.T) {
 				if !waitFor(t, func() bool { return x.hasResult(cid("p1")) }) {
 					t.Fatalf("the prepare was not ended\n%s", x.out)
 				}
-				if got := managedPayload(t, x.resultFor(t, cid("p1"))); got.Confirmed || got.Result.Failure == "" {
+				if got := managedPayload(t, x.resultFor(t, cid("p1"))); got.Confirmed || got.Result.Failure != failureCheckoutFailed {
 					t.Errorf("the prepare answered %+v", got)
 				}
 				if rec, ok, _ := x.record(); ok && rec.Workspace.holds(x.commit) {
