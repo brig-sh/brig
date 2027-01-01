@@ -1426,9 +1426,11 @@ things more, and boots nothing when it cannot:
   sandbox sends and receives to a file of the host. The create is answered
   `introspection_attached` when the environment of the agent or the profile sets
   the variable. An empty value and `0` are off, and every other one is on,
-  `false` too. To go on, take it out of the environment of the host service and
-  restart the service, or out of the profile. Brig does not set it on a managed
-  host, where `brig host introspection enable` is refused.
+  `false` too. To go on, take it out of the environment of the host service, or
+  out of the profile. `brig host introspection enable` is refused on a managed
+  host, but on a Mac that had it before, Brig still sets the variable itself: also
+  delete `host/introspection-runtime.json` under the state directory. Then restart
+  the service.
 
 A version 1 create boots at most once. When the agent dies once the record is
 written, the next agent confirms a create whose start had finished. It answers
@@ -1759,8 +1761,8 @@ otherwise, with a fixed text for the condition that failed:
 
 A sandbox that an earlier Brig created does not meet them, so create it again. A
 person who signed in through an Anthropic profile left one in the sandbox, so its
-next native start is refused too. No program can start in that sandbox any more:
-remove it and create a new one.
+next native start is refused too. For a start with a sign-in, remove that sandbox
+and create a new one.
 
 The guest has 20 seconds for its part of the answer. A stop or a kill does not
 wait for it. `ANTHROPIC_*`, `CLAUDE_CODE_USE_*`, `CLAUDE_CODE_OAUTH_*`, `GH_TOKEN`
