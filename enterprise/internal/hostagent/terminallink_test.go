@@ -453,7 +453,8 @@ func TestTerminalLinkSurvivesAnAgentRestart(t *testing.T) {
 	}
 	program := x.inspect(t)
 	stop()
-	if !conn.ended() {
+	// The relay may see it a moment later.
+	if !waitFor(t, conn.ended) {
 		t.Error("the agent ended and its connection did not")
 	}
 
