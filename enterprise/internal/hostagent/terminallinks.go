@@ -60,7 +60,18 @@ type terminalHost struct {
 	// change changes the session of a boot in its record, under the lock of the
 	// sandbox. It can wait long for that lock.
 	change func(sandbox, boot string, f func(*terminalRecord) error) error
+	// permitted reports whether the managed gate is open: see
+	// managedCommander.permitted.
+	permitted func() bool
 }
+
+// open reports whether the managed gate is open. While it is closed, no grant
+// is taken, and nothing goes from a browser to the program or back. As with the
+// output of an exec, what waits goes on once the gate opens.
+//
+// It is asked before the mu of a link is taken where that can be: the lease has
+// a lock of its own, which is held while a new lease is written to disk.
+func (h *terminalHost) open() bool { return h.permitted != nil && h.permitted() }
 
 // errBootOver is why a connection ended whose boot did.
 var errBootOver = errors.New("the boot of the terminal is over")

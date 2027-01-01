@@ -4,6 +4,7 @@
 package hostagent
 
 import (
+	"errors"
 	"slices"
 	"time"
 
@@ -24,8 +25,9 @@ const (
 	// endedFor is how long the id of an ended attachment is remembered. It is
 	// longer than a grant can live by any clock that termwire accepts.
 	endedFor = 5 * time.Minute
-	// maxEarlyRenewals bounds the renewals that wait for their attachment. One
-	// comes every 20 seconds, and a grant ends after 60.
+	// maxEarlyRenewals bounds the renewals of an attachment that wait for it to
+	// open, or for the managed gate. One comes every 20 seconds, and a grant ends
+	// after 60.
 	maxEarlyRenewals = 4
 )
 
@@ -143,16 +145,19 @@ func (l *terminalLink) grant(s *relaySocket, statement, signature []byte) {
 		l.logf("refused a terminal grant for %s: %s", l.sandbox, refusalWord(err))
 		return
 	}
-	now := l.links.now()
+	now, open := l.links.now(), l.host.open()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	state := l.state(l.epoch, l.writer)
 	if v := l.viewLocked(g.Attachment); v != nil {
-		if err := termwire.CheckRenewal(g, v.grant, state, now); err != nil {
-			l.endViewLocked(v, refusalWord(err))
-			return
+		if !l.keepRenewalLocked(g) {
+			err = termwire.ErrBadRenewal
+		} else if open {
+			err = l.renewLocked(v)
 		}
-		v.grant = g
+		if err != nil {
+			l.endViewLocked(v, refusalWord(err))
+		}
 		return
 	}
 	_, ended := l.ended[g.Attachment]
@@ -165,16 +170,19 @@ func (l *terminalLink) grant(s *relaySocket, statement, signature []byte) {
 		return
 	}
 	err = termwire.CheckFirstGrant(g, state, now)
-	open := len(l.views) + len(l.pending)
+	taken := len(l.views) + len(l.pending)
 	if g.Role == hoststmt.TerminalRoleWrite && slices.ContainsFunc(l.views, (*terminalView).writes) {
-		open-- // it makes room for this one
+		taken-- // it makes room for this one
 	}
 	switch {
 	case err != nil:
 		l.refuseLocked(s, g.Attachment, refusalWord(err))
 	case ended, l.pending[g.Attachment]:
 		l.refuseLocked(s, g.Attachment, termwire.ErrBadRenewal.Reason)
-	case open >= maxAttachments:
+	case !open:
+		// Its browser comes again with another grant.
+		l.refuseLocked(s, g.Attachment, wordUnavailable)
+	case taken >= maxAttachments:
 		l.refuseLocked(s, g.Attachment, wordTooMany)
 	default:
 		l.pending[g.Attachment] = true
@@ -260,6 +268,8 @@ func (l *terminalLink) attach(s *relaySocket, statement []byte, g hoststmt.Termi
 	l.sayLocked(s, hello)
 }
 
+var errGateClosed = errors.New("the managed lease no longer allows it")
+
 // answer records a write grant and makes the hello and the keys. A refusal of
 // it is one of termwire.
 func (l *terminalLink) answer(statement []byte, g hoststmt.TerminalGrant, gen uint32) (*terminalView, relayMessage, error) {
@@ -269,6 +279,9 @@ func (l *terminalLink) answer(statement []byte, g hoststmt.TerminalGrant, gen ui
 			// another one may have come first.
 			if err := termwire.CheckFirstGrant(g, l.state(t.Epoch, t.Writer), l.links.now()); err != nil {
 				return err
+			}
+			if !l.host.open() {
+				return errGateClosed
 			}
 			t.Epoch, t.Writer = g.Epoch, g.Attachment
 			return nil
@@ -304,6 +317,11 @@ func (l *terminalLink) endViewLocked(v *terminalView, word string) {
 	l.ended[v.id] = l.links.now()
 	l.views = slices.DeleteFunc(l.views, func(o *terminalView) bool { return o == v })
 	l.queue = slices.DeleteFunc(l.queue, func(it inputItem) bool { return it.v == v })
+	delete(l.early, v.id)
+	if v.writes() && len(l.signals) > 0 && !l.host.open() {
+		// They would reach the program when the gate opens, maybe much later.
+		l.signals = nil
+	}
 	if word == "" {
 		l.logf("terminal attachment %s of %s is over", v.id, l.sandbox)
 		return
@@ -339,11 +357,28 @@ func (v *terminalView) lapsed(now time.Time) bool {
 	return now.After(v.grant.NotAfter.Add(termwire.GrantLateness))
 }
 
-func (l *terminalLink) expireLocked(now time.Time) {
-	for _, v := range slices.Clone(l.views) {
-		if v.lapsed(now) {
-			l.endViewLocked(v, termwire.ErrGrantExpired.Reason)
+// expireViewLocked ends v if its last grant is over at now. open says whether the
+// managed gate is open, and then the renewals that waited for it are judged
+// first. While it is closed the host takes no renewal, which is not the
+// browser's fault: it is told that it may attach again.
+func (l *terminalLink) expireViewLocked(v *terminalView, now time.Time, open bool) {
+	word := wordUnavailable
+	if open {
+		if err := l.renewLocked(v); err != nil {
+			l.endViewLocked(v, refusalWord(err))
+			return
 		}
+		word = termwire.ErrGrantExpired.Reason
+	}
+	if v.lapsed(now) {
+		l.endViewLocked(v, word)
+	}
+}
+
+// expireLocked ends what is over at now.
+func (l *terminalLink) expireLocked(now time.Time, open bool) {
+	for _, v := range slices.Clone(l.views) {
+		l.expireViewLocked(v, now, open)
 	}
 	for id, at := range l.ended {
 		if now.Sub(at) > endedFor && !l.pending[id] {
@@ -361,6 +396,7 @@ func (l *terminalLink) frame(message []byte) {
 		return
 	}
 	id := termwire.AttachmentID(message[4:20])
+	open := l.host.open()
 	l.mu.Lock()
 	i := slices.IndexFunc(l.views, func(v *terminalView) bool { return v.wire == id })
 	if i < 0 {
@@ -368,9 +404,7 @@ func (l *terminalLink) frame(message []byte) {
 		return
 	}
 	v := l.views[i]
-	if v.lapsed(l.links.now()) {
-		l.endViewLocked(v, termwire.ErrGrantExpired.Reason)
-	}
+	l.expireViewLocked(v, l.links.now(), open)
 	l.mu.Unlock()
 
 	f, err := v.opener.Open(message)

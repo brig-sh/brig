@@ -1624,6 +1624,12 @@ and gets the screen as it is now. So does a writer that comes back to a place
 before a question of the program to its terminal that was answered meanwhile. Its
 own terminal would answer it again, as if the person typed the answer.
 
+While the managed lease has expired or grants too little, the connection to the
+relay stays and carries no output and no input. A new attachment is turned away
+as `unavailable`, which has its browser try again. One that is open goes on when
+the lease allows it in time, and otherwise ends as `unavailable` with its last
+grant. See [the limits](security.md#the-terminal-connection-of-a-managed-host).
+
 What a person types waits while the program does not read. The supervisor takes
 about 1 MiB of it, and the agent holds 1 MiB more for the attachment. Past that
 the agent ends the attachment as `broken_stream` and drops what it holds of its

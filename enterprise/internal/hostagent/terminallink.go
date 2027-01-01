@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"slices"
 	"sync"
 	"time"
 
@@ -357,14 +358,15 @@ func (l *terminalLink) read(c *programConn) (exit termwire.Exit, ok bool) {
 
 // output takes output of the program into the ring and the screen.
 func (l *terminalLink) output(p []byte) {
+	open := l.host.open()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.cur.ring.write(p)
 	l.cur.screen.Write(p)
 	answers := l.cur.screen.Answers()
 	// The terminal of a writer answers what it is sent. Until it has its place
-	// in the output, it is sent nothing.
-	if n := len(answers); n > 0 && !l.writerLooksLocked() {
+	// in the output, and while the managed gate is closed, it is sent nothing.
+	if n := len(answers); n > 0 && !(open && l.writerLooksLocked()) {
 		l.cur.answered = l.cur.ring.end
 		if !l.cur.replaying && l.answering+n <= maxWaitingAnswers {
 			l.answering += n
@@ -421,10 +423,11 @@ func (l *terminalLink) control() {
 }
 
 func (l *terminalLink) nextControl() (c *programConn, m termsup.Message, pause time.Duration) {
+	open := l.host.open()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	switch {
-	case l.prog == nil || l.cur.exit != nil:
+	case !open || l.prog == nil || l.cur.exit != nil:
 		return nil, nil, 0
 	case l.nudge:
 		// The kernel tells a program of its size only when that changes, so one
@@ -470,10 +473,20 @@ func (l *terminalLink) input() {
 			drop()
 			start = it.start
 		}
-		for c == nil && l.wanted(it) {
+		for l.wanted(it) {
+			if it.v != nil && !l.host.open() {
+				// It closed since the piece was taken off the queue.
+				if !sleepCtx(l.ctx, l.pace.tick) {
+					break
+				}
+				continue
+			}
+			if c != nil {
+				break
+			}
 			var err error
 			if c, err = l.dialProgram(start); err == nil {
-				break
+				continue
 			}
 			if _, gone := l.programState(start); gone || !sleepCtx(l.ctx, programRetry) {
 				break
@@ -506,14 +519,26 @@ func (l *terminalLink) input() {
 	}
 }
 
-// nextInput takes the next piece of input off the queue.
+// nextInput takes the next piece of input off the queue. While the managed gate
+// is closed that is an answer of the screen model, which comes from this host: a
+// program that runs on gets it in time, as it does when nobody is attached.
 func (l *terminalLink) nextInput() (inputItem, bool) {
+	open := l.host.open()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if len(l.queue) == 0 {
 		// Without this, the queue keeps the memory of its longest time.
 		l.queue = nil
 		return inputItem{}, false
+	}
+	if !open {
+		i := slices.IndexFunc(l.queue, func(it inputItem) bool { return it.v == nil })
+		if i < 0 {
+			return inputItem{}, false
+		}
+		it := l.queue[i]
+		l.queue = slices.Delete(l.queue, i, i+1)
+		return it, true
 	}
 	it := l.queue[0]
 	l.queue[0] = inputItem{}
@@ -562,19 +587,34 @@ func (l *terminalLink) queueInputLocked(it inputItem) {
 	l.inputW.ping()
 }
 
-// tick ends the attachments whose grant has ended, sends the signs of life, and
-// writes a new size to disk.
+// tick ends the attachments whose grant has ended, sends the signs of life,
+// writes a new size to disk, and has what waits for the managed gate looked at
+// again.
 func (l *terminalLink) tick() {
 	t := time.NewTicker(l.pace.tick)
 	defer t.Stop()
+	closed := false
 	for {
 		select {
 		case <-l.ctx.Done():
 			return
 		case <-t.C:
 		}
+		open := l.host.open()
+		if closed == open {
+			closed = !open
+			if closed {
+				l.logf("the terminal of %s is held while the managed lease does not allow it; its program goes on", l.sandbox)
+			} else {
+				l.logf("the terminal of %s goes on: the managed lease allows it", l.sandbox)
+			}
+		}
+		if open {
+			l.inputW.ping()
+			l.controlW.ping()
+		}
 		l.mu.Lock()
-		l.expireLocked(l.links.now())
+		l.expireLocked(l.links.now(), open)
 		if l.unsaved && !l.saving {
 			l.unsaved, l.saving = false, true
 			size := terminalSize{Generation: int64(l.cur.n), Cols: int64(l.cur.cols), Rows: int64(l.cur.rows)}

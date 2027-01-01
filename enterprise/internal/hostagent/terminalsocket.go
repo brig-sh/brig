@@ -327,11 +327,12 @@ func (l *terminalLink) writeRelay(ctx context.Context, s *relaySocket) {
 		var text *relayMessage
 		var f viewFrame
 		var ok bool
+		open := l.host.open()
 		l.mu.Lock()
 		if len(s.texts) > 0 {
 			text, ok = &s.texts[0], true
 			s.texts = slices.Clone(s.texts[1:])
-		} else {
+		} else if open {
 			f, ok = l.nextFrameLocked()
 		}
 		l.mu.Unlock()
