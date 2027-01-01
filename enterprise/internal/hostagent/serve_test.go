@@ -880,6 +880,8 @@ func TestServeExitsCleanlyOnSIGTERM(t *testing.T) {
 	cfg := s.config(s.srv, live)
 	cfg.Now, cfg.LeaseDeps = s.cfg.Now, s.cfg.LeaseDeps
 	cfg.runtime = ofKind(cfg.runtime, "hull")
+	// A poll can be out before the signal, so what it announces is fixed too.
+	cfg.facts, cfg.contain.nativeReady = s.cfg.facts, s.cfg.contain.nativeReady
 	var killed bool
 	var mu sync.Mutex
 	cfg.contain.kill = func(string) readBack { mu.Lock(); killed = true; mu.Unlock(); return readBack{} }
