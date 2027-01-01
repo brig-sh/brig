@@ -15,6 +15,8 @@ type screen interface {
 	Resize(cols, rows uint16)
 	// Snapshot is what draws the screen as it is on an empty terminal. It has at
 	// most 2 MiB, and holds no sequence that asks the terminal a question.
+	// If the output ended inside a sequence or a character, it ends with the start
+	// of that, so that the terminal can go on from there.
 	Snapshot() []byte
 	// Answers returns what a terminal would have answered to the queries in what
 	// was written, and forgets it.

@@ -100,14 +100,33 @@ var allowed = regexp.MustCompile(`^(?:\x1b(?:` + strings.Join([]string{
 	`\[<99u`, `\[=\d+;1u`, `\[>\d+u`, `\[>4;[0-3]m`, `\[[0-6] q`,
 }, "|") + `)|\r\n|\r|\x0e|\x0f)`)
 
+// begun is every start of a sequence or a string that a snapshot may end with.
+var begun = regexp.MustCompile(`^\x1b(?:` + strings.Join([]string{
+	`[ -/]{0,3}`, `[\[P](?:0\?|[<-?]?[\d:;]*[ -/]{0,3})`,
+	`\]\?;`, `\]1?`, `\]1[0-2]`, `\]1[0-2];[^\x00-\x1f]{0,29}`,
+	`P0\?~`, `P\$q(?:\?|[ -/]{0,2}[@-~]?)`,
+}, "|") + `)$`)
+
 func checkSnapshot(t testing.TB, snap []byte) {
 	t.Helper()
 	if len(snap) > maxSnapshot {
 		t.Fatalf("a snapshot of %d bytes", len(snap))
 	}
+	// It may end inside a character.
+	for i := range min(len(snap), utf8.UTFMax) {
+		if p := snap[len(snap)-1-i:]; utf8.RuneStart(p[0]) {
+			if !utf8.FullRune(p) {
+				snap = snap[:len(snap)-len(p)]
+			}
+			break
+		}
+	}
 	for p := snap; len(p) > 0; {
 		if p[0] < ' ' {
 			n := len(allowed.Find(p[:min(len(p), 128)]))
+			if n == 0 && len(p) < 256 && begun.Match(p) {
+				return
+			}
 			if n == 0 {
 				t.Fatalf("a snapshot holds %.20q", p)
 			}
@@ -306,11 +325,167 @@ func TestSnapshotHoldsNothingElse(t *testing.T) {
 		if got, want := s.Snapshot(), screenOf(20, 3, "a").Snapshot(); !bytes.Equal(got, want) && in != "\x1b[33\x18" {
 			t.Errorf("%q changes the snapshot to\n%q\nfrom\n%q", in, got, want)
 		}
-		// An unfinished one is not in it either.
-		cut := screenOf(20, 3, "a"+in[:len(in)-1])
-		if got := cut.Snapshot(); bytes.Contains(got, []byte(secret)) || bytes.Contains(got, []byte("33")) {
-			t.Errorf("%q cut short is in the snapshot %q", in, got)
+		// Of an unfinished one it holds the start, if that is no string.
+		cut := in[:len(in)-1]
+		got, ok := bytes.CutPrefix(screenOf(20, 3, "a"+cut).Snapshot(), screenOf(20, 3, "a").Snapshot())
+		if !ok || bytes.Contains(got, []byte(secret)) || cut[1] == '[' && string(got) != cut {
+			t.Errorf("%q cut short ends the snapshot with %q", in, got)
 		}
+	}
+}
+
+// settle takes from s what a snapshot does not hold, as the package comment
+// says, so that s goes on as a terminal that got its snapshot.
+func settle(s *Screen) {
+	s.last = 0
+	s.modes.synchronized = false
+	s.main.rows[0].cont = s.main.rows[0].cont && s.history.count > 0
+	if s.history.count > 0 {
+		s.history.at(0).cont = false
+	}
+	s.alt.rows[0].cont = false
+}
+
+// goesOn has s and a new screen that got the snapshot of s read rest. After each
+// piece of it both must be the same and have given the same answers.
+func goesOn(t testing.TB, s *Screen, rest []byte, piece int) {
+	t.Helper()
+	s.Answers()
+	snap := s.Snapshot()
+	checkSnapshot(t, snap)
+	viewer := New(uint16(s.cols), uint16(s.rows))
+	viewer.Write(snap)
+	if a := viewer.Answers(); a != nil {
+		t.Fatalf("the snapshot %q is answered with %q", snap, a)
+	}
+	for read := 0; ; {
+		got, want := viewer.Snapshot(), s.Snapshot()
+		if !bytes.Equal(got, want) {
+			t.Fatalf("after a snapshot that ends with %q and then %q the screen is\n%q\nwant\n%q", snap[max(0, len(snap)-40):], rest[:read], got, want)
+		}
+		if got, want := viewer.Answers(), s.Answers(); !bytes.Equal(got, want) {
+			t.Fatalf("after a snapshot that ends with %q the answers to %q are %q, want %q", snap[max(0, len(snap)-40):], rest[:read], got, want)
+		}
+		if read == len(rest) {
+			return
+		}
+		n := min(piece, len(rest)-read)
+		viewer.Write(rest[read : read+n])
+		s.Write(rest[read : read+n])
+		read += n
+	}
+}
+
+// A viewer that gets a snapshot and the output after it sees what one sees that
+// got all of the output, wherever the two meet, and is asked the same.
+func TestOutputGoesOnAfterASnapshot(t *testing.T) {
+	long := strings.Repeat("x", 2*maxString)
+	for _, tt := range []struct {
+		name, in string
+		// answers is how many answers all of it gets.
+		answers int
+	}{
+		{"parameters", "\x1b[1;31mred\x1b[2;3Hx\x1b[;5Hy\x1b[5;Hz\x1b[00002Cw", 0},
+		{"colons", "\x1b[4:3mu\x1b[38:2::1:2:3mc\x1b[58:5:9mv\x1b[48;2;250;251;252;38;2;100;101;102;58:2::103:104:105;1;3mlonger than 64", 0},
+		{"prefix", "\x1b[?6;2004hx\x1b[>4;2m\x1b[>5u\x1b[=3;2u\x1b[<u", 0},
+		{"intermediates", "\x1b[4 qx\x1b[!py\x1b[1\"qz\x1b[?1;2$rw", 0},
+		{"character sets", "\x1b(0lqk\x1b)0\x0ex\x1b(B\x0fq\x1b#8", 0},
+		{"escape sequences", "ab\x1b7\x1b[3;4H\x1b8c\x1bMd\x1bEe\x1bc\x1b=f", 0},
+		{"C1 controls", "\u009b31mred\u009b6n\u009d0;title\u009cx\u0085y", 1},
+		{"device attributes", "a\x1b[c\x1b[0c\x1b[>c\x1b[>0cb", 4},
+		{"status", "ab\x1b[5n\x1b[6n\x1b[?6nc", 3},
+		{"modes", "a\x1b[?2004$p\x1b[4$p\x1b[?99999$pb", 3},
+		{"colours", "a\x1b]10;?\ab\x1b]11;?\x1b\\c\x1b]12;?\u009cd\x1b]10;?;?;?\ae\x1b]10;red;?\a", 7},
+		{"name, keyboard and size", "a\x1b[>q\x1b[>0q\x1b[?u\x1b[18tb", 4},
+		{"DECRQSS", "a\x1bP$qm\x1b\\b\x1bP$q q\x1b\\c\x1bP1$q\"p\u009cd\x1bP$q\x1b\\e", 4},
+		{"DECRQSS of nothing", "a\x1bP$qmm\x1b\\b\x1bP$q$$$}\x1b\\c\x1bP$q字\x1b\\d\x1bP$q" + long + "\x1b\\e", 4},
+		{"DECRQSS that ends in nothing", "a\x1bP$qm\x18b\x1bP$q" + long + "\x1ac", 0},
+		{"title", "a\x1b]0;title\ab\x1b]2;title\x1b\\c\x1b]1;icon\ad\x1b]0;漢字\u0081e", 0},
+		{"long title", "a\x1b]0;" + long + "\ab\x1b]2;" + long + "\x1b\\c", 0},
+		{"OSC that is almost a query", "a\x1b]1;?\ab\x1b]13;?\ac\x1b]110;?\ad\x1b]10;" + long + ";?\ae\x1b]?;10;?\af\x1b]\ag", 0},
+		{"query in another string", "a\x1b]0;10;?\ab\x1b]52;c;?\x1b\\c\x1b_10;?\x1b\\d\x1b]0;[6n\ae", 0},
+		{"clipboard", "a\x1b]52;c;aGVsbG8gd29ybGQ=\x1b\\b\x1b]52;c;aGk=\ac", 0},
+		{"link", "a\x1b]8;;https://example.com/10;?\x1b\\text\x1b]8;;\x1b\\b", 0},
+		{"DCS", "a\x1bPqabc\ad\x1b\\b\x1bP+q544e\x1b\\c\x1bP1;2|17/ab\x1b\\d\x1bP1:2$$$q漢\x1b\\e\x1bP1?2qx\x1b\\f", 0},
+		{"APC, PM and SOS", "a\x1b_Gf=100;AAAA\a\x1b\\b\x1b^" + long + "\x1b\\c\x1bX漢字\n\u009cd", 0},
+		{"too many parameters", "a\x1b[" + strings.Repeat("0;", maxParams-1) + "31;1mb\x1b[" + strings.Repeat("0:", maxParams+4) + "4;7mc", 0},
+		{"large numbers", "ab\x1b[99999999999Dc\x1b[0000000000000000000000000000000000000000000000000000000000000000000000002Cd", 0},
+		{"too many intermediates", "a\x1b[1$$$pb\x1b[6$$$$nc\x1b[!!pd\x1b(((0qe\x1b((0qf", 0},
+		{"no sequence", "a\x1b[1?6nb\x1b[6$6nc\x1b[1<2$mD\x1b[??6ne", 0},
+		{"C0 inside", "ab\x1b[1\n;3\r1\bmc\x1b[\x0e?\x0f6\tnd\x1b(\n0q\x1b\nEe\x1b]10\n;?\n\af", 2},
+		{"CAN inside", "a\x1b[3\x181mb\x1b(\x180c\x1b\x18Dd\x1b]10;?\x18e\x1bP1\x18qf", 0},
+		{"SUB inside", "a\x1b[3\x1a1mb\x1b(\x1a0c\x1b\x1aDd\x1b]10;?\x1ae\x1b_G\x1aqf", 0},
+		{"ESC inside", "a\x1b[3\x1b[1mb\x1b(\x1b(0q\x1b\x1b(Bq\x1b]10;?\x1b[6nc\x1b]0;t\x1b[5nd", 3},
+		{"DEL inside", "a\x1b[3\x7f1mb\x1b\x7f(0q\x1b]10;?\x7f\a", 0},
+		{"characters", "é漢e\u0301👩\u200d💻─\x1b[3é1m", 0},
+		{"no characters", "a\xe2\x82b\xf0\x9f\x91\x1b[31mc\xe2\xe2\x82\xac\xff\x80d\xc2\xc2\x9b6n\x1b[3\xe21me\x1b]0;\xf0\x9f\a\x1b]10;\xe2\x82\a\xc2", 1},
+		{"text with colours", "\x1b[1;32muser\x1b[m:\x1b[34m~\x1b[m$ ls\r\n\x1b[38;5;208mnotes.txt\x1b[0m  \x1b[48:2::40:40:60mlong-name-that-wraps\x1b[K\x1b[m\r\n", 0},
+		{"alternate screen", "a\x1b[31m\x1b[?1049h\x1b[2;3rb\x1b[?6h\x1b[6n\x1b[?1049lc", 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			whole := screenOf(20, 5, tt.in)
+			// Every answer starts with one ESC, and some end with another.
+			if n := bytes.Count(whole.Answers(), []byte("\x1b")) - bytes.Count(screenOf(20, 5, tt.in).Answers(), []byte("\x1b\\")); n != tt.answers {
+				t.Errorf("%d answers, want %d", n, tt.answers)
+			}
+			for at := range len(tt.in) + 1 {
+				// Nothing has to be settled in any of these.
+				goesOn(t, screenOf(20, 5, tt.in[:at]), []byte(tt.in[at:]), 1)
+				goesOn(t, screenOf(20, 5, tt.in[:at]), []byte(tt.in[at:]), len(tt.in))
+			}
+		})
+	}
+}
+
+// The end of a snapshot is what the program began, and nothing where that could
+// be taken for more than it is.
+func TestSnapshotEnd(t *testing.T) {
+	empty := New(20, 5).Snapshot()
+	params := strings.Repeat("65535:", maxParams-1) + "65535"
+	for _, tt := range []struct{ in, want string }{
+		{"", ""}, {"\x1b[m", ""}, {"\x1b]0;t\a", ""}, {"\x1b[3\x18", ""},
+		{"\x1b", "\x1b"}, {"\x1b(", "\x1b("}, {"\x1b((((", "\x1b(( "},
+		{"\x1b[", "\x1b["}, {"\u009b", "\x1b["}, {"\x1b[?1;;20", "\x1b[?1;;20"}, {"\x1b[4:", "\x1b[4:"}, {"\x1b[:;", "\x1b[:;"},
+		{"\x1b[1\a;\x002 \a", "\x1b[1;2 "}, {"\x1b[6$$$", "\x1b[6$$ "}, {"\x1b[6?6", "\x1b[0?"},
+		{"\x1b[" + params + "9", "\x1b[" + params}, {"\x1b[" + params + ";12;13", "\x1b[" + params + ";"},
+		{"\x1b]", "\x1b]"}, {"\x1b]1", "\x1b]1"}, {"\x1b]11;?", "\x1b]11;?"}, {"\x1b]10;?;", "\x1b]10;?;"},
+		{"\x1b]5", noOSC}, {"\x1b]13", noOSC}, {"\x1b]104", noOSC}, {"\x1b]52;c;aGk=", noOSC}, {"\x1b]8;;http:", noOSC}, {"\x1b]0;t", noOSC},
+		{"\x1b]10;" + strings.Repeat("?", maxString), noOSC},
+		{"\x1bP", "\x1bP"}, {"\x1bP1$", "\x1bP1$"}, {"\x1bPq#0", noString}, {"\x1b_G", noString}, {"\x1b^", noString}, {"\x1bX", noString},
+		{"\x1bP$q", "\x1bP$q"}, {"\x1bP$q ", "\x1bP$q "}, {"\x1bP$q q", "\x1bP$q q"}, {"\x1bP$qmm", "\x1bP$q?"},
+		{"\xe6\xbc", "\xe6\xbc"}, {"\x1b[1\xe6", "\x1b[1\xe6"}, {"\x1b]0;t\xc2", noOSC + "\xc2"},
+	} {
+		s := screenOf(20, 5, tt.in)
+		got, ok := bytes.CutPrefix(s.Snapshot(), empty)
+		if !ok || string(got) != tt.want {
+			t.Errorf("after %q the snapshot ends with %q, want %q", tt.in, got, tt.want)
+		}
+		checkRoundTrip(t, s, "\x1b[?1049h")
+	}
+}
+
+// The end counts toward the limit, and is there however little room is left.
+func TestSnapshotEndFits(t *testing.T) {
+	s := New(100, 50)
+	for i := range 100 * 1100 {
+		n := itoa(100 + i%2)
+		s.Write([]byte("\x1b[38;2;" + n + ";100;100;48;2;" + n + ";100;100;58:2::" + n + ":100:100mx"))
+	}
+	end := "\x1b[" + strings.Repeat("65535;", maxParams-1) + "65535$$"
+	s.Write([]byte("\x1b[H"))
+	least := maxSnapshot
+	// Each step takes less from the screen than the end is long, and all of them
+	// more than a line above it is, so that one leaves less room than the end takes.
+	for range 50 {
+		s.Write([]byte("\x18\x1b[mxx" + end))
+		snap := s.Snapshot()
+		if len(snap) > maxSnapshot || !bytes.HasSuffix(snap, []byte(end)) {
+			t.Fatalf("a snapshot of %d bytes ends with %q", len(snap), snap[len(snap)-20:])
+		}
+		least = min(least, maxSnapshot-len(snap))
+	}
+	if least >= len(end) {
+		t.Errorf("%d bytes were left at least, which does not test the limit", least)
 	}
 }
 

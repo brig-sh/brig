@@ -37,8 +37,21 @@ const (
 	onlyASCII
 )
 
+// The starts of a sequence and of two strings that mean nothing. A terminal
+// reads what follows to the end that the sequence or string has, and drops it.
+const (
+	// A '?' after a parameter is an error, for which a terminal ignores the rest.
+	noSequence = "0?"
+	// A terminal looks for a number here.
+	noOSC = "\x1b]?;"
+	// It also stands for an APC, a PM and a SOS string, as all of them end alike.
+	noString = "\x1bP" + noSequence + "~"
+	// A terminal says of this request that it is not valid, as the model does.
+	noRequest = "?"
+)
+
 // writer builds a snapshot. Only fixed text, numbers and the characters of
-// cells go into it.
+// cells go into it, and at its end what begun writes.
 type writer struct {
 	b    []byte
 	cols int
@@ -53,22 +66,25 @@ type writer struct {
 // same size, whatever that terminal showed before. See "The snapshot" in the
 // package comment.
 func (s *Screen) Snapshot() []byte {
+	var end writer
+	end.begun(&s.parser)
 	// One buffer serves every try and the lines above. In full, the largest
 	// screen is a hundred times what fits.
-	w := &writer{cols: s.cols, room: maxSnapshot - len(startOver)}
+	w := &writer{cols: s.cols, room: maxSnapshot - len(startOver) - len(end.b)}
 	s.screens(w, everything)
 	for d := everything + 1; len(w.b) > w.room && d <= onlyASCII; d++ {
 		w.b, w.pen = w.b[:0], attr{}
 		s.screens(w, d)
 	}
 	ends := s.above(w)
-	b := make([]byte, 0, len(startOver)+ends[len(ends)-1])
+	b := make([]byte, 0, len(startOver)+ends[len(ends)-1]+len(end.b))
 	b = append(b, startOver...)
 	// The newest line was written first.
 	for i := len(ends) - 1; i > 0; i-- {
 		b = append(b, w.b[ends[i-1]:ends[i]]...)
 	}
-	return append(b, w.b[:ends[0]]...)
+	b = append(b, w.b[:ends[0]]...)
+	return append(b, end.b...)
 }
 
 // above writes as many of the newest lines above the main screen as fit, each
@@ -451,4 +467,95 @@ func (w *writer) color(c color, base int) {
 		w.num(n & 255)
 	}
 	w.add(";")
+}
+
+// begun writes the start of the sequence, the string and the character that the
+// output ended in. Without it, a terminal would show the rest as text, and would
+// not be asked a query that ends there. C0 controls inside a sequence have run
+// already, and the parser does not hold them.
+func (w *writer) begun(ps *parser) {
+	start := "\x1b["
+	if ps.dcs {
+		start = "\x1bP"
+	}
+	switch ps.state {
+	case escape, escapeInter:
+		w.add("\x1b")
+		w.inter(ps)
+	case seqEntry, seqParam, seqInter:
+		w.add(start)
+		w.params(ps)
+		w.inter(ps)
+	case seqIgnore:
+		w.add(start + noSequence)
+	case inOSC:
+		// Any other OSC is dropped: a part of a title or of what goes to the
+		// clipboard must not be taken for the whole.
+		if str := ps.str[:ps.strN]; !ps.strLong && maybeColors(str) {
+			w.add("\x1b]")
+			w.b = append(w.b, str...)
+		} else {
+			w.add(noOSC)
+		}
+	case inDCS, inString:
+		switch str := ps.str[:ps.strN]; {
+		case !ps.status:
+			w.add(noString)
+		case !ps.strLong && maybeRequest(str):
+			w.add("\x1bP$q")
+			w.b = append(w.b, str...)
+		default:
+			w.add("\x1bP$q" + noRequest)
+		}
+	}
+	w.b = append(w.b, ps.split[:ps.splitN]...)
+}
+
+// params writes the prefix and the parameters of a sequence that is not over.
+func (w *writer) params(ps *parser) {
+	if ps.prefix != 0 {
+		w.b = append(w.b, ps.prefix)
+	}
+	for i, v := range ps.params[:ps.paramsN] {
+		switch {
+		case i == 0:
+		case ps.joined>>i&1 != 0:
+			w.add(":")
+		default:
+			w.add(";")
+		}
+		if v >= 0 {
+			w.num(int(v))
+		}
+	}
+	if ps.full {
+		// One too many, so that the digits that follow are not for the last one.
+		w.add(";")
+	}
+}
+
+// inter writes the intermediate bytes of a sequence that is not over.
+func (w *writer) inter(ps *parser) {
+	w.b = append(w.b, ps.inter[:min(ps.interN, maxInter)]...)
+	if ps.interN > maxInter {
+		// Whatever the others were, there are too many.
+		w.add(" ")
+	}
+}
+
+// maybeColors reports whether an OSC that starts with str can be a colour query.
+func maybeColors(str []byte) bool {
+	return (len(str) < 1 || str[0] == '1') &&
+		(len(str) < 2 || str[1] >= '0' && int(str[1]-'0') < len(defaultColors)) &&
+		(len(str) < 3 || str[2] == ';')
+}
+
+// maybeRequest reports whether a DECRQSS that starts with str can be valid. What
+// it asks for is the end of a sequence: intermediate bytes and a final one.
+func maybeRequest(str []byte) bool {
+	n := 0
+	for n < len(str) && n < maxInter && str[n] >= ' ' && str[n] < '0' {
+		n++
+	}
+	return n == len(str) || n == len(str)-1 && str[n] >= '@' && str[n] <= '~'
 }

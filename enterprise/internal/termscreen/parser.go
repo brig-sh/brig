@@ -12,8 +12,8 @@ const (
 	maxParams = 32
 	maxParam  = 65535
 	maxInter  = 2
-	// maxString is how much of an OSC is kept, enough for a colour query. No
-	// other string is kept at all.
+	// maxString is how much of an OSC or a DECRQSS is kept, enough for a query.
+	// No other string is kept at all.
 	maxString = 32
 )
 
@@ -90,7 +90,7 @@ func (s *Screen) Write(p []byte) {
 			}
 		case inOSC, inDCS, inString:
 			if n := plain(p); n > 0 {
-				if ps.state == inOSC {
+				if ps.state == inOSC || ps.status {
 					ps.store(p[:n])
 				}
 				p = p[n:]

@@ -660,7 +660,10 @@ func (l *terminalLink) snapshotLocked(v *terminalView) {
 	if v.writes() {
 		l.answerUnsentLocked()
 	}
-	b := l.cur.screen.Snapshot()
+	// The output that v got may end inside a string. The ESC that a snapshot
+	// starts with would end it, and a terminal would then answer a question whose
+	// answer the model gave. CAN cancels it.
+	b := append([]byte{0x18}, l.cur.screen.Snapshot()...)
 	v.snapshot = nil
 	// An empty one is one part too.
 	for {
