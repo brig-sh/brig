@@ -166,22 +166,9 @@ func (l *terminalLink) connect() {
 		if l.ctx.Err() != nil {
 			return
 		}
-		wait := l.pace.backoffMin
-		if low := delay / 2; low > wait {
-			wait = low
-		}
-		wait += rand.N(max(delay-wait, 0) + 1)
 		up := time.Since(began) >= l.pace.stable
-		switch {
-		case end.code == websocket.CloseNormalClosure && !end.told:
-			// A newer connection has the session, maybe of another agent.
-			// Coming back at once would take it away again.
-			wait = l.pace.backoffMax
-		case up && end.code != websocket.CloseTryAgainLater:
-			delay = l.pace.backoffMin
-		default:
-			delay = min(2*delay, l.pace.backoffMax)
-		}
+		var wait time.Duration
+		wait, delay = l.pace.reconnect(delay, up, end)
 		// A relay that is down for a day is one line.
 		if up || end.why != said {
 			said = end.why
@@ -191,6 +178,24 @@ func (l *terminalLink) connect() {
 			return
 		}
 	}
+}
+
+// reconnect is the wait after a connection that ended so, and the delay to pass
+// for the one after it. up says that it was there for stable.
+func (p terminalPace) reconnect(delay time.Duration, up bool, end socketEnd) (wait, next time.Duration) {
+	if end.code == websocket.CloseNormalClosure && !end.told {
+		// A newer connection has the session, maybe of another agent. Coming
+		// back at once would take it away again.
+		return p.backoffMax, delay
+	}
+	if up && end.code != websocket.CloseTryAgainLater {
+		// Before the wait is drawn: what came before this connection does not
+		// hold up the one after it.
+		delay = p.backoffMin
+	}
+	wait = max(p.backoffMin, delay/2)
+	wait += rand.N(max(delay-wait, 0) + 1)
+	return wait, min(2*delay, p.backoffMax)
 }
 
 // serveRelay is one connection to the relay, from the dial to its end.
