@@ -86,6 +86,8 @@ type createRequest struct {
 	// Booted is told of the boot as soon as the runtime made it, before the
 	// guest answers.
 	Booted func(wrap.BootedRun)
+	// Answered is told once the guest of that boot answers.
+	Answered func()
 }
 
 // loadedSandbox is a sandbox the loader resolved and has not started. The
@@ -205,6 +207,7 @@ func (o sandboxOps) loadConfig(req createRequest) (*wrap.Config, error) {
 				req.Booted(b)
 			}
 		},
+		Answered: req.Answered,
 	}, full)
 	if err != nil {
 		return nil, err
@@ -794,6 +797,7 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 		return refused(failureIntrospectionAttached, introspectEnv+" is on in the environment of the agent, so the runtime would write what the sandbox sends and receives to this host. Take it out of the environment of the host service, delete host/introspection-runtime.json in the state directory of brig if it is there, and restart the service")
 	}
 	running := m.createOf(cmd.Sandbox)
+	times := running.times
 	// The lease request ends with the agent or with the create.
 	fetch, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -852,7 +856,9 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	var journalErr error
 	loaded, err := m.load(createRequest{Ctx: startCtx, Profile: a.Profile, Name: a.Name, Home: m.homes.path(cmd.Sandbox), CPUs: a.CPUs, MemMB: a.MemMB, Policies: set,
 		NoHostCredentials: v1 != nil,
+		Answered:          func() { times.answered = m.now() },
 		Booted: func(b wrap.BootedRun) {
+			times.booted = m.now()
 			// First, so that an agent that dies after this finds that the
 			// sandbox is this create's to remove. A write that fails is only
 			// logged: rec keeps the time for this agent, and the create is

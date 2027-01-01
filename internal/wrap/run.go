@@ -812,6 +812,9 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// to find out.
 	c.rememberSession()
 	answered := c.waitReady()
+	if answered && c.answeredHook != nil {
+		c.answeredHook()
+	}
 	// Before the credentials: a run told to end hands the guest none.
 	if err := c.ended(); err != nil {
 		return err
