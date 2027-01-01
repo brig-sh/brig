@@ -456,7 +456,7 @@ func (s *Screen) csiInter(b byte) {
 	}
 	switch {
 	case ps.inter[0] == '$' && b == 'p':
-		s.reportMode(ps.arg(0))
+		s.reportMode(ps.number(0))
 	case ps.prefix != 0:
 	case ps.inter[0] == ' ' && b == 'q':
 		if n := ps.arg(0); n <= 6 {

@@ -66,9 +66,12 @@
 // Snapshot returns at most 2 MiB that draw the present state on a terminal of
 // the same size, a new one or one that showed something else. It is made of a
 // fixed set of sequences, numbers and the characters of the cells, and copies
-// nothing else that the program wrote. None of the sequences makes a terminal
-// answer. It holds, in this order:
+// nothing else that the program wrote, apart from the start of what the output
+// ended in. None of the sequences makes a terminal answer. It holds, in this
+// order:
 //
+//   - CAN, as the terminal may be inside a string: an ESC would end that, and the
+//     terminal would answer a query that the model has answered;
 //   - a reset: the main screen, no modes, nothing on the screen or above it;
 //   - the lines above the main screen, and that screen;
 //   - the alternate screen, if it is shown;
@@ -77,7 +80,24 @@
 //   - the position of the cursor, and the last character of the line again if
 //     the next one is to wrap, which is the only way to say so;
 //   - what would change that character, and so comes after it: the attributes,
-//     the character sets, IRM, LNM, DECAWM and whether the cursor is seen.
+//     the character sets, IRM, LNM, DECAWM and whether the cursor is seen;
+//   - the start of the sequence or string, and of the character, that the output
+//     ended inside, if it did.
+//
+// With that start, a terminal that gets the output from there on after the
+// snapshot reads the rest as one that got all of it. A query that the model
+// answers is asked there if its last byte is in the rest, and not if it is in
+// what came before. Another query is lost if the output ended inside it and it is
+// in a string, as one of OSC 4 for the palette is.
+//
+// The start of a control sequence has its parameters as the model read them,
+// without the C0 controls in it, which have run. One that the model ignores gets
+// a start that a terminal ignores too. So does a string, which is then read to
+// its end and dropped: a part of a title, a link or a text for the clipboard must
+// do nothing. Two kinds of string are there as they came, as the terminal has to
+// answer them: an OSC of up to 32 bytes that can be a query for colours, and a
+// DECRQSS. A DECRQSS that asks for no end of a sequence gets a request that is
+// not valid either.
 //
 // A line that wrapped is written so that the terminal wraps it itself, and
 // knows that the two lines are one. A terminal that lacks a mode ignores it.
@@ -92,9 +112,9 @@
 //
 // A snapshot of its own snapshot is the same bytes. It does not hold the tab
 // stops to the right of the screen, which no sequence can set, so they are gone
-// if the terminal gets wider later. It does not say that the output ended inside
-// a sequence or a character. If it did, a terminal that gets the output from
-// there on after the snapshot shows the rest as text.
+// if the terminal gets wider later. Nor does it hold the character printed last,
+// so a REP that the output goes on with repeats nothing, or that the first line
+// goes on from one that is gone, which shows if that line moves down later.
 //
 // # Queries
 //

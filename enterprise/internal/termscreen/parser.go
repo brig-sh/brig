@@ -3,17 +3,22 @@
 
 package termscreen
 
-import "unicode/utf8"
+import (
+	"math"
+	"unicode/utf8"
+)
 
 const (
-	// maxParams, maxParam and maxInter bound what a control sequence holds.
-	// Parameters past the bound are dropped, a larger number becomes maxParam,
-	// and a sequence with more intermediate bytes does nothing.
+	// maxParams and maxInter bound what a control sequence holds. Parameters past
+	// the bound are dropped, and a sequence with more intermediate bytes does
+	// nothing. A number over maxNumber is read as that, as xterm.js reads it, and
+	// is maxParam to everything but an answer that repeats it.
 	maxParams = 32
 	maxParam  = 65535
+	maxNumber = math.MaxInt32
 	maxInter  = 2
-	// maxString is how much of an OSC is kept, enough for a colour query. No
-	// other string is kept at all.
+	// maxString is how much of an OSC or a DECRQSS is kept, enough for a query.
+	// No other string is kept at all.
 	maxString = 32
 )
 
@@ -90,7 +95,7 @@ func (s *Screen) Write(p []byte) {
 			}
 		case inOSC, inDCS, inString:
 			if n := plain(p); n > 0 {
-				if ps.state == inOSC {
+				if ps.state == inOSC || ps.status {
 					ps.store(p[:n])
 				}
 				p = p[n:]
@@ -175,6 +180,9 @@ func (s *Screen) step(r rune) {
 		case ps.state == inOSC && r == '\a':
 			s.endString()
 			ps.state = ground
+		case ps.state == inDCS && ps.status:
+			// Some terminals take it for a part of the request.
+			ps.store([]byte{byte(r)})
 		case ps.state >= inOSC || ps.state >= seqEntry && ps.dcs:
 		default:
 			s.control(byte(r))
@@ -193,7 +201,11 @@ func (s *Screen) step(r rune) {
 	}
 	if ps.state >= inOSC {
 		// A character here is one that plain stopped at, or DEL.
-		ps.strLong = ps.strLong || r != 0x7f
+		if r == 0x7f {
+			ps.store([]byte{byte(r)})
+			return
+		}
+		ps.strLong = true
 		return
 	}
 	if r == 0x7f {
@@ -289,7 +301,7 @@ func (ps *parser) param(b byte) {
 	}
 	if b <= '9' {
 		v := &ps.params[ps.paramsN-1]
-		*v = min(max(*v, 0)*10+int32(b-'0'), maxParam)
+		*v = int32(min(int64(max(*v, 0))*10+int64(b-'0'), maxNumber))
 		return
 	}
 	if ps.paramsN == maxParams {
@@ -304,7 +316,10 @@ func (ps *parser) param(b byte) {
 }
 
 // arg returns a parameter, 0 when it was left out.
-func (ps *parser) arg(i int) int {
+func (ps *parser) arg(i int) int { return min(ps.number(i), maxParam) }
+
+// number is arg with the number as it came.
+func (ps *parser) number(i int) int {
 	if i >= ps.paramsN {
 		return 0
 	}

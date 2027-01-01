@@ -103,7 +103,10 @@ type Alive struct {
 	HostTime uint64 // Unix seconds
 }
 
-// Started says that a new generation runs.
+// Started says that a new generation runs. The output or the snapshot of the one
+// before can have ended inside a sequence, also inside a question to the
+// terminal. So a viewer writes CAN to its terminal and then resets it, before
+// any output of the new one.
 type Started struct{ Generation uint32 }
 
 // Diff is one part of the diff of the workspace.

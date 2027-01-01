@@ -15,6 +15,18 @@ import (
 func fuzzScreen(t *testing.T, out []byte, cols, rows uint8, seed uint64) {
 	rng := rand.New(rand.NewPCG(seed, 1))
 	size := func(n uint8) uint16 { return uint16(n) % 48 }
+
+	// A viewer comes at any byte.
+	s, at := New(size(cols), size(rows)), rng.IntN(len(out)+1)
+	s.Write(out[:at/2])
+	if seed%3 != 0 {
+		s.Resize(uint16(rng.IntN(48)), uint16(rng.IntN(48)))
+	}
+	s.Write(out[at/2 : at])
+	settle(s)
+	// In at most 32 pieces, as each costs two snapshots.
+	goesOn(t, s, out[at:], 1+(len(out)-at)/32+rng.IntN(len(out)-at+1))
+
 	whole, split := New(size(cols), size(rows)), New(size(cols), size(rows))
 	for len(out) > 0 {
 		// A third of the inputs is never resized.
