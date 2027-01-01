@@ -160,6 +160,9 @@ func (m *managedCommander) settleWorkspace(ctx context.Context, cmd hoststmt.Man
 	switch {
 	case err != nil:
 		return m.leaveTerminal(cmd, "the sandbox record could not be read", err)
+	case gone != nil && errors.Is(context.Cause(ctx), errPrepareEnded):
+		// A remove ended it, and then took the record.
+		return prepareEnded(ctx).answer(record), true
 	case gone != nil:
 		// There is no record of the boot to write to.
 		gone.failure = failureWrongBoot
@@ -400,7 +403,9 @@ func (o *shortOutput) Write(p []byte) (int, error) {
 //
 // mkdir fails on whatever is there already, a link too, so git never runs in a
 // repository that somebody else made. Git says of some failed writes only that they
-// failed, so a full disk is looked for once more.
+// failed, so a full disk is looked for once more. A checkout that cannot write a
+// file says so, leaves it short, goes on and exits 0, so an error line counts as a
+// failure whatever the status.
 const workspaceScript = `dir=$1 commit=$2 format=$3
 git() {
 	env -i PATH="$PATH" LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
@@ -409,9 +414,11 @@ git() {
 }
 take() { cat >"$dir/.git/bundle"; }
 step() {
-	why=$("$@" 2>&1 >/dev/null) && return
+	why=$("$@" 2>&1 >/dev/null) && case "
+$why" in *"
+error: "*) ;; *) return ;; esac
 	status=1
-	case $why in *'No space left on device'*|*'Disk quota exceeded'*) status=28 ;; esac
+	case $why in *'No space left on device'*|*'Disk quota exceeded'*|*'unable to write file'*) status=28 ;; esac
 	[ ! -d "$dir/.git" ] || head -c 1048576 /dev/zero 2>/dev/null >"$dir/.git/space" || status=28
 	rm -rf "$dir"
 	exit $status

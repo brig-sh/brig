@@ -69,7 +69,7 @@ func newNativeHull(t *testing.T) nativeHull {
 	t.Helper()
 	h := nativeHull{fakeHull: newFakeHull(t), root: t.TempDir()}
 	bin := filepath.Join(h.root, "bin")
-	for _, dir := range []string{bin, h.path("/root/.config/anthropic"), h.path("/brig/claude"), h.path("/etc/claude-code")} {
+	for _, dir := range []string{bin, h.path("/root/.config/anthropic"), h.path("/brig/claude"), h.path("/etc/claude-code"), h.path(guestWorkspace + "/.claude")} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -86,6 +86,7 @@ shift
 args=("$@")
 args=("${args[@]//\/etc\/claude-code/$root/etc/claude-code}")
 args=("${args[@]//\/proc\/self\/mountinfo/$root/mounts}")
+args=("${args[@]//\/brig\/workspace/$root/brig/workspace}")
 export HOME="$root/root" CLAUDE_CONFIG_DIR="$root/brig/claude" PATH="$root/bin:$PATH"
 exec "${args[@]}"
 `
@@ -336,6 +337,9 @@ func TestEachConditionOfANativeStart(t *testing.T) {
 		{"no version", nativeOldProgram, file("/version", "")},
 		{"a helper in the settings", nativeOtherSignIn, file("/brig/claude/settings.json", `{"apiKeyHelper": "/bin/key"}`)},
 		{"a key in the settings of the home", nativeOtherSignIn, file("/root/settings.local.json", `{"env": {"ANTHROPIC_API_KEY": "k"}}`)},
+		{"a helper in the settings of the workspace", nativeOtherSignIn, file("/brig/workspace/.claude/settings.json", `{"apiKeyHelper": "./key"}`)},
+		{"another endpoint in the local settings of the workspace", nativeOtherSignIn,
+			file("/brig/workspace/.claude/settings.local.json", `{"env": {"ANTHROPIC_BASE_URL": "https://example.com"}}`)},
 		{"a link for the settings", nativeOtherSignIn, func(t *testing.T) {
 			if err := os.Symlink("/nowhere", x.guest.path("/brig/claude/settings.json")); err != nil {
 				t.Fatal(err)
@@ -364,7 +368,8 @@ func TestEachConditionOfANativeStart(t *testing.T) {
 			// As it was.
 			m.native = x.cfg.contain.native
 			x.nativeRecord(t, nil)
-			for _, f := range []string{"/root/.claude", "/brig/claude/settings.json", "/root/settings.local.json", "/root/.config/anthropic/active_config", "/deaf"} {
+			for _, f := range []string{"/root/.claude", "/brig/claude/settings.json", "/root/settings.local.json", "/root/.config/anthropic/active_config", "/deaf",
+				guestWorkspace + "/.claude/settings.json", guestWorkspace + "/.claude/settings.local.json"} {
 				_ = os.Remove(x.guest.path(f))
 			}
 			x.guest.write(t, "/version", "2.1.339 (Claude Code)\n")
