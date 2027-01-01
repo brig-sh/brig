@@ -1597,8 +1597,6 @@ These are its limits:
 - **A lost program may still run in the sandbox.** The host cannot tell. The
   next generation can then run beside what is left of it.
 - **The sandbox stays up** after an end, until a stop or its stop time.
-- **Nobody can reach the terminal through the Control Room yet.** This version
-  of Brig starts, reports and ends the program, and connects no one to it.
 - **It runs on hull alone**, and on macOS not on every hull: see
   [Which hull it needs](#which-hull-it-needs).
 - **A refusal ends the programs of its own deployment.** On a host enrolled with
