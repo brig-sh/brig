@@ -600,7 +600,23 @@ func (r *reader) mounts(n node) ([]Mount, error) {
 		targets[m.Target] = true
 		out = append(out, m)
 	}
-	return out, nil
+	return out, volumesApart(out)
+}
+
+// volumesApart refuses a volume inside a directory of the project. Nothing is
+// mounted for a volume: the service writes to the directory its image has at
+// that path. Inside a mount that is the project's own directory, read-only, so
+// the service would fail on its first write, far from the cause.
+func volumesApart(mounts []Mount) error {
+	for _, v := range mounts {
+		for _, m := range mounts {
+			if v.Volume && !m.Volume && strings.HasPrefix(v.Target, m.Target+"/") {
+				return fmt.Errorf("volume %q is inside %q, where %q of the project is mounted read-only, so the service "+
+					"could not write to it; brig does not support a volume there", v.Target, m.Target, m.Source)
+			}
+		}
+	}
+	return nil
 }
 
 // mount reads one entry. A directory of the project is always mounted

@@ -365,6 +365,36 @@ func TestVolumes(t *testing.T) {
 	}
 }
 
+// A volume inside a mount would be the project's directory, read-only, while
+// the plan calls it a volume.
+func TestAVolumeInsideAMountIsRefused(t *testing.T) {
+	for _, body := range []string{
+		"volumes: ['./web:/app', /app/node_modules]",
+		"volumes: [/app/node_modules, './web:/app']",
+		"volumes: ['./web:/app/', /app/./a/b/]",
+		"volumes: ['./web:/app', 'v:/app/node_modules']",
+		"volumes: [{type: bind, source: ./web, target: /app}, {type: volume, target: /app/node_modules}]",
+	} {
+		_, err := load("volumes: {v: }\n"+one(body), Options{})
+		wantErr(t, err, `inside "/app", where "web" of the project`)
+	}
+	_, err := load(one("volumes: ['./web:/app', /app/node_modules]"), Options{})
+	wantErr(t, err, `volume "/app/node_modules"`)
+
+	// A name that only starts the same is another directory, and a mount
+	// inside a volume hides nothing that the service writes.
+	for _, body := range []string{
+		"volumes: ['./web:/app', /app2]",
+		"volumes: ['./web:/app/conf', /app]",
+		"volumes: [/app, /app/cache]",
+		"volumes: ['./web:/app', './conf:/app/conf']",
+	} {
+		if s := mustLoad(t, one(body), Options{}); len(s.Services[0].Mounts) != 2 {
+			t.Errorf("%s: got %+v", body, s.Services[0].Mounts)
+		}
+	}
+}
+
 func TestScalars(t *testing.T) {
 	for body, want := range map[string]string{
 		"environment: {A: 0600}":               "0600 is a number YAML may rewrite; quote it",

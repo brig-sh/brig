@@ -390,7 +390,9 @@ service with `build:` as long as the stack leaves it out.
   path through a link, and a single file. Put a file in a directory of its
   own and mount that.
 - **Volumes.** A named volume starts empty, and its data goes when the
-  service stops. Two services cannot mount one volume.
+  service stops. Two services cannot mount one volume. Brig refuses a volume
+  inside a directory that the service mounts, such as `/app/node_modules` with
+  `./web:/app`.
 - **Size.** A service gets 1024 MB and 1 vCPU, unless the file sets
   `mem_limit` or `cpus`. A part of a CPU counts as a whole one.
 - **Limits.** A stack has at most 24 services, and a service at most 64
