@@ -1611,6 +1611,22 @@ file. Before the boot, Brig reads the manifest by the verified digest and
 compares the kernel and initrd it boots with that list.
 `brig: image and boot assets verified` appears only after both files match.
 
+A process that starts many sandboxes, such as `brigd`, remembers in memory
+that the signature of a bundle verified, and the digests its manifest lists,
+for at most 5 minutes after that check. So a bundle tag that moves, or a
+signature that is withdrawn, is noticed at most 5 minutes late by a process
+that already verified that bundle.
+
+- Only a signature that verified is remembered, for the same reference,
+  digest, mode and trust policy. Every other result is checked again on the
+  next start.
+- The kernel and initrd on disk are still hashed on every start. A file that
+  differs ends the remembered check, and that start checks the signature
+  again.
+- Nothing is written to disk, so a `brig run` of its own always makes the
+  whole check.
+- A directory named in `BRIG_BOOT_ASSETS` is never remembered.
+
 Brig refuses a registry answer that is not that digest, an index, a
 redirect loop, or a token realm or redirect over plain http.
 

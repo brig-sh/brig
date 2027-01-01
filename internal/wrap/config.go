@@ -273,6 +273,13 @@ type Config struct {
 	// verified (#234).
 	bundleRef    string
 	bundleDigest string
+	// bundleFiles are the digests that bundle's registry manifest lists, and
+	// bundleFilesErr why they could not be read.
+	bundleFiles    verify.BootDigests
+	bundleFilesErr error
+	// bundleMemo is the key of the remembered check the fields above came
+	// from, and nil when this run made the check or waited for it.
+	bundleMemo *bootCheckKey
 	// imageCheck is what the guest image check of this run found, nil when
 	// none ran. The boot record reads it; see recordBoot.
 	imageCheck *verify.Result
