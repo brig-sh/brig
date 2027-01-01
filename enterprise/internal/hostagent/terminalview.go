@@ -75,7 +75,6 @@ type terminalView struct {
 	aliveAt     time.Time
 
 	waiting int // the cost of its input on the queue
-	deaf    bool
 
 	// resume is where the browser asked to go on from, until the answer to that
 	// is chosen. resumed is set from the first frame on.

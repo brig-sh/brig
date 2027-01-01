@@ -294,37 +294,49 @@ func (x *linkEnv) blocked(t *testing.T) (open func()) {
 	}
 }
 
-// flooded types more than all the places that input can wait in hold.
-func (b *browser) flooded() {
+const paste = 60000
+
+// pasted types n pastes, which are all of the letter that blocked leaves out.
+func (b *browser) pasted(n int) {
 	b.t.Helper()
-	paste := strings.Repeat("a", 60000)
-	for range 60 {
-		b.typed(1, paste)
-	}
-	if !waitFor(b.t, func() bool { return b.x.logged("no more is taken from it") }) {
-		b.t.Fatalf("the input that waits has no bound\n%s", b.x.out)
+	for range n {
+		b.typed(1, strings.Repeat("a", paste))
 	}
 }
 
+// backedUp types more than a supervisor takes for a program that does not read,
+// and less than an attachment may have waiting, and returns once the supervisor
+// has all that it takes at once.
+func (b *browser) backedUp() {
+	b.t.Helper()
+	const taken = (1 << 20) / paste
+	// In two steps, as the agent passes it on more slowly than it comes.
+	b.pasted(taken / 2)
+	b.acked(taken / 2)
+	b.pasted(taken - taken/2)
+	b.acked(taken)
+	b.pasted(8)
+}
+
 // A program that does not read holds up its input alone: a resize, a renewal
-// and the output go on, the input that waits is bounded, and a new writer ends
-// the old one, whose input that still waited is dropped.
+// and the output go on, and a new writer ends the old one, whose input that
+// still waited is dropped.
 func TestTerminalLinkInputOfAProgramThatDoesNotRead(t *testing.T) {
 	x := newLinkEnv(t)
 	open := x.blocked(t)
 	conn, _ := x.up(t)
 	b := x.browser(t, conn, 1, writes, 1).attach().resume(0, 0)
 	b.sees("ready")
-	b.flooded()
+	b.backedUp()
 	b.send(1, 0, termwire.Resize{Cols: 90, Rows: 30})
 	b.sees("size 30 90")
 	b.renew()
 	b.send(1, 0, termwire.Resize{Cols: 91, Rows: 31})
 	b.sees("size 31 91")
+	old := b.typed(1, "OLD\n")
 
 	next := x.browser(t, conn, 2, writes, 2).attach().resume(0, 0)
 	conn.closed(t, b.id, "superseded")
-	b.typed(1, "OLD\n")
 	n := next.typed(1, "NEW\n")
 	open()
 	next.acked(n)
@@ -333,8 +345,38 @@ func TestTerminalLinkInputOfAProgramThatDoesNotRead(t *testing.T) {
 		t.Error("input of the old writer was applied after the new one came")
 	}
 	b.look()
-	if last := b.inputs - 1; slices.ContainsFunc(b.seen, func(f seenFrame) bool { return f.Type == termwire.TypeInputAck && f.Position >= last }) {
+	if slices.ContainsFunc(b.seen, func(f seenFrame) bool { return f.Type == termwire.TypeInputAck && f.Position >= old }) {
 		t.Error("input that was dropped was acknowledged")
+	}
+}
+
+// The input that waits is bounded. Past the bound the attachment ends, so that
+// its browser attaches again: one that stayed would see the program go on and
+// have every later key and interrupt dropped.
+func TestTerminalLinkEndsAWriterWhoseInputBacksUp(t *testing.T) {
+	x := newLinkEnv(t)
+	open := x.blocked(t)
+	conn, _ := x.up(t)
+	b := x.browser(t, conn, 1, writes, 1).attach().resume(0, 0)
+	r := x.browser(t, conn, 2, reads, 0).attach().resume(0, 0)
+	b.sees("ready")
+	b.pasted(60)
+	conn.closed(t, b.id, "broken_stream")
+	last := b.typed(1, "LOST\n")
+	open()
+	again := x.browser(t, conn, 3, writes, 2).attach().resume(0, 0)
+	again.acked(again.typed(1, "AGAIN\n"))
+	again.sees("AGAIN")
+	r.sees("AGAIN")
+	if bytes.Contains(r.text, []byte("LOST")) {
+		t.Error("input that came after the part left out was applied")
+	}
+	b.look()
+	if slices.ContainsFunc(b.seen, func(f seenFrame) bool { return f.Type == termwire.TypeInputAck && f.Position >= last }) {
+		t.Error("input that was dropped was acknowledged")
+	}
+	if conn.told("closed", r.id) != nil {
+		t.Error("a viewer was closed too")
 	}
 }
 
@@ -348,7 +390,11 @@ func TestTerminalLinkInputWithADeadSupervisor(t *testing.T) {
 	r := x.browser(t, conn, 2, reads, 0).attach().resume(0, 0)
 	b.sees("ready")
 	r.sees("ready")
-	b.flooded()
+	b.backedUp()
+	// The agent has what came before it, so its sender is at a send that waits.
+	// Input that comes once the program is lost is dropped with no word.
+	b.send(1, 0, termwire.Resize{Cols: 90, Rows: 30})
+	r.sees("size 30 90")
 	x.crash(t)
 	conn.closed(t, b.id, "broken_stream")
 	r.got("exit", func(f seenFrame) bool { return f.payload == termwire.Exit{Kind: termwire.ExitLost} })
