@@ -345,8 +345,13 @@ func TestPauseAndCutSupportSeeAnUpgradeInPlace(t *testing.T) {
 		// The stub lists no sandbox, so neither is confirmed once it runs.
 		"Pause":  func(h *hull) bool { return supported(h.Pause(context.Background(), "brig-a")) },
 		"Resume": func(h *hull) bool { return supported(h.Resume(context.Background(), "brig-a")) },
+		"NetworkCut": func(h *hull) bool {
+			_, err := h.NetworkCut(context.Background(), "brig-a")
+			return supported(err)
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Setenv("BRIG_STATE_DIR", t.TempDir())
 			old, _ := reportHull(t, `{"version": "v0.3.3"}`, 0, "")
 			newer, _ := reportHull(t, `{"version": "v9.0.0", "capabilities": {"gateway": {"cut": true}, "pause": {"hvi": true}}}`, 0, "")
 			h := &hull{bin: old}
