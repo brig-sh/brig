@@ -204,6 +204,29 @@ func TestTheProgramIsAskedOnceAMinuteAndOneAtATime(t *testing.T) {
 	}
 }
 
+// A look that could not read the records asks nobody again, and takes no state
+// back.
+func TestALookThatCannotReadKeepsTheSignIns(t *testing.T) {
+	x := newNativeEnv(t)
+	x.guest.status(t, signedInUntil(far))
+	_, _, signs := x.running(t)
+	signs.askDue(t.Context()).Wait()
+	read := signs.records
+	signs.records.dir = filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(signs.records.dir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, unread := signs.running(); !unread {
+		t.Fatal("the records could be read")
+	}
+	signs.askDue(t.Context()).Wait()
+	signs.records = read
+	signs.askDue(t.Context()).Wait()
+	if got := signs.state(testBootID, termStart(1)); got != "signed_in" || x.asked() != 1 {
+		t.Errorf("the state is %q after %d questions, want signed_in after 1", got, x.asked())
+	}
+}
+
 // A program that was started without a sign-in is not asked, and its report has
 // no such key.
 func TestAStartWithoutASignInIsNotAsked(t *testing.T) {
