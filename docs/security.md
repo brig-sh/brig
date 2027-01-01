@@ -2058,9 +2058,13 @@ the guest is what a person types.
   for meanwhile is still set then. What the supervisor of the program took before
   is not held back.
 - **The browser, the host and the guest can read what is typed and printed. The
-  relay cannot**, and it cannot change it unseen. It does see the sizes and times
-  of the frames, and it can hold them back. The web page comes from the
-  deployment, and its code handles the plaintext.
+  relay cannot**, and it cannot change it unseen. It does see the header of
+  each frame, which is not encrypted: its type, the id of the attachment, the
+  numbers of the program's run and of the writer, a counter, a position in the
+  output or the input, and the length. So it knows when a person types, resizes
+  or interrupts, and how much. It sees the size and the time of every frame, and
+  it can hold frames back. The web page comes from the deployment, and its code
+  handles the plaintext.
 - **The agent keeps none of it on disk.** It holds the last 1 MiB of the output
   and a model of the screen in memory, which a host that swaps can swap. No log
   line holds what was typed or printed, a grant, a key or a signature.
