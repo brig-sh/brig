@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -110,8 +111,7 @@ func (c *Config) CheckProjectGit() {
 	if c.VMName == "" {
 		return
 	}
-	index := readIndex[gitWatchEntry](gitWatchIndexName)
-	prev, had := index[c.VMName]
+	prev, had := readIndex[gitWatchEntry](gitWatchIndexName)[c.VMName]
 	project := c.Project
 	if project == "" {
 		project = prev.Project
@@ -142,7 +142,7 @@ func (c *Config) CheckProjectGit() {
 		c.commondirNotice(prev.Project, now)
 		if prev.Project == project {
 			if len(changes) > 0 {
-				c.recordGitWatch(index, project, now)
+				c.recordGitWatch(prev, project, now)
 			}
 			return
 		}
@@ -154,7 +154,9 @@ func (c *Config) CheckProjectGit() {
 	// every command.
 	if _, err := os.Lstat(project); errors.Is(err, fs.ErrNotExist) {
 		if had {
-			forgetGitWatch(func(name string) bool { return name != c.VMName })
+			// Only the look that was read. Another command can have recorded
+			// one since, in a project that is there.
+			forgetGitWatch(c.VMName, c.warnf, func(e gitWatchEntry) bool { return e.same(prev) })
 		}
 		return
 	}
@@ -165,7 +167,7 @@ func (c *Config) CheckProjectGit() {
 		return
 	}
 	c.commondirNotice(project, now)
-	c.recordGitWatch(index, project, now)
+	c.recordGitWatch(prev, project, now)
 }
 
 // CheckSandboxGit is CheckProjectGit for a sandbox known only by its name, the
@@ -197,30 +199,54 @@ func (c *Config) commondirNotice(project string, files map[string]string) {
 		Do("read where it points", "cat .git/commondir"))
 }
 
-func (c *Config) recordGitWatch(index map[string]gitWatchEntry, project string, files map[string]string) {
-	index[c.VMName] = gitWatchEntry{Project: project, Files: files}
-	if err := writeIndex(gitWatchIndexName, index); err != nil {
+// recordGitWatch records files as the last look at project. prev is the look
+// it was compared with, the zero entry when there was none.
+//
+// A look at the same project that another command recorded since stays, and
+// this one is dropped. Nothing compared the two, so a change between them was
+// named by nobody, and replacing the recorded look would hide it from every
+// command after this one. The next command compares with the one that stays.
+//
+// A damaged file is moved aside first, and the looks it held are gone with it.
+// The next command in each of those projects has nothing to compare with, as
+// at a first look, so the warning that names the file is the only word of it.
+func (c *Config) recordGitWatch(prev gitWatchEntry, project string, files map[string]string) {
+	err := updateEntries(gitWatchIndexName, c.warnf, func(index map[string]gitWatchEntry) bool {
+		if entry, ok := index[c.VMName]; ok && entry.Project == project && !entry.same(prev) {
+			return false
+		}
+		index[c.VMName] = gitWatchEntry{Project: project, Files: files}
+		return true
+	})
+	if err != nil {
 		c.warnf("%s", notice.Newf("could not record what %s/.git holds: %v", project, err).
 			Note("the next command cannot say what the sandbox changed there"))
 	}
 }
 
-// forgetGitWatch drops the entries of every sandbox the keep function turns
-// down. A sandbox created again under a removed one's name would otherwise be
-// compared against a look at a project it never had. rm calls it, and ls does
-// not: see PruneSessions.
-func forgetGitWatch(keep func(vmName string) bool) {
-	index := readIndex[gitWatchEntry](gitWatchIndexName)
-	dropped := false
-	for name := range index {
-		if !keep(name) {
-			delete(index, name)
-			dropped = true
+// same reports whether two entries are one look: the same files, in the same
+// project.
+func (e gitWatchEntry) same(other gitWatchEntry) bool {
+	return e.Project == other.Project && maps.Equal(e.Files, other.Files)
+}
+
+// forgetGitWatch drops the look at the project of vmName, if drop agrees to
+// the one that is recorded once the lock is held. A sandbox created again under
+// a removed one's name would otherwise be compared against a look at a project
+// it never had. rm calls it, and ls does not: see PruneSessions.
+func forgetGitWatch(vmName string, warn func(format string, a ...any), drop func(gitWatchEntry) bool) {
+	// Read first without the lock, as ForgetBoot does.
+	if _, ok := readIndex[gitWatchEntry](gitWatchIndexName)[vmName]; !ok {
+		return
+	}
+	_ = updateEntries(gitWatchIndexName, warn, func(index map[string]gitWatchEntry) bool {
+		entry, ok := index[vmName]
+		if !ok || !drop(entry) {
+			return false
 		}
-	}
-	if dropped {
-		_ = writeIndex(gitWatchIndexName, index)
-	}
+		delete(index, vmName)
+		return true
+	})
 }
 
 // gitChangeNotice names what changed, and what to do before the next git
