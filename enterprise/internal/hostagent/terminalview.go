@@ -24,6 +24,9 @@ const (
 	// endedFor is how long the id of an ended attachment is remembered. It is
 	// longer than a grant can live by any clock that termwire accepts.
 	endedFor = 5 * time.Minute
+	// maxEarlyRenewals bounds the renewals that wait for their attachment. One
+	// comes every 20 seconds, and a grant ends after 60.
+	maxEarlyRenewals = 4
 )
 
 // The words of a closed that no package below has.
@@ -46,6 +49,9 @@ type attachments struct {
 	// each earlier one ended. An id in both ended while its hello was made.
 	pending map[string]bool
 	ended   map[string]time.Time
+	// early are the renewals that came before they could be judged, by
+	// attachment and in their order.
+	early map[string][]hoststmt.TerminalGrant
 	// sock is the connection to the relay, or nil. An attachment ends with the
 	// one it came on.
 	sock *relaySocket
@@ -149,8 +155,16 @@ func (l *terminalLink) grant(s *relaySocket, statement, signature []byte) {
 		v.grant = g
 		return
 	}
-	err = termwire.CheckFirstGrant(g, state, now)
 	_, ended := l.ended[g.Attachment]
+	if l.pending[g.Attachment] && !ended && g.Serial > 1 {
+		// Its attachment can wait long for the lock of the sandbox, and is there
+		// to be renewed only after that.
+		if !l.keepRenewalLocked(g) {
+			l.refuseLocked(s, g.Attachment, termwire.ErrBadRenewal.Reason)
+		}
+		return
+	}
+	err = termwire.CheckFirstGrant(g, state, now)
 	open := len(l.views) + len(l.pending)
 	if g.Role == hoststmt.TerminalRoleWrite && slices.ContainsFunc(l.views, (*terminalView).writes) {
 		open-- // it makes room for this one
@@ -171,6 +185,29 @@ func (l *terminalLink) grant(s *relaySocket, statement, signature []byte) {
 	}
 }
 
+// keepRenewalLocked keeps g until it can be judged. It is false when too many
+// wait already.
+func (l *terminalLink) keepRenewalLocked(g hoststmt.TerminalGrant) bool {
+	if len(l.early[g.Attachment]) >= maxEarlyRenewals {
+		return false
+	}
+	l.early[g.Attachment] = append(l.early[g.Attachment], g)
+	return true
+}
+
+// renewLocked judges the renewals that were kept for v.
+func (l *terminalLink) renewLocked(v *terminalView) error {
+	kept := l.early[v.id]
+	delete(l.early, v.id)
+	for _, g := range kept {
+		if err := termwire.CheckRenewal(g, v.grant, l.state(l.epoch, l.writer), l.links.now()); err != nil {
+			return err
+		}
+		v.grant = g
+	}
+	return nil
+}
+
 // refuseLocked answers a grant that opens nothing, and keeps its id from ever
 // opening anything.
 func (l *terminalLink) refuseLocked(s *relaySocket, id, word string) {
@@ -187,6 +224,7 @@ func (l *terminalLink) attach(s *relaySocket, statement []byte, g hoststmt.Termi
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	delete(l.pending, g.Attachment)
+	defer delete(l.early, g.Attachment)
 	_, ended := l.ended[g.Attachment]
 	switch word := refusalWord(err); {
 	case ended || l.sock != s || l.ctx.Err() != nil:
@@ -202,6 +240,11 @@ func (l *terminalLink) attach(s *relaySocket, statement []byte, g hoststmt.Termi
 	case v.writes() && g.Epoch < l.epoch:
 		// A later writer was quicker.
 		l.refuseLocked(s, g.Attachment, termwire.ErrStaleEpoch.Reason)
+		return
+	}
+	// Before it takes the place of another writer.
+	if err := l.renewLocked(v); err != nil {
+		l.refuseLocked(s, g.Attachment, refusalWord(err))
 		return
 	}
 	if v.writes() {
