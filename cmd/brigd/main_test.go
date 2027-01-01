@@ -13,7 +13,9 @@ import (
 // directory, so without this they wrote into the real ~/.brig of whoever runs
 // them and could stop a real gateway of the same name.
 func TestMain(m *testing.M) {
-	home, err := os.MkdirTemp("", "brigd-home-")
+	// Directly under /tmp: hull's agent socket is under HOME, and with the long
+	// TMPDIR of macOS its path is over the limit that brig checks before a boot.
+	home, err := os.MkdirTemp("/tmp", "brigd-home-")
 	if err != nil {
 		panic(err)
 	}
