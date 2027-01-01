@@ -249,16 +249,11 @@ func TestANativeStartHoldsNoOtherSignIn(t *testing.T) {
 	// The same start again is answered with the program that runs.
 	checkConfirmed(t, "the start again", answerTo(t, m, log, x.nativeStart("s2", 1, 1)), 1)
 
-	// The note does name what a program without the last step would have.
-	if err := os.Remove(x.guest.path("/started")); err != nil {
-		t.Fatal(err)
-	}
-	x.terms.end(testBootID)
-	if !waitFor(t, func() bool { return !x.active(testBootID) }) {
-		t.Fatal("the program did not end")
-	}
-	a := startArgs(2, 2)
-	checkConfirmed(t, "a start without a sign-in", answerTo(t, m, log, x.nativeAs("s3", a)), 2)
+	// The note does name what a program without the last step has. That one is in
+	// a sandbox of its own, since none follows a native start.
+	x = newNativeEnv(t)
+	m = x.nativeCommander(t, log)
+	checkConfirmed(t, "a start without a sign-in", answerTo(t, m, log, x.nativeAs("s3", startArgs(1, 1))), 1)
 	if !waitFor(t, func() bool { return strings.Contains(x.guest.started(), "marked ANTHROPIC_API_KEY\n") }) {
 		t.Errorf("a program that was not isolated notes %q", x.guest.started())
 	}

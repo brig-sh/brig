@@ -227,6 +227,24 @@ func TestALookThatCannotReadKeepsTheSignIns(t *testing.T) {
 	}
 }
 
+// The sign-in outlives its program, so no start without the settings of a
+// sign-in follows one in the same boot.
+func TestNoOrdinaryStartFollowsANativeOne(t *testing.T) {
+	x := newNativeEnv(t)
+	m, log, _ := x.running(t)
+	x.terms.end(testBootID)
+	if !waitFor(t, func() bool { return !x.active(testBootID) }) {
+		t.Fatal("the program did not end")
+	}
+	got := answerTo(t, m, log, x.nativeAs("s2", startArgs(2, 2)))
+	checkRefused(t, "an ordinary start", got, failureAuthNotIsolated)
+	if got.Detail != nativeEarlier || x.active(testBootID) {
+		t.Errorf("answered %q, and a program runs: %v", got.Detail, x.active(testBootID))
+	}
+	// It used nothing up.
+	checkConfirmed(t, "a native start", answerTo(t, m, log, x.nativeStart("s3", 2, 2)), 2)
+}
+
 // A program that was started without a sign-in is not asked, and its report has
 // no such key.
 func TestAStartWithoutASignInIsNotAsked(t *testing.T) {
