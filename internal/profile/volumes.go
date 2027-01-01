@@ -245,8 +245,14 @@ type OctalMode string
 func (m *OctalMode) UnmarshalJSON(b []byte) error {
 	var s string
 	if err := json.Unmarshal(b, &s); err != nil {
-		return fmt.Errorf("mode must be a quoted string, e.g. mode: \"0600\"; " +
-			"YAML reads an unquoted 0600 as the number 384")
+		// YAML may already have converted the original octal digits, so
+		// name the decoded number rather than guessing what the user wrote.
+		var n json.Number
+		if json.Unmarshal(b, &n) == nil {
+			return fmt.Errorf("mode must be a quoted string (e.g. mode: \"0600\"); "+
+				"got decoded number %s; quote the original octal digits", n)
+		}
+		return fmt.Errorf("mode must be a quoted string, e.g. mode: \"0600\"")
 	}
 	*m = OctalMode(s)
 	return nil
