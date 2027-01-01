@@ -227,6 +227,26 @@ func TestALookThatCannotReadKeepsTheSignIns(t *testing.T) {
 	}
 }
 
+// A state that is broken says nothing of a program, and one that was never
+// written says that there is none.
+func TestALookTakesNoStateForNoProgram(t *testing.T) {
+	x := newNativeEnv(t)
+	signs := newSignIns(x.ops.nativeGuest, newSandboxRecords(x.stateDir, managedConnector), newSandboxHomes(x.stateDir, managedConnector), x.terms, x.clock.now)
+	dir := x.terms.path(strings.Repeat("2", 32))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, unread := signs.running(); unread {
+		t.Error("a directory without a state counts as one that could not be read")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, unread := signs.running(); !unread {
+		t.Error("a broken state counts as one that was read")
+	}
+}
+
 // The sign-in outlives its program, so no start without the settings of a
 // sign-in follows one in the same boot.
 func TestNoOrdinaryStartFollowsANativeOne(t *testing.T) {

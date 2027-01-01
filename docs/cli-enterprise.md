@@ -1651,10 +1651,13 @@ input, and the browser can attach again.
 With `auth` set to `none`, a program starts with no sign-in, and nobody is told
 whether a person makes one. After a `native` start, the host refuses a `none`
 start in the same boot as `auth_not_isolated`, because the sign-in stays in guest
-memory until the sandbox stops. With `native`, the start is for a person who signs in
-to Claude Code themself, in the terminal, and the host first makes sure that the
-sign-in stays in guest memory. It runs when all of this holds, and is refused as
-`auth_not_isolated` otherwise, with a fixed text for the condition that failed:
+memory until the sandbox stops. That holds also when the program of the `native`
+start did not run.
+
+With `native`, the start is for a person who signs in to Claude Code themself, in
+the terminal, and the host first makes sure that the sign-in stays in guest
+memory. It runs when all of this holds, and is refused as `auth_not_isolated`
+otherwise, with a fixed text for the condition that failed:
 
 - The host announces `native_auth_v1`.
 - The sandbox runs the `claude-code` profile, and Brig's boot record still marks
@@ -1675,7 +1678,8 @@ sign-in stays in guest memory. It runs when all of this holds, and is refused as
 
 A sandbox that an earlier Brig created does not meet them, so create it again. A
 person who signed in through an Anthropic profile left one in the sandbox, so its
-next native start is refused too.
+next native start is refused too. No program can start in that sandbox any more:
+remove it and create a new one.
 
 The guest has 20 seconds for its part of the answer. A stop or a kill does not
 wait for it. `ANTHROPIC_*`, `CLAUDE_CODE_USE_*`, `CLAUDE_CODE_OAUTH_*`, `GH_TOKEN`

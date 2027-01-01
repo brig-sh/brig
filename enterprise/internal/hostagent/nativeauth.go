@@ -40,8 +40,8 @@ const (
 	nativeNotInMemory  = "the directory the program keeps its sign-in in is not on guest memory; nothing was started"
 	nativeNoSettings   = "the managed settings of the program are not in force; nothing was started"
 	nativeOldProgram   = "the program is older than 2.1.339 or did not tell its version; nothing was started"
-	nativeOtherSignIn  = "the guest home or the settings in it name an apiKeyHelper, an Anthropic profile or a credential variable; nothing was started"
-	nativeEarlier      = "an earlier program of this boot was started for a sign-in, and this start is not; nothing was started"
+	nativeOtherSignIn  = "the guest home or the settings in it name an apiKeyHelper, an Anthropic profile or a credential variable, so a start with a sign-in needs a new sandbox; nothing was started"
+	nativeEarlier      = "an earlier start of this boot was for a sign-in, so a start without one needs a new sandbox; nothing was started"
 	nativeNoAnswer     = "the sandbox did not answer what it was asked before a sign-in; nothing was started"
 )
 
