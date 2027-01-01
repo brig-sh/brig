@@ -363,7 +363,7 @@ func TestManagedKillAndStopAreTakenWhileExecsRun(t *testing.T) {
 	x.boots[managedSandbox] = bootInfo{BootedAt: testBoot}
 	journal(t, x.stateDir, managedSandbox, x.deployment)
 	x.cfg.contain.kill = func(string) readBack { return readBack{State: stateStopped, Confirmed: true} }
-	const n = maxManagedInFlight + 1
+	n := maxManagedInFlight + 1
 	// The execs are told to end before the sandbox is stopped, so each ends
 	// while this stop waits. Told after it, they would still run at the end of
 	// the wait.

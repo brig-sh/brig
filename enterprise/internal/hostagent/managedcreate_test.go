@@ -1916,6 +1916,7 @@ func TestManagedCreateNotJournaledIsNotConfirmed(t *testing.T) {
 // carried, finds the gate closed when its turn comes: it boots nothing, and
 // is neither journaled nor answered, so the deployment delivers it again.
 func TestManagedCreateKeepsANarrowerLeaseAndBootsNothing(t *testing.T) {
+	boundActs(t, 1)
 	c := newCreateEnv(t)
 	fetching, release := make(chan struct{}), make(chan struct{})
 	c.mr.mu.Lock()
@@ -2502,6 +2503,7 @@ func TestManagedKillThatIsNotToRunDoesNotEndACreate(t *testing.T) {
 // boot: the agent waits for the commands in flight before it ends, and a
 // sandbox started then would have no agent to take a kill for it.
 func TestManagedCreateQueuedDuringARefusalDoesNotBoot(t *testing.T) {
+	boundActs(t, 1)
 	c := newCreateEnv(t)
 	c.leaseWith(policyEntry("web", 1, webSpec))
 	starting, release := make(chan struct{}), make(chan struct{})
@@ -3251,6 +3253,7 @@ func (c *createEnv) kill(t *testing.T, id string) controlroom.Command {
 // nothing. That holds too when the agent is told to stop meanwhile, so the
 // next agent does not boot it either.
 func TestManagedKillEndsAQueuedCreate(t *testing.T) {
+	boundActs(t, 1)
 	for _, stopping := range []bool{false, true} {
 		t.Run(fmt.Sprintf("agent stopping %v", stopping), func(t *testing.T) {
 			c := newCreateEnv(t)
@@ -3307,6 +3310,7 @@ func TestManagedKillEndsAQueuedCreate(t *testing.T) {
 // leaves a create that the next one answers from the journal. The create adds
 // no line of its own at its turn, which would undo that.
 func TestManagedKilledQueuedCreateIsJournaledBeforeTheKillIsAnswered(t *testing.T) {
+	boundActs(t, 1)
 	for _, op := range []string{hoststmt.OpKill, hoststmt.OpRevokeCredentials} {
 		t.Run(op, func(t *testing.T) {
 			c := newCreateEnv(t)
@@ -4246,6 +4250,7 @@ func TestManagedKillEndsACreateHeldBackByTheBound(t *testing.T) {
 // too: what that agent booted is left, with the record that lets a remove
 // reach it.
 func TestManagedKilledCreateIsDoneWhenTheGateClosed(t *testing.T) {
+	boundActs(t, 1)
 	for _, accepted := range []bool{false, true} {
 		t.Run(fmt.Sprintf("accepted before %v", accepted), func(t *testing.T) {
 			c := newCreateEnv(t)
