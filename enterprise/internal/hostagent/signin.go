@@ -107,11 +107,13 @@ func (s *signIns) first(ctx context.Context) {
 // askDue begins the questions that are due, and returns what ends with them.
 func (s *signIns) askDue(ctx context.Context) *sync.WaitGroup {
 	var open sync.WaitGroup
-	running := s.running()
+	running, unread := s.running()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for boot, e := range s.of {
-		if _, ok := running[boot]; ok {
+		// What could not be read says nothing of the boot: without its entry, the
+		// next look would ask the program again at once.
+		if _, ok := running[boot]; ok || unread {
 			continue
 		}
 		if e.start = ""; !e.busy {
@@ -139,33 +141,38 @@ func (s *signIns) askDue(ctx context.Context) *sync.WaitGroup {
 }
 
 // running are the records of the boots whose last start is native and runs.
-func (s *signIns) running() map[string]sandboxRecord {
-	out := map[string]sandboxRecord{}
+// unread is set when something could not be read, so one can be missing.
+func (s *signIns) running() (out map[string]sandboxRecord, unread bool) {
+	out = map[string]sandboxRecord{}
 	boots, err := s.terms.boots()
 	if err != nil {
-		return out
+		return out, true
 	}
 	// Before the records are read, since mostly none runs.
 	up := map[string]string{}
 	for _, boot := range boots {
-		if st, err := termsup.Inspect(s.terms.path(boot)); err == nil && st.Status == termsup.Running {
+		st, err := termsup.Inspect(s.terms.path(boot))
+		if err != nil {
+			unread = true
+		} else if st.Status == termsup.Running {
 			up[boot] = st.StartID
 		}
 	}
 	if len(up) == 0 {
-		return out
+		return out, unread
 	}
 	names, err := s.records.names()
 	if err != nil {
-		return out
+		return out, true
 	}
 	for _, name := range names {
 		rec, ok, err := s.records.read(name)
+		unread = unread || err != nil
 		if last := rec.Terminal.last(); err == nil && ok && last.native() && up[rec.BootID] == last.Start {
 			out[rec.BootID] = rec
 		}
 	}
-	return out
+	return out, unread
 }
 
 // askOne asks the program of the start of rec once, and keeps the word.
