@@ -29,11 +29,10 @@ import (
 // session brig started, and it names the home.
 //
 // A file that is there and cannot be read as this version is never written
-// over. sessions.json reads such a file as empty and the next write replaces
-// it, which costs a restart there. Here it would cost the record of which
-// homes belong to which project, so the writers refuse and say which file.
+// over. Here that would cost the record of which homes belong to which project,
+// so the writers refuse and say which file.
 //
-// Like sessions.json there is no lock. Two brig processes that write at the
+// Unlike sessions.json there is no lock. Two brig processes that write at the
 // same moment can lose one entry, and `brig ls` then lists that session as
 // unknown until its next run records it again.
 
