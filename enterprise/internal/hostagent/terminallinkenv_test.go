@@ -524,6 +524,16 @@ func (b *browser) typed(gen uint32, text string) uint64 {
 	return b.inputs
 }
 
+// carried is how many frames came that are more than a sign of life.
+func (b *browser) carried() (n int) {
+	for _, f := range b.seen {
+		if _, alive := f.payload.(termwire.Alive); !alive {
+			n++
+		}
+	}
+	return n
+}
+
 func (b *browser) ack() { b.send(b.gen, b.next, termwire.Ack{}) }
 
 // look takes the frames that came since, in their order.

@@ -24,6 +24,9 @@ const (
 	inputCost       = 64
 	// maxWaitingAnswers bounds the answers of the screen model that wait.
 	maxWaitingAnswers = 64 << 10
+	// maxLeftAnswers bounds the answers that are left to the terminal of a
+	// writer, each for a piece of output.
+	maxLeftAnswers = 1024
 	// programRetry is the wait before a supervisor that did not answer is asked
 	// again.
 	programRetry = 50 * time.Millisecond
@@ -100,8 +103,17 @@ type generation struct {
 	// before it goes to no writer, whose terminal would answer them once more as
 	// if the person typed it.
 	answered uint64
+	// left are the answers of the screen model that the terminal of a writer is
+	// to give in its place, until the writer was sent the questions.
+	left []leftAnswer
 	// exit is how it ended, once the last of the output is in the ring.
 	exit *termwire.Exit
+}
+
+// leftAnswer is what the screen model answers to the output from from to to.
+type leftAnswer struct {
+	from, to uint64
+	data     termwire.Text
 }
 
 // endedGeneration is what is left of the generation before: a viewer that has
@@ -376,23 +388,48 @@ func (l *terminalLink) output(p []byte) {
 	open := l.host.open()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	from := l.cur.ring.end
 	l.cur.ring.write(p)
 	l.cur.screen.Write(p)
-	answers := l.cur.screen.Answers()
-	// The terminal of a writer answers what it is sent. Until it has its place
-	// in the output, and while the managed gate is closed, it is sent nothing.
-	if n := len(answers); n > 0 && !(open && l.writerLooksLocked()) {
-		l.cur.answered = l.cur.ring.end
-		if !l.cur.replaying && l.answering+n <= maxWaitingAnswers {
-			l.answering += n
-			l.queue = append(l.queue, inputItem{start: l.cur.start, gen: l.cur.n, data: answers})
-			l.inputW.ping()
+	if answers := l.cur.screen.Answers(); len(answers) > 0 {
+		a := leftAnswer{from: from, to: l.cur.ring.end, data: answers}
+		// The terminal of a writer answers what it is sent. Until it has its
+		// place in the output, and while the managed gate is closed, it is sent
+		// nothing.
+		switch {
+		case !open || !slices.ContainsFunc(l.views, func(v *terminalView) bool { return v.writes() && v.placed }):
+			// Those before it first, as the writer is not asked those either.
+			l.answerUnsentLocked()
+			l.answerLocked(a)
+		case len(l.cur.left) < maxLeftAnswers:
+			l.cur.left = append(l.cur.left, a)
 		}
 	}
 	if len(p) < fullOutput {
 		l.caughtUpLocked()
 	}
 	l.wakeWriterLocked()
+}
+
+// answerLocked has the program get a, unless the output is from before this
+// agent, and no writer be asked for it.
+func (l *terminalLink) answerLocked(a leftAnswer) {
+	l.cur.answered = max(l.cur.answered, a.to)
+	if !l.cur.replaying && l.answering+len(a.data) <= maxWaitingAnswers {
+		l.answering += len(a.data)
+		l.queue = append(l.queue, inputItem{start: l.cur.start, gen: l.cur.n, data: a.data})
+		l.inputW.ping()
+	}
+}
+
+// answerUnsentLocked gives the program the answers that were left to the
+// terminal of a writer which was not sent the questions, and will not be.
+func (l *terminalLink) answerUnsentLocked() {
+	left := l.cur.left
+	l.cur.left = nil
+	for _, a := range left {
+		l.answerLocked(a)
+	}
 }
 
 // caughtUpLocked ends a replay, and has the program draw again when the screen
@@ -488,13 +525,13 @@ func (l *terminalLink) input() {
 			drop()
 			start = it.start
 		}
+		held := false
 		for l.wanted(it) {
 			if it.v != nil && !l.host.open() {
-				// It closed since the piece was taken off the queue.
-				if !sleepCtx(l.ctx, l.pace.tick) {
-					break
-				}
-				continue
+				// It closed since the piece was taken off the queue. The answers
+				// behind it do not wait for the gate.
+				held = l.holdInput(it)
+				break
 			}
 			if c != nil {
 				break
@@ -506,6 +543,9 @@ func (l *terminalLink) input() {
 			if _, gone := l.programState(start); gone || !sleepCtx(l.ctx, programRetry) {
 				break
 			}
+		}
+		if held {
+			continue
 		}
 		if c == nil || !l.wanted(it) {
 			l.settleInput(it, false)
@@ -559,6 +599,18 @@ func (l *terminalLink) nextInput() (inputItem, bool) {
 	l.queue[0] = inputItem{}
 	l.queue = l.queue[1:]
 	return it, true
+}
+
+// holdInput puts it back in its place on the queue. It is false when the
+// attachment ended meanwhile.
+func (l *terminalLink) holdInput(it inputItem) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if it.v.over {
+		return false
+	}
+	l.queue = slices.Insert(l.queue, 0, it)
+	return true
 }
 
 // wanted reports whether it is still for the program that runs, from somebody
