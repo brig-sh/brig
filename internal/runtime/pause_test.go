@@ -208,9 +208,9 @@ func TestAHullThatCouldNotBeAskedIsNotConfirmedAndNotRun(t *testing.T) {
 // Paused reads a sandbox that is pausing, or listed twice with one row
 // paused, as paused. A pause is confirmed by neither.
 func TestPauseIsConfirmedOnlyWhenEveryRowSaysPaused(t *testing.T) {
-	old, oldPoll := pauseCallTimeout, pausePollInterval
-	pauseCallTimeout, pausePollInterval = 300*time.Millisecond, 10*time.Millisecond
-	t.Cleanup(func() { pauseCallTimeout, pausePollInterval = old, oldPoll })
+	oldPoll := pausePollInterval
+	pausePollInterval = 10 * time.Millisecond
+	t.Cleanup(func() { pausePollInterval = oldPoll })
 
 	for name, ps := range map[string]string{
 		"pausing for good":          lists("pausing"),
@@ -220,6 +220,11 @@ func TestPauseIsConfirmedOnlyWhenEveryRowSaysPaused(t *testing.T) {
 		"another name's paused row": "printf 'NAME STATE\\nbrig-b paused\\nbrig-a running\\n'",
 	} {
 		t.Run(name, func(t *testing.T) {
+			// Only here, where the wait is meant to run out. A pause that is
+			// confirmed keeps the full bound, for a machine slow to start hull.
+			old := pauseCallTimeout
+			pauseCallTimeout = 300 * time.Millisecond
+			t.Cleanup(func() { pauseCallTimeout = old })
 			h, _ := pauseHull(t, pauseReportTrue, succeeds, fails, ps)
 			wantNotConfirmed(t, "pause", h.Pause(context.Background(), "brig-a"))
 		})
