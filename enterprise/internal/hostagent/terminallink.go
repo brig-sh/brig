@@ -27,6 +27,10 @@ const (
 	// maxLeftAnswers bounds the answers that are left to the terminal of a
 	// writer, each for a piece of output.
 	maxLeftAnswers = 1024
+	// questionPiece is the output that is looked at for questions at a time. A
+	// writer is sent a piece with a question whole or not at all, so it is well
+	// below viewPart.
+	questionPiece = 1 << 10
 	// programRetry is the wait before a supervisor that did not answer is asked
 	// again.
 	programRetry = 50 * time.Millisecond
@@ -388,22 +392,27 @@ func (l *terminalLink) output(p []byte) {
 	open := l.host.open()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	from := l.cur.ring.end
-	l.cur.ring.write(p)
-	l.cur.screen.Write(p)
-	if answers := l.cur.screen.Answers(); len(answers) > 0 {
-		a := leftAnswer{from: from, to: l.cur.ring.end, data: answers}
-		// The terminal of a writer answers what it is sent. Until it has its
-		// place in the output, and while the managed gate is closed, it is sent
-		// nothing.
-		switch {
-		case !open || !slices.ContainsFunc(l.views, func(v *terminalView) bool { return v.writes() && v.placed }):
-			// Those before it first, as the writer is not asked those either.
-			l.answerUnsentLocked()
-			l.answerLocked(a)
-		case len(l.cur.left) < maxLeftAnswers:
-			l.cur.left = append(l.cur.left, a)
+	// The terminal of a writer answers what it is sent. Until it has its place in
+	// the output, and while the managed gate is closed, it is sent nothing.
+	asks := open && slices.ContainsFunc(l.views, func(v *terminalView) bool { return v.writes() && v.placed })
+	// In short pieces, as the model says that there was a question and not where.
+	for piece := range slices.Chunk(p, questionPiece) {
+		from := l.cur.ring.end
+		l.cur.ring.write(piece)
+		l.cur.screen.Write(piece)
+		answers := l.cur.screen.Answers()
+		if len(answers) == 0 {
+			continue
 		}
+		a := leftAnswer{from: from, to: l.cur.ring.end, data: answers}
+		if asks && len(l.cur.left) < maxLeftAnswers {
+			l.cur.left = append(l.cur.left, a)
+			continue
+		}
+		// Those before it first. A writer that is behind them goes on from a
+		// snapshot, and is asked none.
+		l.answerUnsentLocked()
+		l.answerLocked(a)
 	}
 	if len(p) < fullOutput {
 		l.caughtUpLocked()
@@ -682,6 +691,11 @@ func (l *terminalLink) tick() {
 		}
 		l.mu.Lock()
 		l.expireLocked(l.links.now(), open)
+		if !open {
+			// The writer is sent no question until the gate opens, and the program
+			// goes on.
+			l.answerUnsentLocked()
+		}
 		if l.unsaved && !l.saving {
 			l.unsaved, l.saving = false, true
 			size := terminalSize{Generation: int64(l.cur.n), Cols: int64(l.cur.cols), Rows: int64(l.cur.rows)}
