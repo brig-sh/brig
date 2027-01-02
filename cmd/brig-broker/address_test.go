@@ -17,7 +17,9 @@ import (
 	"time"
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
+	"github.com/brig-sh/brig/internal/broker"
 	"github.com/brig-sh/brig/internal/injector"
+	"github.com/brig-sh/brig/internal/policy"
 	"github.com/brig-sh/brig/internal/routemode"
 )
 
@@ -337,6 +339,141 @@ func TestAnAddressBelongsToOneSandbox(t *testing.T) {
 	if ref := refusal(t, err); ref.Status != http.StatusConflict {
 		t.Errorf("an IPv4-mapped spelling of a taken address got %d, want 409", ref.Status)
 	}
+}
+
+// startMintingBroker is a workstation broker with the fake aws and the fake
+// gcloud, and a store that holds a pointer for each.
+func startMintingBroker(t *testing.T) (*running, *fakeAWS, *fakeGCloud) {
+	t.Helper()
+	g := newFakeGCloud(t)
+	r, a := startAWSBroker(t, serverConfig{logTo: io.Discard, gcloudBin: g.bin, tokenInfoURL: fakeTokenInfo(t).URL})
+	if err := r.store.Create("gcp", []byte(gcpPointer)); err != nil {
+		t.Fatal(err)
+	}
+	return r, a, g
+}
+
+// mintingSandbox is a sandbox that is minted AWS keys and a Google token.
+func mintingSandbox(id string) injector.Sandbox {
+	return injector.Sandbox{ID: id, Profile: "claude-code", Routes: []injector.Route{awsRoute(), gcpBrokerRoute()}}
+}
+
+// wantMinted fails the test unless each fake minted n times in all.
+func wantMinted(t *testing.T, a *fakeAWS, g *fakeGCloud, n int, when string) {
+	t.Helper()
+	if keys, tokens := a.fetches(t), len(g.calls(t)); keys != n || tokens != n {
+		t.Fatalf("%s: %d AWS fetches and %d Google mints in all, want %d of each", when, keys, tokens, n)
+	}
+}
+
+// setListen makes a running broker take addresses, or stop taking them. A
+// broker started with --listen refuses every route that mints on the host, so
+// no broker both holds minted credentials and compares addresses unless a
+// test switches it over.
+func setListen(t *testing.T, r *running, listen string) {
+	t.Helper()
+	// serve reads the setting as it starts, before it answers a request.
+	if _, err := r.client.Status(); err != nil {
+		t.Fatal(err)
+	}
+	r.srv.mu.Lock()
+	r.srv.cfg.listen = listen
+	r.srv.mu.Unlock()
+}
+
+// A sandbox refused because another holds its address, and never registered,
+// leaves no keys or tokens behind: the next registration of its id mints its
+// own. The checks run here as addSandbox runs them, since a broker that takes
+// addresses refuses these routes before it.
+func TestAnAddressConflictForgetsTheCredentialsOfAnUnregisteredSandbox(t *testing.T) {
+	r, a, g := startMintingBroker(t)
+	setListen(t, r, "127.0.0.1:0")
+	if _, err := r.client.Add(nodeSandbox("brig-a", "10.255.0.1", githubRoute())); err != nil {
+		t.Fatal(err)
+	}
+	sb := broker.Sandbox{ID: "brig-b", Profile: "claude-code"}
+	for _, rt := range mintingSandbox("brig-b").Routes {
+		expanded, err := policy.ExpandRoute(rt.Route)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sb.Routes = append(sb.Routes, broker.Route{Policy: rt.Policy, Route: expanded})
+	}
+	if _, err := r.srv.checkVends(t.Context(), sb); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.srv.checkMints(t.Context(), sb); err != nil {
+		t.Fatal(err)
+	}
+	wantMinted(t, a, g, 1, "after the checks")
+
+	_, err := r.client.Add(nodeSandbox("brig-b", "10.255.0.1", githubRoute()))
+	if ref := refusal(t, err); ref.Status != http.StatusConflict {
+		t.Fatalf("a shared address got %d %q, want 409", ref.Status, ref.Message)
+	}
+	setListen(t, r, "")
+	if _, err := r.client.Add(mintingSandbox("brig-b")); err != nil {
+		t.Fatal(err)
+	}
+	wantMinted(t, a, g, 2, "a registration after the refused one")
+}
+
+// A registered sandbox that registers again with an address another holds is
+// refused, and keeps the keys and tokens it had, as it keeps its routes.
+func TestAnAddressConflictKeepsTheCredentialsOfARegisteredSandbox(t *testing.T) {
+	r, a, g := startMintingBroker(t)
+	if _, err := r.client.Add(mintingSandbox("brig-b")); err != nil {
+		t.Fatal(err)
+	}
+	wantMinted(t, a, g, 1, "after the registration")
+	setListen(t, r, "127.0.0.1:0")
+	if _, err := r.client.Add(nodeSandbox("brig-a", "10.255.0.1", githubRoute())); err != nil {
+		t.Fatal(err)
+	}
+	_, err := r.client.Add(nodeSandbox("brig-b", "10.255.0.1", githubRoute()))
+	if ref := refusal(t, err); ref.Status != http.StatusConflict {
+		t.Fatalf("a shared address got %d %q, want 409", ref.Status, ref.Message)
+	}
+	if st, err := r.client.Status(); err != nil || !slices.Equal(st.Sandboxes, []string{"brig-a", "brig-b"}) {
+		t.Fatalf("status = %+v, %v after the refusal, want both registered", st, err)
+	}
+	setListen(t, r, "")
+	if _, err := r.client.Add(mintingSandbox("brig-b")); err != nil {
+		t.Fatal(err)
+	}
+	wantMinted(t, a, g, 1, "the same registration after the refused one")
+}
+
+// A broker that began to stop during the checks refuses the registration, and
+// drops what the checks minted for a sandbox that is not registered. One that
+// is keeps its own.
+func TestAStoppingBrokerForgetsTheCredentialsOfAnUnregisteredSandbox(t *testing.T) {
+	r, a, g := startMintingBroker(t)
+	setStopping := func(stopping bool) {
+		r.srv.mu.Lock()
+		r.srv.stopping = stopping
+		r.srv.mu.Unlock()
+	}
+	refused := func() {
+		t.Helper()
+		setStopping(true)
+		_, err := r.client.Add(mintingSandbox("brig-a"))
+		setStopping(false)
+		if ref := refusal(t, err); ref.Status != http.StatusServiceUnavailable {
+			t.Fatalf("refusal = %d %q, want 503", ref.Status, ref.Message)
+		}
+	}
+	refused()
+	wantMinted(t, a, g, 1, "the refused registration")
+	if _, err := r.client.Add(mintingSandbox("brig-a")); err != nil {
+		t.Fatal(err)
+	}
+	wantMinted(t, a, g, 2, "a registration after the refused one")
+	refused()
+	if _, err := r.client.Add(mintingSandbox("brig-a")); err != nil {
+		t.Fatal(err)
+	}
+	wantMinted(t, a, g, 2, "the same registration after a refused one")
 }
 
 // podSandbox is nodeSandbox with the UID of its pod.

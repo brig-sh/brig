@@ -664,6 +664,10 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.refuseStopping(w) {
+		if _, ok := s.sandboxes[req.ID]; !ok {
+			s.aws.forget(req.ID)
+			s.gcp.forget(req.ID)
+		}
 		return
 	}
 	// Again under the lock: a revoke may have landed during the checks.
@@ -697,6 +701,13 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 	var stale string
 	if other, ok := s.byAddr[addr]; addr != "" && ok && other != req.ID {
 		if uid == "" || s.uids[other] == "" || s.uids[other] == uid {
+			// refuseHostRoutes keeps a route that mints on the host off a
+			// broker that takes addresses, so there is nothing to forget
+			// today. This refusal does not rely on that check.
+			if _, ok := s.sandboxes[req.ID]; !ok {
+				s.aws.forget(req.ID)
+				s.gcp.forget(req.ID)
+			}
 			http.Error(w, fmt.Sprintf("sandbox %s: the address %s is registered by another sandbox", req.ID, addr),
 				http.StatusConflict)
 			return
