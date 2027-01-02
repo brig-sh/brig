@@ -98,6 +98,17 @@ func migrateSlugClaims() {
 	_ = os.Remove(old)
 }
 
+// lockSlugClaims holds the claim index's lock for a read-modify-write. A lock
+// that cannot be taken is not fatal, the way the rest of this bookkeeping is
+// not: the write then runs unlocked, as it did before the lock existed.
+func lockSlugClaims() func() {
+	unlock, err := lockIndex(slugClaimIndexName)
+	if err != nil {
+		return func() {}
+	}
+	return unlock
+}
+
 // readSlugClaimIndex is the claim index's name for the shared read, with the
 // migration ahead of it.
 func readSlugClaimIndex() map[string]string {
@@ -118,6 +129,10 @@ func readSlugClaimIndex() map[string]string {
 // the thing that was actually asked for. The only cost is that a later
 // colliding name goes uncaught.
 func (c *Config) claimSlug() error {
+	// The read-modify-write below holds the index lock, so two runs whose names
+	// collide cannot both read the file before either writes it (#431).
+	unlock := lockSlugClaims()
+	defer unlock()
 	// Read before the unnamed run is let through, because the read is what
 	// carries an older release's claims across the rename and an unnamed run
 	// has to do that too: it claims nothing, but the rememberSession later in
@@ -151,6 +166,10 @@ func (c *Config) claimSlug() error {
 // ForgetSandbox's: a removal that worked must not report a failure because a
 // bookkeeping file could not be rewritten.
 func ForgetSlugClaim(vmName string) {
+	// Locked for the whole read-modify-write: two removals in parallel each
+	// writing back their own copy of the file would undo one another (#431).
+	unlock := lockSlugClaims()
+	defer unlock()
 	index := readSlugClaimIndex()
 	if _, ok := index[vmName]; !ok {
 		return
