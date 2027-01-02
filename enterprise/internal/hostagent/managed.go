@@ -383,6 +383,9 @@ type runningCreate struct {
 	turned    bool
 	answer    string
 	journaled *managedResult
+	// times is set by the create's own goroutine in its turn, and used by it
+	// alone.
+	times *createTimes
 }
 
 // ended is errCreateEnded once a kill or a credential revoke ended the create,
@@ -720,9 +723,11 @@ func (m *managedCommander) run(ctx context.Context) {
 			continue
 		}
 		backoff, grantRefused = 0, false
+		delivered := m.now()
 		m.registerCreates(cmds)
+		polled := context.WithValue(ctx, polledKey{}, delivered)
 		for _, cmd := range cmds {
-			m.dispatch(ctx, cmd)
+			m.dispatch(polled, cmd)
 		}
 		if !m.sleep(ctx, pollGap) {
 			return
@@ -1130,6 +1135,20 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		m.post(ctx, id, *prev.Result)
 		return
 	}
+	// The one timing line of a create. It is deferred first, so that it is
+	// written after the locks are released.
+	times, ending := &createTimes{}, endingUnfinished
+	times.polled, _ = ctx.Value(polledKey{}).(time.Time)
+	if cmd.Kind == hoststmt.ManagedCreate {
+		defer func() { m.logf("%s", times.line(id, ending)) }()
+	}
+	// answer posts the result of a command that ends here.
+	answer := func(res managedResult) {
+		ending = endingOf(res)
+		if m.post(ctx, id, res) {
+			times.posted = m.now()
+		}
+	}
 	acts := cmd.Kind == hoststmt.ManagedStop || cmd.Kind == hoststmt.ManagedRemove || cmd.Kind == hoststmt.ManagedCreate
 	expired := cmd.Expired(now)
 	queued := acts && (!expired || (seen && cmd.Kind == hoststmt.ManagedCreate))
@@ -1140,7 +1159,9 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	if queued {
 		if cmd.Kind == hoststmt.ManagedCreate {
 			if creating = m.beginCreate(cmd, m.beganAt(cmd, prev, seen), seen); creating == nil {
-				m.refuseSecondCreate(ctx, cmd, record, seen)
+				if m.refuseSecondCreate(ctx, cmd, record, seen) {
+					ending = endingFailed
+				}
 				return
 			}
 			m.mu.Lock()
@@ -1162,7 +1183,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	unlock := sync.OnceFunc(m.locks.lock(cmd.Sandbox))
 	defer unlock()
 	if creating != nil {
-		creating.turned = true
+		creating.turned, creating.times = true, times
 	}
 	// Judged again now that both locks are held: the wait for them can
 	// outlast not_after, and nothing may run past it.
@@ -1193,6 +1214,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 			creating.answer = detail
 			entry.Time, entry.State, entry.Result = m.now().UTC(), managedDone, &managedResult{Detail: detail, Result: record}
 			m.journalDone(entry)
+			ending = endingFailed
 		}
 		return
 	}
@@ -1202,7 +1224,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		releaseAct()
 		unlock()
 		m.logf("managed command %s: %s %s, failed: %s", id, cmd.Kind, cmd.Sandbox, res.Detail)
-		m.post(ctx, id, res)
+		answer(res)
 		return
 	}
 	// A signal told the agent to stop while the command waited its turn. It
@@ -1216,6 +1238,9 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	if queued && !expired && m.signalled() && creating.ended() == nil {
 		m.logf("did not run managed command %s: the agent is stopping", id)
 		return
+	}
+	if creating != nil {
+		times.acting = m.now()
 	}
 	var res managedResult
 	startServed, known := true, true
@@ -1285,7 +1310,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 			m.logf("could not write the managed command journal: %s", cleanReason(err))
 			releaseAct()
 			unlock()
-			m.post(ctx, id, managedResult{Detail: errJournal.Error(), Result: record})
+			answer(managedResult{Detail: errJournal.Error(), Result: record})
 			return
 		}
 		res = m.act(ctx, cmd, record)
@@ -1341,7 +1366,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		outcome = "confirmed"
 	}
 	m.logf("managed command %s: %s %s, %s: %s", id, cmd.Kind, cmd.Sandbox, outcome, res.Detail)
-	m.post(ctx, id, res)
+	answer(res)
 	return false
 }
 
@@ -1351,11 +1376,11 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 // kill ended it would boot what the kill was for. It is journaled as done, so
 // a redelivery does not run it either. One that an agent accepted before is
 // left for its next delivery instead: what it booted then may be running, and
-// only reconcileCreate can say.
-func (m *managedCommander) refuseSecondCreate(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord, seen bool) {
+// only reconcileCreate can say. It reports whether it answered the create.
+func (m *managedCommander) refuseSecondCreate(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord, seen bool) bool {
 	if seen || !m.permitted() {
 		m.logf("did not run managed command %s: another create of %s is in progress", cmd.Command, cmd.Sandbox)
-		return
+		return false
 	}
 	res := managedResult{Detail: "another create of the sandbox " + cmd.Sandbox + " is in progress; nothing was started", Result: record}
 	entry := managedEntry{Time: m.now().UTC(), ID: cmd.Command, State: managedDone, Kind: cmd.Kind, Sandbox: cmd.Sandbox,
@@ -1363,6 +1388,7 @@ func (m *managedCommander) refuseSecondCreate(ctx context.Context, cmd hoststmt.
 	m.journalDone(entry)
 	m.logf("managed command %s: %s %s, failed: %s", cmd.Command, cmd.Kind, cmd.Sandbox, res.Detail)
 	m.post(ctx, cmd.Command, res)
+	return true
 }
 
 // journalDone writes the done line of a command, and reports whether it could.
@@ -1435,15 +1461,15 @@ func (m *managedCommander) refuse(ctx context.Context, id string, c managedClaim
 // post sends a result on the signed result route. One that fails is not kept
 // to send again: the deployment delivers the command until it has an answer,
 // and the journal answers the redelivery, or unjournaled when the journal
-// could not take the result.
-func (m *managedCommander) post(ctx context.Context, id string, res managedResult) {
+// could not take the result. It reports whether the result was posted.
+func (m *managedCommander) post(ctx context.Context, id string, res managedResult) bool {
 	ctx, cancel := postContext(ctx)
 	defer cancel()
 	err := m.client.PostCommandResult(ctx, id, res)
-	if err == nil || errors.Is(err, controlroom.ErrCommandID) {
-		return
+	if err != nil && !errors.Is(err, controlroom.ErrCommandID) {
+		m.logf("could not send the result of command %s: %s", id, cleanReason(err))
 	}
-	m.logf("could not send the result of command %s: %s", id, cleanReason(err))
+	return err == nil
 }
 
 // isManagedType reports whether typ is a version of the managed host command

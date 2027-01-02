@@ -180,3 +180,29 @@ func TestTheBootedHookIsCalledWhenAFailureFollowsTheBoot(t *testing.T) {
 		t.Errorf("the boot record is %+v, %v, want the boot the hook was told of", rec, ok)
 	}
 }
+
+// Answered is told once the guest of a boot answers, after Booted.
+func TestTheAnsweredHookIsCalledAfterTheBootedHookWhenTheGuestAnswers(t *testing.T) {
+	c := livenessConfig(t, &livenessRuntime{})
+	var told []string
+	c.bootedHook = func(BootedRun) { told = append(told, "booted") }
+	c.answeredHook = func() { told = append(told, "answered") }
+	if err := c.EnsureRunning(creds.Set{}); err != nil {
+		t.Fatalf("a first boot was refused: %v", err)
+	}
+	if got := strings.Join(told, " "); got != "booted answered" {
+		t.Errorf("told %q, want booted then answered", got)
+	}
+}
+
+func TestTheAnsweredHookIsNotCalledWhenTheGuestNeverAnswers(t *testing.T) {
+	c, _ := deadGuestConfig(t, false)
+	calls := 0
+	c.answeredHook = func() { calls++ }
+	if err := c.EnsureRunning(creds.Set{}); err == nil {
+		t.Fatal("a guest that never answered became ready")
+	}
+	if calls != 0 {
+		t.Errorf("the hook was called %d times for a guest that never answered", calls)
+	}
+}
