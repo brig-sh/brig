@@ -450,7 +450,8 @@ func (e *PortHeldError) Error() string {
 		PortHeldMessage, e.Port, e.Port, filepath.Join(e.Dir, PortName))
 }
 
-// start runs brig-broker on dir and waits for it to answer.
+// start runs brig-broker on dir and waits for it to answer. It runs another
+// when the first lost the broker lock to one that was on its way out.
 func start(bin, dir string) (Status, error) {
 	logPath := filepath.Join(dir, LogName)
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW, 0o600)
@@ -458,9 +459,62 @@ func start(bin, dir string) (Status, error) {
 		return Status{}, fmt.Errorf("could not open the broker log: %w", err)
 	}
 	defer func() { _ = logFile.Close() }()
-	offset, _ := logFile.Seek(0, io.SeekEnd)
+	cmd, exited, offset, err := spawn(bin, dir, logFile)
+	if err != nil {
+		return Status{}, err
+	}
 
-	cmd := exec.Command(bin, "--dir", dir)
+	c := Client{Socket: filepath.Join(dir, SocketName)}
+	deadline := time.Now().Add(readyTimeout)
+	for time.Now().Before(deadline) {
+		if st, err := c.Status(); err == nil {
+			return st, nil
+		}
+		if exited == nil {
+			// The broker that held the lock may have been stopping: it
+			// removes its pid file before it releases the lock, so ensure
+			// found none running, and the one started here lost to it and
+			// exited. Nothing would ever answer, and the run would wait out
+			// readyTimeout and fail. A holder that is still starting has no
+			// pid file either, and another start loses to it again, which
+			// changes nothing.
+			if _, ok := livePID(dir); !ok {
+				if cmd, exited, offset, err = spawn(bin, dir, logFile); err != nil {
+					return Status{}, err
+				}
+			}
+		}
+		select {
+		case <-exited:
+			said := logSince(logPath, offset)
+			if strings.Contains(said, PortHeldMessage) {
+				port, _ := recordedPort(dir)
+				return Status{}, &PortHeldError{Port: port, Dir: dir}
+			}
+			// Another broker holds the directory: one started by hand, or
+			// by a brig that took no start lock, or one that is stopping.
+			// Wait for it to answer or to be gone.
+			if !strings.Contains(said, "another broker is serving") {
+				return Status{}, fmt.Errorf("the credential broker exited: %s", firstLine(said))
+			}
+			exited = nil
+			time.Sleep(pollInterval)
+		case <-time.After(pollInterval):
+		}
+	}
+	if exited != nil {
+		_ = cmd.Process.Kill()
+	}
+	return Status{}, fmt.Errorf("the credential broker did not answer within %s; see %s",
+		readyTimeout, logPath)
+}
+
+// spawn runs one brig-broker on dir with its output on logFile. exited is
+// closed when it exits, and offset is where in the log its output begins, so
+// what an earlier one wrote is not read as its own.
+func spawn(bin, dir string, logFile *os.File) (cmd *exec.Cmd, exited chan struct{}, offset int64, err error) {
+	offset, _ = logFile.Seek(0, io.SeekEnd)
+	cmd = exec.Command(bin, "--dir", dir)
 	// What it writes before it opens its own log, a refusal to start
 	// included, lands here for brig to read.
 	cmd.Stdout, cmd.Stderr = logFile, logFile
@@ -472,38 +526,11 @@ func start(bin, dir string) (Status, error) {
 	// the terminal's signals with it.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
-		return Status{}, fmt.Errorf("could not start the credential broker %s: %w", bin, err)
+		return nil, nil, 0, fmt.Errorf("could not start the credential broker %s: %w", bin, err)
 	}
-	exited := make(chan struct{})
+	exited = make(chan struct{})
 	go func() { _ = cmd.Wait(); close(exited) }()
-
-	c := Client{Socket: filepath.Join(dir, SocketName)}
-	deadline := time.Now().Add(readyTimeout)
-	for time.Now().Before(deadline) {
-		if st, err := c.Status(); err == nil {
-			return st, nil
-		}
-		select {
-		case <-exited:
-			said := logSince(logPath, offset)
-			if strings.Contains(said, PortHeldMessage) {
-				port, _ := recordedPort(dir)
-				return Status{}, &PortHeldError{Port: port, Dir: dir}
-			}
-			// A broker started by hand, or by a brig that took no start
-			// lock, holds the directory. Wait for it to answer.
-			if !strings.Contains(said, "another broker is serving") {
-				return Status{}, fmt.Errorf("the credential broker exited: %s", firstLine(said))
-			}
-			exited = nil
-		case <-time.After(pollInterval):
-		}
-	}
-	if exited != nil {
-		_ = cmd.Process.Kill()
-	}
-	return Status{}, fmt.Errorf("the credential broker did not answer within %s; see %s",
-		readyTimeout, logPath)
+	return cmd, exited, offset, nil
 }
 
 // recordedPort is the port in the port file of dir.
