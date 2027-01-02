@@ -7,6 +7,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -609,6 +610,65 @@ func TestCompletionScripts(t *testing.T) {
 	}
 	if err := completionCmd(&out, nil); err == nil {
 		t.Error("brig completion: no error with no shell named")
+	}
+}
+
+func TestBashCompletionKeepsCandidatesLiteral(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is not installed")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "brig.bash")
+	var out bytes.Buffer
+	if err := completionCmd(&out, []string{"bash"}); err != nil {
+		t.Fatal(err)
+	}
+	write(t, script, out.String())
+	for _, name := range []string{"project[1]", "project1", "project with spaces", `project\backslash`} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"Brigfile[1]", "Brigfile1", "Brigfile with spaces", `Brigfile\backslash`} {
+		write(t, filepath.Join(dir, name), "")
+	}
+	stub := filepath.Join(dir, "brig")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nprintf '%s\\n' \"$DIRECTIVE\"; if [ \"$DIRECTIVE\" = :names ]; then printf '%s\\n' 'project[1]' 'project with spaces' 'project\\backslash'; fi\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, directive, prefix, word string
+	}{
+		{"directories", ":dirs", "project", "project"},
+		{"files", ":files", "Brigfile", "Brigfile"},
+		{"names", ":names", "project", "project"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command(bash, "--noprofile", "--norc", "-uc", `
+source "$1"
+COMP_WORDS=("$2" "$3")
+COMP_CWORD=1
+_brig_completion || :
+printf '%s\n' "${COMPREPLY[@]}"
+`, "completion-test", script, stub, tc.word)
+			cmd.Dir = dir
+			cmd.Env = append(cmd.Environ(), "BASH_ENV=/dev/null", "DIRECTIVE="+tc.directive)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("bash: %v\n%s", err, out)
+			}
+			got := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+			want := []string{tc.prefix + " with spaces", tc.prefix + "[1]", tc.prefix + `\backslash`}
+			if tc.directive != ":names" {
+				want = append(want, tc.prefix+"1")
+			}
+			sort.Strings(got)
+			sort.Strings(want)
+			if !equal(got, want) {
+				t.Errorf("candidates = %q, want %q", got, want)
+			}
+		})
 	}
 }
 
