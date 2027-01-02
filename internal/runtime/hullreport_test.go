@@ -1,7 +1,9 @@
 package runtime
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -294,5 +296,87 @@ func TestExecTTYSignals(t *testing.T) {
 	}
 	if got, err := ExecTTYSignals(old); !got {
 		t.Errorf("after an upgrade in place it says no (%v)", err)
+	}
+}
+
+// The keys are read from the report, and everything short of a true key reads
+// as not supported.
+func TestPauseAndCutSupportReadTheReport(t *testing.T) {
+	both := `{"version": "v9.0.0", "capabilities": {"gateway": {"cut": true}, "pause": {"hvi": true}}}`
+	for name, c := range map[string]struct {
+		out        string
+		exit       int
+		pause, cut bool
+	}{
+		"reports both":             {out: both, pause: true, cut: true},
+		"reports pause only":       {out: `{"version": "v9.0.0", "capabilities": {"pause": {"hvi": true}}}`, pause: true},
+		"reports cut only":         {out: `{"version": "v9.0.0", "capabilities": {"gateway": {"cut": true}}}`, cut: true},
+		"reports both false":       {out: `{"version": "v9.0.0", "capabilities": {"gateway": {"cut": false}, "pause": {"hvi": false}}}`},
+		"an older report":          {out: `{"version": "v0.3.2", "capabilities": {"gateway": {"api": true, "egressDefault": true}, "run": {"hostname": true}}}`},
+		"an empty pause section":   {out: `{"version": "v9.0.0", "capabilities": {"pause": {}}}`},
+		"no capabilities":          {out: `{"version": "v0.1.0"}`},
+		"a probe that fails":       {out: both, exit: 1},
+		"output that is no report": {out: "hull: unknown command version"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin, _ := reportHull(t, c.out, c.exit, helpWithFlags)
+			h := &hull{bin: bin}
+			if got := SupportsPause(h); got != c.pause {
+				t.Errorf("SupportsPause = %v, want %v", got, c.pause)
+			}
+			if got := SupportsNetworkCut(h); got != c.cut {
+				t.Errorf("SupportsNetworkCut = %v, want %v", got, c.cut)
+			}
+		})
+	}
+}
+
+// The host agent outlives an upgrade of hull in place. Each question has a hull
+// of its own, and is the only one asked after the upgrade: any other would
+// refresh the report for it.
+func TestPauseAndCutSupportSeeAnUpgradeInPlace(t *testing.T) {
+	supported := func(err error) bool {
+		var u *UnsupportedError
+		return !errors.As(err, &u)
+	}
+	for name, asks := range map[string]func(*hull) bool{
+		"SupportsPause":      func(h *hull) bool { return SupportsPause(h) },
+		"SupportsNetworkCut": func(h *hull) bool { return SupportsNetworkCut(h) },
+		// The stub lists no sandbox, so neither is confirmed once it runs.
+		"Pause":  func(h *hull) bool { return supported(h.Pause(context.Background(), "brig-a")) },
+		"Resume": func(h *hull) bool { return supported(h.Resume(context.Background(), "brig-a")) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			old, _ := reportHull(t, `{"version": "v0.3.3"}`, 0, "")
+			newer, _ := reportHull(t, `{"version": "v9.0.0", "capabilities": {"gateway": {"cut": true}, "pause": {"hvi": true}}}`, 0, "")
+			h := &hull{bin: old}
+			if asks(h) {
+				t.Fatal("the old hull was read as supporting it")
+			}
+			if err := os.Rename(newer, old); err != nil {
+				t.Fatal(err)
+			}
+			if !asks(h) {
+				t.Error("the upgraded hull is still read as it was before")
+			}
+		})
+	}
+}
+
+func TestAHullThatIsNotThereSupportsNeitherPauseNorCut(t *testing.T) {
+	h := &hull{bin: "/nonexistent/hull"}
+	if SupportsPause(h) || SupportsNetworkCut(h) {
+		t.Error("a hull that could not be asked was read as supporting pause or cut")
+	}
+}
+
+func TestUnsupportedErrorIsFoundThroughWrapping(t *testing.T) {
+	err := fmt.Errorf("pause brig-a: %w", &UnsupportedError{Reason: "backend"})
+	var u *UnsupportedError
+	if !errors.As(err, &u) || u.Reason != "backend" {
+		t.Fatalf("errors.As = %v, want the reason %q", u, "backend")
+	}
+	if got := u.Error(); got != "unsupported: backend" {
+		t.Errorf("Error() = %q", got)
 	}
 }

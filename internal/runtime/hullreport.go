@@ -16,6 +16,8 @@ type gatewayReport struct {
 	EgressDefault   bool `json:"egressDefault"`
 	Divert          bool `json:"divert"`
 	DivertLinkLocal bool `json:"divertLinkLocal"`
+	// Cut is a gateway that takes --cut and serves /cut.
+	Cut bool `json:"cut"`
 }
 
 // runReport is what a hull says its run takes, as `hull version --json`
@@ -45,6 +47,13 @@ type budgetReport struct {
 	WallTime    bool `json:"wallTime"`
 }
 
+// pauseReport is which instances a hull says `hull pause` and `hull resume`
+// work on, as `hull version --json` prints it under capabilities.pause. A key
+// this hull does not print reads as false.
+type pauseReport struct {
+	HVI bool `json:"hvi"`
+}
+
 // hullReport is capabilities as a hull printed it. A section is nil when the
 // hull printed none, which is every hull older than that section.
 type hullReport struct {
@@ -52,6 +61,7 @@ type hullReport struct {
 	Run     *runReport     `json:"run"`
 	Budgets *budgetReport  `json:"budgets"`
 	Exec    *execReport    `json:"exec"`
+	Pause   *pauseReport   `json:"pause"`
 }
 
 // hullReports holds what each hull binary answered: a *hullReport, empty for
@@ -141,6 +151,56 @@ func ExecTTYSignals(bin string) (bool, error) {
 		return false, errors.New("the capability report of hull could not be read")
 	}
 	return r.Exec != nil && r.Exec.TTYSignals, nil
+}
+
+// SupportsPause reports whether rt says it can pause and resume an hvi
+// sandbox: a hull whose report holds capabilities.pause.hvi. Anything else is
+// false, including a hull with no report and one that could not be asked, so
+// that no caller counts on a pause that nothing confirmed.
+func SupportsPause(rt Runtime) bool {
+	h, ok := rt.(*hull)
+	return ok && h.supportsPause()
+}
+
+// SupportsNetworkCut reports whether rt says its network gateway can cut a
+// sandbox's network: a hull whose report holds capabilities.gateway.cut. It
+// fails closed as SupportsPause does. The help text probes that answer other
+// gateway questions for an older hull are not asked.
+func SupportsNetworkCut(rt Runtime) bool {
+	h, ok := rt.(*hull)
+	return ok && h.supportsNetworkCut()
+}
+
+// supportsPause and supportsNetworkCut wait as long as the run report does.
+// An answer that is late is not kept, so the next question asks again.
+func (h *hull) supportsPause() bool {
+	r, ok := hullReportWith(h.bin, runReportTimeout, reportsPause)
+	return ok && reportsPause(r)
+}
+
+func (h *hull) supportsNetworkCut() bool {
+	r, ok := hullReportWith(h.bin, runReportTimeout, reportsCut)
+	return ok && reportsCut(r)
+}
+
+func reportsPause(r *hullReport) bool { return r.Pause != nil && r.Pause.HVI }
+
+func reportsCut(r *hullReport) bool { return r.Gateway != nil && r.Gateway.Cut }
+
+// hullReportWith is hullReportWithin for a caller that outlives an upgrade of
+// hull in place, as the host agent does. A kept answer that lacks what has looks
+// for may be that of the hull before, so hull is asked again. One that holds it
+// is used: a hull that no longer does what it says fails the command it is
+// given.
+func hullReportWith(bin string, wait time.Duration, has func(*hullReport) bool) (*hullReport, bool) {
+	if v, ok := hullReports.Load(bin); ok && has(v.(*hullReport)) {
+		return v.(*hullReport), true
+	}
+	r, ok := askHullReport(bin, wait)
+	if ok {
+		hullReports.Store(bin, r)
+	}
+	return r, ok
 }
 
 // hullReportWithin asks the hull at bin for its capabilities once, and keeps
