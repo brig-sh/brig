@@ -33,7 +33,23 @@ const (
 	reasonUnknownSandbox = "unknown_sandbox"
 	reasonWrongBoot      = "wrong_boot"
 	reasonNotRecorded    = "nonce_not_recorded"
+	// reasonSandboxCreating answers a command that does not end a create,
+	// delivered while a create of its sandbox is in progress.
+	reasonSandboxCreating = "sandbox_creating"
 )
+
+// endsCreate reports whether a command of op ends a create of its sandbox that
+// is in progress. It names the ops that do, so that an op added to the catalog
+// ends none until it is listed here.
+func endsCreate(op string) bool {
+	return op == hoststmt.OpKill || op == hoststmt.OpRevokeCredentials
+}
+
+// refusedWhileCreating reports whether a command of op is not to run because a
+// create of its sandbox is in progress, as creating says.
+func refusedWhileCreating(op string, creating bool) bool {
+	return creating && !endsCreate(op)
+}
 
 // The poll refusals that mean this host takes no commands. The agent stops
 // polling for the rest of its run and goes on reporting.
@@ -123,6 +139,9 @@ type commander struct {
 	kill    func(sandbox string) readBack
 	revoke  func(sandbox, issuedBy string) readBack
 	sleep   func(ctx context.Context, d time.Duration) bool
+	// creating is set on a managed host, on the copy that answers one command:
+	// a create of the sandbox it names is in progress. See answerWhileCreating.
+	creating bool
 }
 
 // run polls until ctx ends, commands are no longer permitted, or the
@@ -349,6 +368,9 @@ func (c *commander) verifyAndRun(raw controlroom.Command) CommandEntry {
 		return refuse(reasonMalformed, "the command's statement or signature is not base64", claim{})
 	}
 	claimed := peekClaim(stmt)
+	// Read once for every line from here on: for a command that verifies, it
+	// is the time the statement signs.
+	entry.CommandIssuedAt = claimed.issuedAt()
 	cmd, err := hoststmt.Check(stmt, sig, c.pub, c.expect, now, c.nonces)
 	if err != nil {
 		var ce *hoststmt.RefusalError
@@ -360,6 +382,10 @@ func (c *commander) verifyAndRun(raw controlroom.Command) CommandEntry {
 		return refuse(reasonNotRecorded, "the command's nonce could not be recorded: "+cleanReason(err), claimed)
 	}
 	verified := claim{Op: cmd.Op, Sandbox: cmd.Sandbox, IssuedBy: cmd.IssuedBy, BootID: cmd.BootID, Nonce: cmd.Nonce}
+	// Before the sandbox is looked for: a create may not have booted it yet.
+	if refusedWhileCreating(cmd.Op, c.creating) {
+		return refuse(reasonSandboxCreating, "a create of the sandbox is in progress", verified)
+	}
 	owned, ok := c.live(cmd.Sandbox)
 	recorded := func() bool {
 		b := c.boot(cmd.Sandbox)
@@ -442,6 +468,24 @@ type claim struct {
 	IssuedBy string `json:"issued_by"`
 	BootID   string `json:"boot_id"`
 	Nonce    string `json:"nonce"`
+	// CommandIssuedAt is kept as written: a time that does not parse would
+	// otherwise cost the fields after it.
+	CommandIssuedAt string `json:"command_issued_at"`
+}
+
+// issuedAt is when the statement says its command was first issued, or zero
+// when it does not say so in the one spelling a verified statement has: UTC,
+// to the whole second. A claim is read before its statement is verified, and
+// the time goes into the journal line of a refusal. Another spelling can
+// parse to a time that JSON cannot write, an offset of 24 hours or a year
+// past 9999 once in UTC, and the refusal of that statement would then be
+// kept out of the journal.
+func (c claim) issuedAt() time.Time {
+	t, err := time.Parse(time.RFC3339, c.CommandIssuedAt)
+	if err != nil || c.CommandIssuedAt != t.UTC().Format(time.RFC3339) {
+		return time.Time{}
+	}
+	return t.UTC()
 }
 
 // peekClaim reads the fields of an unverified statement for the journal and the

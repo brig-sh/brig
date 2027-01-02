@@ -51,6 +51,10 @@ type CommandEntry struct {
 	// for the command answers it, so the first is kept.
 	BootID string `json:"boot_id,omitempty"`
 	Nonce  string `json:"nonce,omitempty"`
+	// CommandIssuedAt is when the control plane first issued the command, as
+	// its statement says, or zero for a line that holds none. On a refused
+	// line it is a claim, as Op is.
+	CommandIssuedAt time.Time `json:"command_issued_at,omitzero"`
 }
 
 // appendCommand appends e as one line to the command journal under stateDir,
@@ -117,9 +121,10 @@ func lastCommandIn(scan lineScan, stateDir string, match func(CommandEntry) bool
 // One refused as of an unknown sandbox at or after accepted, when the create it
 // is asked for was journaled as accepted, counts too. Its statement verified,
 // and it found no sandbox because the create was left unanswered and waited for
-// its next delivery, with nothing in progress for the kill to end. The line
-// does not say when the command was first issued, so a late one for an earlier
-// sandbox of the name counts as well: the create then fails, and can be asked
+// its next delivery, with nothing in progress for the kill to end. An older
+// line does not say when the command was first issued, and this does not use
+// the time of a line that does, so a late one for an earlier sandbox of the
+// name counts as well: the create then fails, and can be asked
 // for again, where a kill that is passed over cannot be made good.
 //
 // A journal that cannot be read is an error, not an absence: taken as absent, a
@@ -140,6 +145,29 @@ func containedSince(stateDir, deployment, sandbox string, since, accepted time.T
 		return !found
 	})
 	return found, err
+}
+
+// latestCommandIssuedAt is the latest command_issued_at among the commands for
+// sandbox of deployment that the command journal under stateDir holds as run,
+// whose op is in ops. It is zero when there is none. A refused command is
+// passed over: it was not run, and its time is only what its statement claimed,
+// which may be any time at all.
+//
+// A journal that cannot be read is an error, not an absence.
+func latestCommandIssuedAt(stateDir, deployment, sandbox string, ops map[string]bool) (time.Time, error) {
+	var latest time.Time
+	_, err := hostlease.ScanLines(commandsJournal(stateDir), 0, func(b []byte) bool {
+		var line CommandEntry
+		if json.Unmarshal(b, &line) == nil && line.Deployment == deployment && line.Sandbox == sandbox &&
+			ops[line.Op] && line.Outcome != OutcomeRefused && line.CommandIssuedAt.After(latest) {
+			latest = line.CommandIssuedAt
+		}
+		return true
+	})
+	if err != nil {
+		return time.Time{}, err
+	}
+	return latest, nil
 }
 
 // commandSource sends each refused line of the command journal that is for
