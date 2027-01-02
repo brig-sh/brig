@@ -845,11 +845,14 @@ func TestAProgramThatOutlivesItsSupervisorDoesNotHoldTheLock(t *testing.T) {
 	s := newSession(t)
 	st := s.start(shJob(startID(1), `trap '' HUP; sleep 100 & echo ready; `+loop))
 	s.watch(0).until("ready")
+	// Before the kill, as the supervisor writes the pid. Without one, the signal
+	// below would go to the process group of this test.
+	program := 0
+	eventually(t, "the supervisor writes the pid of the program", func() bool { program = s.programPID(); return program > 1 })
 	if err := syscall.Kill(st.PID, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
 	s.waitGone(st)
-	program := s.programPID()
 	defer func() { _ = syscall.Kill(-program, syscall.SIGKILL) }()
 	got := mustInspect(t, s.dir)
 	if !runs(program) {
