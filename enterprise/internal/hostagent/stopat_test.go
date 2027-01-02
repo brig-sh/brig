@@ -264,6 +264,29 @@ func TestStopGoesOnWithoutAList(t *testing.T) {
 	v.runUntil(t, func() bool { return !v.runs() })
 }
 
+// A runtime can list one name twice. A stopped row, before or after the one of a
+// sandbox that runs, does not keep it up past its time.
+func TestStopReadsEveryRowOfTheSandbox(t *testing.T) {
+	for _, states := range [][]string{{stateRunning, stateStopped}, {stateStopped, stateRunning}} {
+		t.Run(strings.Join(states, " then "), func(t *testing.T) {
+			v := newV1Env(t)
+			v.v1Booted(t)
+			v.cfg.contain.list = func() ([]brigruntime.Instance, error) {
+				if !v.runs() {
+					return []brigruntime.Instance{{Name: managedSandbox, State: stateStopped}}, nil
+				}
+				var rows []brigruntime.Instance
+				for _, state := range states {
+					rows = append(rows, brigruntime.Instance{Name: managedSandbox, State: state})
+				}
+				return rows, nil
+			}
+			v.clock.add(testStopAfter)
+			v.runUntil(t, func() bool { return !v.runs() })
+		})
+	}
+}
+
 // A sandbox someone starts again past its time is stopped again.
 func TestStopHoldsForASandboxStartedAgain(t *testing.T) {
 	v := newV1Env(t)

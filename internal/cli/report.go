@@ -43,6 +43,10 @@ const (
 	reportStepTimeout   = 10 * time.Second
 )
 
+// reportStateTimeout bounds the read of the sandbox's state, both questions
+// together. A test shortens it.
+var reportStateTimeout = reportStepTimeout
+
 type reportOptions struct {
 	ref  string
 	out  string
@@ -120,15 +124,7 @@ func reportCmd(stdout, stderr io.Writer, args []string) error {
 		cfg.OpenStore = refuseStore
 		in.Ref, in.Sandbox = o.ref, name
 		in.Network = string(cfg.Network)
-		var timedOut bool
-		in.Running, in.RunningUnknown, timedOut = reportRunning(rt, name)
-		if timedOut {
-			in.TimedOut++
-		}
-		in.Paused, in.PauseUnknown, timedOut = reportPaused(rt, name)
-		if timedOut {
-			in.TimedOut++
-		}
+		reportState(&in, rt, name)
 		in.SessionRecord = reportSessionRecord(cfg)
 		var gw runtime.GatewayFiles
 		in.Logs, gw = reportLogs(cfg, rt, name)
@@ -386,10 +382,25 @@ func reportSessions() string {
 	return string(out)
 }
 
+// reportState reads whether the sandbox runs and whether it is paused into
+// in, both under one deadline. Once that has passed the second question is
+// not asked, so the two questions cost one deadline and count as one timeout.
+// The listing and inspect that the report makes elsewhere keep their own.
+func reportState(in *report.Input, rt runtime.Runtime, name string) {
+	ctx, cancel := context.WithTimeout(context.Background(), reportStateTimeout)
+	defer cancel()
+	var runningLate, pausedLate bool
+	in.Running, in.RunningUnknown, runningLate = reportRunning(ctx, rt, name)
+	in.Paused, in.PauseUnknown, pausedLate = reportPaused(ctx, rt, name)
+	if runningLate || pausedLate {
+		in.TimedOut++
+	}
+}
+
 // reportRunning asks the runtime whether the sandbox runs. A runtime that
 // fails or does not answer is not a stopped sandbox: the second value says
 // why the state is unknown, and the third whether that was a timeout.
-func reportRunning(rt runtime.Runtime, name string) (bool, string, bool) {
+func reportRunning(ctx context.Context, rt runtime.Runtime, name string) (bool, string, bool) {
 	type result struct {
 		ok  bool
 		err error
@@ -405,20 +416,23 @@ func reportRunning(rt runtime.Runtime, name string) (bool, string, bool) {
 			return false, "the runtime said: " + res.err.Error(), false
 		}
 		return res.ok, "", false
-	case <-time.After(reportStepTimeout):
-		return false, "the runtime did not answer within " + reportStepTimeout.String(), true
+	case <-ctx.Done():
+		return false, reportNoAnswer(), true
 	}
 }
 
 // reportPaused asks whether the sandbox name is paused. The first value is set
 // only on a positive answer, and keeps the report out of the sandbox. The
 // second says why the state could not be read, and the third whether that was a
-// timeout. A report is how a broken runtime is diagnosed, so an unread state
-// holds nothing back.
-func reportPaused(rt runtime.Runtime, name string) (string, string, bool) {
+// timeout. An unread state is left to the report to act on, since a report is
+// how a broken runtime is diagnosed.
+func reportPaused(ctx context.Context, rt runtime.Runtime, name string) (string, string, bool) {
 	reader, ok := rt.(runtime.PauseReader)
 	if !ok {
 		return "", "", false
+	}
+	if ctx.Err() != nil {
+		return "", reportNoAnswer(), true
 	}
 	type result struct {
 		paused bool
@@ -438,9 +452,14 @@ func reportPaused(rt runtime.Runtime, name string) (string, string, bool) {
 			return wrap.ErrSandboxPaused.Error(), "", false
 		}
 		return "", "", false
-	case <-time.After(reportStepTimeout):
-		return "", "the runtime did not answer within " + reportStepTimeout.String(), true
+	case <-ctx.Done():
+		return "", reportNoAnswer(), true
 	}
+}
+
+// reportNoAnswer is why a state is unknown when the deadline passed first.
+func reportNoAnswer() string {
+	return "the runtime did not answer within " + reportStateTimeout.String()
 }
 
 func reportSessionRecord(cfg *wrap.Config) string {

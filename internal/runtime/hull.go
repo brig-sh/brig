@@ -577,14 +577,14 @@ func (h *hull) askAssetDir(ctx context.Context) (string, error) {
 	return dir, nil
 }
 
-// Running is true for a sandbox that is running or paused. A paused one is up:
-// read as down, it would be removed and booted again.
+// Running is true for a sandbox that is running, pausing or paused. A paused
+// one is up: read as down, it would be removed and booted again.
 func (h *hull) Running(name string) (bool, error) {
 	state, err := h.psState(name)
 	return state == "running" || state == statePaused, err
 }
 
-// Paused is true when `ps` lists the sandbox as paused.
+// Paused is true when `ps` lists the sandbox as paused or pausing.
 func (h *hull) Paused(name string) (bool, error) {
 	state, err := h.psState(name)
 	return state == statePaused, err
@@ -593,7 +593,13 @@ func (h *hull) Paused(name string) (bool, error) {
 // psState is the state `ps` lists for name, or "" when it lists none. It
 // parses `ps` rather than asking for one instance, because a stopped
 // instance still holds its name and must not read as running. A paused instance
-// is listed by plain `hull ps` with the state "paused".
+// is listed by plain `hull ps` with the state "paused", or "pausing" while the
+// pause is under way. Both are returned as paused: read as down, a sandbox
+// caught mid-pause would be removed and booted again.
+//
+// hull can list one name more than once, so every row is read. A paused row
+// wins over a running one, and a running one over any other, whatever the
+// order: a stopped row listed first must not hide a sandbox that is up.
 //
 // A `ps` that did not run is returned as an error rather than folded into
 // false. The two are different events -- no sandbox is up, versus this hull
@@ -611,13 +617,24 @@ func (h *hull) psState(name string) (string, error) {
 		}
 		return "", fmt.Errorf("%s ps: %w", h.bin, err)
 	}
+	state := ""
 	for _, line := range strings.Split(out.String(), "\n") {
 		f := strings.Fields(line)
-		if len(f) >= 2 && f[0] == name {
-			return f[1], nil
+		if len(f) < 2 || f[0] != name {
+			continue
+		}
+		switch f[1] {
+		case statePaused, "pausing":
+			return statePaused, nil
+		case "running":
+			state = f[1]
+		default:
+			if state == "" {
+				state = f[1]
+			}
 		}
 	}
-	return "", nil
+	return state, nil
 }
 
 // Exists asks `hull inspect`, which answers for one instance, stopped ones

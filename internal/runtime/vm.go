@@ -21,6 +21,7 @@ func (h *hull) VM(ctx context.Context, name string) (VM, error) {
 	var doc struct {
 		PID       int       `json:"pid"`
 		Status    string    `json:"status"`
+		Paused    bool      `json:"paused"`
 		StartTime time.Time `json:"startTime"`
 		LogFile   string    `json:"logFile"`
 		CmdLine   []string  `json:"cmdLine"`
@@ -28,6 +29,11 @@ func (h *hull) VM(ctx context.Context, name string) (VM, error) {
 	}
 	if err := json.Unmarshal(out, &doc); err != nil {
 		return VM{}, fmt.Errorf("%s inspect %s: %w", h.bin, name, err)
+	}
+	// hull keeps the status of a paused instance at running, and says that it
+	// is paused beside it. A hull with no pause has no such field.
+	if doc.Paused {
+		doc.Status = "paused"
 	}
 	mem, cpus := vmSize(doc.CmdLine)
 	return VM{

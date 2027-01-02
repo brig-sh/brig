@@ -569,18 +569,14 @@ func (m *managedCommander) leasedPolicy(ctx context.Context, p hoststmt.ManagedP
 }
 
 // sandboxState reads the runtime's list for sandbox: whether it is there,
-// and its state as a read-back names it.
+// and its state as a read-back names it, picked by namedState.
 func (m *managedCommander) sandboxState(sandbox string) (present bool, state string, err error) {
 	list, err := m.list()
 	if err != nil {
 		return false, stateUnknown, err
 	}
-	for _, in := range list {
-		if in.Name == sandbox {
-			return true, runtimeState(in.State), nil
-		}
-	}
-	return false, stateAbsent, nil
+	present, state = namedState(list, sandbox)
+	return present, state, nil
 }
 
 // stillLeased is why a create must not boot under p any more, or "" when the

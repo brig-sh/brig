@@ -73,7 +73,7 @@ var probes = []Probe{
 // own deadline. A probe that can stall on its own is the exception: its
 // timeout says nothing of the guest, which has answered the probes before
 // it.
-func runProbes(ctx context.Context, rt runtime.Runtime, in Input) []Probe {
+func runProbes(ctx context.Context, rt runtime.Runtime, in Input, vm runtime.VM) []Probe {
 	out := make([]Probe, len(probes))
 	silent := false
 	for i, p := range probes {
@@ -85,7 +85,7 @@ func runProbes(ctx context.Context, rt runtime.Runtime, in Input) []Probe {
 			p.Script += ` $(ls -d /work/* 2>/dev/null)`
 		}
 		switch {
-		case !in.mayRun():
+		case !in.mayRun() || in.heldBack(vm) != "":
 		case silent:
 			p.Skipped = true
 		default:
@@ -124,6 +124,9 @@ func (r *Report) probesBody() string {
 	}
 	if !r.in.mayRun() {
 		return "not running: nothing was asked of the guest"
+	}
+	if held := r.in.heldBack(r.VM); held != "" {
+		return "nothing was asked of the guest: " + held
 	}
 	var b strings.Builder
 	for _, p := range r.Probes {
