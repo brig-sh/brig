@@ -93,6 +93,10 @@ type Config struct {
 	// which a profile can make another than the guest's. See hostNamesKept
 	// and addHostNamesKept.
 	hostKept map[string]string
+	// hostShared are such variables that a binding the run keeps may still
+	// hand the guest, by name. Only the resolved set says whether it does. See
+	// hostShare and ExecEnvSetRefusal.
+	hostShared map[string]hostShare
 	// githubKept is the route that keeps the GitHub token on the host, or ""
 	// when no route does or BRIG_FORWARD_GITHUB_TOKEN put the token back.
 	githubKept string
@@ -1200,8 +1204,10 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		}
 	}
 	hostKept := hostNamesKept(declaredSecrets, routeSkipped)
-	addHostNamesKept(hostKept, declaredEnv, t.Env, declaredSecrets)
-	addHostNamesKept(hostKept, declaredBindings, bindings, declaredSecrets)
+	delivered := deliveredRefs(bindings)
+	hostShared := map[string]hostShare{}
+	addHostNamesKept(hostKept, hostShared, declaredEnv, t.Env, declaredSecrets, delivered)
+	addHostNamesKept(hostKept, hostShared, declaredBindings, bindings, declaredSecrets, delivered)
 	// Dropped here rather than only where the guest env is built, so the run's
 	// own reports -- the CREDENTIALS row, plan, info -- never name a variable
 	// the guest does not get. See projectVar.
@@ -1250,6 +1256,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		envWarnings:    envWarnings,
 		boundEnv:       boundEnv,
 		hostKept:       hostKept,
+		hostShared:     hostShared,
 		githubKept:     githubKept,
 		OpenStore:      openStore,
 		MacOSVersion:   macOSVersion,

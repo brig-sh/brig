@@ -192,7 +192,12 @@ func hostNamesKept(decls []profile.SecretDecl, brokered []string) map[string]str
 // policies of a run took out: the ones in before and not in after. An env. ref
 // of such a binding is a second name for what it would have delivered, and so
 // is a from: env source of a secret it names, brokered or not.
-func addHostNamesKept(kept map[string]string, before, after []profile.EnvBinding, decls []profile.SecretDecl) {
+//
+// The variables of a ref in delivered go to shared instead: a binding the run
+// keeps may hand the guest that credential under another name, and then no
+// policy keeps it on the host. See deliveredRefs.
+func addHostNamesKept(kept map[string]string, shared map[string]hostShare, before, after []profile.EnvBinding,
+	decls []profile.SecretDecl, delivered map[profile.Ref][]string) {
 	left := bindingNames(after)
 	for _, b := range before {
 		if slices.Contains(left, b.Name) {
@@ -203,16 +208,55 @@ func addHostNamesKept(kept map[string]string, before, after []profile.EnvBinding
 			if err != nil {
 				continue
 			}
+			var hosts []string
 			switch r.Namespace {
 			case profile.NamespaceEnv:
-				kept[r.Name] = b.Name
+				hosts = []string{r.Name}
 			case profile.NamespaceSecrets:
-				for _, host := range secretHostNames(decls, r.Name) {
+				hosts = secretHostNames(decls, r.Name)
+			}
+			for _, host := range hosts {
+				if by := delivered[r]; len(by) > 0 {
+					shared[host] = hostShare{of: b.Name, by: by}
+				} else {
 					kept[host] = b.Name
 				}
 			}
 		}
 	}
+}
+
+// hostShare is a variable of brig's own environment that the profile reads a
+// withheld binding from, and that kept bindings name too.
+type hostShare struct {
+	// of is the binding a policy took out.
+	of string
+	// by are the kept bindings that may deliver the same credential.
+	by []string
+}
+
+// deliveredRefs are the refs whose value the guest can get from bindings, the
+// ones a run keeps after its policies, each with the names of those bindings.
+// Whether it does get it is known once the bindings are resolved: an optional
+// secret can be missing from the store, or hold another value than the host
+// variable, and a value can be refused. ExecEnvSetRefusal asks then.
+//
+// Only the first ref of a chain counts: a
+// later one is read only when those before it have no value, so the guest may
+// not get it. A binding of BRIG_PROJECT counts for nothing: withoutProjectVar
+// drops it after this.
+func deliveredRefs(bindings []profile.EnvBinding) map[profile.Ref][]string {
+	refs := map[profile.Ref][]string{}
+	for _, b := range bindings {
+		list := b.RefList()
+		if len(list) == 0 || b.Name == projectVar {
+			continue
+		}
+		if r, err := profile.ParseRef(list[0]); err == nil {
+			refs[r] = append(refs[r], b.Name)
+		}
+	}
+	return refs
 }
 
 // secretHostNames are the variables of brig's own environment that the secret
@@ -255,7 +299,20 @@ func (c *Config) routeSetting(name string) string {
 // GIT_TERMINAL_PROMPT. BuildEnv knows these before anything boots, so the
 // caller asks here, between BuildEnv and EnsureRunning, and a stopped sandbox
 // is not started for a line brig then refuses.
+//
+// It also refuses a variable that holds a withheld credential, unless a kept
+// binding put that same value in the set.
 func (c *Config) ExecEnvSetRefusal(set creds.Set) error {
+	for _, v := range c.execVars {
+		share, ok := c.hostShared[v.Name]
+		if ok && !slices.ContainsFunc(set.Vars, func(got runtime.Var) bool {
+			return got.Value == v.Value && slices.Contains(share.by, got.Name)
+		}) {
+			return fmt.Errorf("--pass-env %s: %s reads %s from %s, a policy of this run keeps it on the host, "+
+				"and the guest does not get this value from %s", v.Name, c.profileNoun(), share.of, v.Name,
+				strings.Join(share.by, " or "))
+		}
+	}
 	return c.execEnvHeld(set.Vars)
 }
 
