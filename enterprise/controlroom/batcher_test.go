@@ -157,7 +157,7 @@ func TestAHeadMismatchResumesAndResendsOnce(t *testing.T) {
 }
 
 // A 409 that is not a head mismatch is not retried: it is a status error like
-// any other, and the chain does not resume.
+// any other, and the chain does not resume when it names no head.
 func TestAnotherConflictIsNotRetried(t *testing.T) {
 	var calls int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

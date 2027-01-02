@@ -272,10 +272,10 @@ func (c *Chain) Accept() error {
 	return c.dropPending()
 }
 
-// Resume adopts the head the server named in a 409 batch_head_mismatch, so the
-// next batch follows the server's record rather than this host's. It writes the
-// head to disk and drops any pending batch, which was built on the old head and
-// which the server has refused.
+// Resume adopts the head the server named in a 409, so the next batch follows
+// the server's record rather than this host's. It writes the head to disk and
+// drops any pending batch: that head already counts it if the server took it,
+// and the server refused it if not.
 func (c *Chain) Resume(head Head) error {
 	if !validHead(head.Seq, head.Digest) {
 		return errors.New("the head to resume from is not valid")
