@@ -238,6 +238,16 @@ As a result, the workflow does these steps in order:
    their tags. The newest three stay.
 5. It also removes a draft, or a tag with no release, that a failed run left.
 
+Before it tags a `main` build, the publish step (`script/channel-release.sh`)
+reads the tip of `main`. If `main` has moved on, the newer run publishes a
+newer build, so this run ends with a notice and success instead of failing on
+a tag push that GitHub would refuse. A tag that already exists with a
+published release ends the step with success too: a second run for the same
+build has nothing left to publish. A draft or a tag with no release, left by
+a run that failed part way, is removed so the build can be published again.
+The tip-of-`main` check does not apply to an `experimental` build: it is a
+named ref, not the tip of `main`.
+
 No channel tag matches `v*`. So no channel tag starts the release workflow,
 and `skip_upload: auto` on the stable cask is untouched.
 
