@@ -3208,6 +3208,15 @@ func removeSandbox(cfg *wrap.Config, ref string, dryRun bool) error {
 	if err := cfg.RuntimeRefusal(); err != nil {
 		return err
 	}
+	// Before the runtime is asked, too: it does not list a sandbox that is
+	// still booting, and rm would forget the records of one that then comes up.
+	if !dryRun {
+		unlock, err := cfg.LockForRemoval()
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	present, err := sandboxPresent(cfg.Runtime, cfg.VMName)
 	if err != nil {
 		return err
@@ -3416,8 +3425,15 @@ func noSandboxf(ref string) error {
 // work from a sandbox name: a sandbox need not correspond to a profile brig
 // can still look up, so neither has a Config to ask.
 func removeWithoutConfig(rt runtime.Runtime, name string) (home string, homeErr error, stayed bool, err error) {
+	cfg := &wrap.Config{VMName: name, Runtime: rt, Err: os.Stderr, Verbosity: verbosity}
+	unlock, err := cfg.LockForRemoval()
+	if err != nil {
+		return "", nil, true, err
+	}
+	defer unlock()
 	// First, as brig stop does, so a sandbox that will not stop holds no
-	// token that still works.
+	// token that still works. LockForRemoval did it before it waited, if it
+	// had to, and a boot can have registered the sandbox since.
 	if err := revokeRoutes(name); err != nil {
 		warnf("the credential broker could not revoke the session tokens of %s: %v", name, err)
 	}

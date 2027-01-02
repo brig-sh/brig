@@ -171,6 +171,11 @@ func (c *Config) Recreate() error {
 	if err := PausedRefusal(c.Runtime, c.VMName); err != nil {
 		return err
 	}
+	unlock, err := c.LockForRemoval()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	c.forgetRoutes()
 	_ = c.Runtime.Stop(c.VMName)
 	if err := c.Runtime.Remove(c.VMName); err != nil {

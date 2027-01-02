@@ -17,6 +17,7 @@ import (
 
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 	brigruntime "github.com/brig-sh/brig/internal/runtime"
+	"github.com/brig-sh/brig/internal/wrap"
 )
 
 // opsRuntime is a brig runtime of the given kind that records each stop and
@@ -399,5 +400,37 @@ func TestAKillAfterAFailedManagedRemoveIsRun(t *testing.T) {
 	}
 	if r := m.results()[1]; kills.Load() != 1 || !r.payload.Confirmed || r.payload.Result.Refused != "" {
 		t.Errorf("%d kills ran, answered %s, want one, confirmed", kills.Load(), r.raw)
+	}
+}
+
+func shortLockWait(t *testing.T) {
+	t.Helper()
+	old := lockWait
+	lockWait = 100 * time.Millisecond
+	t.Cleanup(func() { lockWait = old })
+}
+
+// The runtime does not list a sandbox that is still booting. A remove that
+// gave up waiting for the boot must not take that for one that is gone, and it
+// has stopped the sandbox by then.
+func TestSandboxOpsDoNotConfirmARemoveThatGaveUpWaiting(t *testing.T) {
+	t.Setenv("BRIG_STATE_DIR", t.TempDir())
+	shortLockWait(t)
+	free, err := (&wrap.Config{VMName: managedSandbox, Runtime: &opsRuntime{kind: "hull"}}).LockForRemoval()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer free()
+
+	rt := &opsRuntime{kind: "hull"}
+	rb := sandboxOps{rt: rt, logf: t.Logf}.remove(managedSandbox, nil)
+	if rb.Confirmed || rb.State != stateUnknown || !strings.Contains(rb.Detail, "not removed") {
+		t.Errorf("read-back = %+v, want one that confirms nothing", rb)
+	}
+	if want := []string{"stop " + managedSandbox}; !slices.Equal(rt.acted, want) {
+		t.Errorf("the runtime was asked for %q, want %q", rt.acted, want)
+	}
+	if rb := (sandboxOps{rt: rt, logf: t.Logf}).stop(managedSandbox, nil); !rb.Confirmed {
+		t.Errorf("a stop waited for the lock: %+v", rb)
 	}
 }

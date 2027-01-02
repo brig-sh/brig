@@ -242,6 +242,15 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	if err := KnownPaused(c.Runtime, c.VMName); err != nil {
 		return err
 	}
+	// Before the first record is written and until the guest answers, so no
+	// other command boots or removes this sandbox meanwhile. Shared unless
+	// this run may delete a home, since most runs find their sandbox up. See
+	// sandboxlock.go.
+	lock, err := c.lockSandbox(!c.mayDeleteHome(), nil)
+	if err != nil {
+		return err
+	}
+	defer lock.unlock()
 	// Before anything is prepared or booted: a name that sanitises onto a
 	// sandbox another name already owns is refused here rather than dropped
 	// into that sandbox's home directory. See slugclaim.go.
@@ -321,11 +330,23 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// is still holding, two guests writing the same home. Stopping here costs a
 	// run that might have been fine; proceeding costs the state of one that was.
 	running, err := c.Runtime.Running(c.VMName)
+	if err == nil && !running {
+		// This run boots, unless another did while it waited.
+		waited, lockErr := lock.exclusive()
+		if lockErr != nil {
+			return lockErr
+		}
+		if waited {
+			running, err = c.Runtime.Running(c.VMName)
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("cannot tell whether the sandbox %s is already running, so "+
 			"refusing to start a second one over it: %w", c.VMName, err)
 	}
 	if running {
+		// The boot the checks below are about.
+		checked := recordedBoot(c.VMName)
 		if c.netRecovery == networkAbsent {
 			return fmt.Errorf("sandbox %s appeared after its network was inspected; run the command again "+
 				"to recover its posture before reusing it", c.VMName)
@@ -516,6 +537,17 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		// not answer, and must not be restarted for that.
 		if err := PausedRefusal(c.Runtime, c.VMName); err != nil {
 			return err
+		}
+		// Another run can have replaced the sandbox while this one waited to
+		// be alone with it. What was wrong with the guest before says nothing
+		// about that one, and a restart would disconnect its sessions.
+		waited, err := lock.exclusive()
+		if err != nil {
+			return err
+		}
+		if waited && !recordedBoot(c.VMName).Equal(checked) {
+			return fmt.Errorf("another brig command restarted or removed the sandbox %s while this one "+
+				"was about to restart it; run the command again", c.VMName)
 		}
 		// Before the guest is touched: a restart brig makes on its own does
 		// not end the boot a revocation scoped to a boot was for. See
@@ -1371,9 +1403,15 @@ func (c *Config) Remove() error {
 	if err := c.runtimeRefusal(); err != nil {
 		return err
 	}
+	// Revokes and stops before it waits. See LockForRemoval.
+	unlock, err := c.LockForRemoval()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	c.forgetRoutes()
 	_ = c.Runtime.Stop(c.VMName)
-	err := c.Runtime.Remove(c.VMName)
+	err = c.Runtime.Remove(c.VMName)
 	if err == nil {
 		c.RemovedHome, c.HomeErr = DropEphemeralHome(c.VMName)
 	}

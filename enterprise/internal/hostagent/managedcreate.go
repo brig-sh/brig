@@ -217,6 +217,7 @@ func (o sandboxOps) loadConfig(req createRequest) (*wrap.Config, error) {
 	// Nobody is there to answer a question: the run takes the path it has
 	// for that, as brigd's does.
 	cfg.NoTerminal = true
+	cfg.LockWait = lockWait
 	if o.openStore != nil {
 		cfg.OpenStore = o.openStore
 	}

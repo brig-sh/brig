@@ -918,3 +918,64 @@ func TestStatusSaysPaused(t *testing.T) {
 		}
 	}
 }
+
+// A brig command in a terminal can hold a sandbox for minutes, through a pull
+// or a question to a person. An ensure waits for it, and a stop that comes
+// meanwhile must not wait behind that ensure.
+func TestAStopDoesNotWaitForAnEnsureThatWaitsForAnotherCommand(t *testing.T) {
+	stubRuntime(t)
+	agent := testProfile(t, "lockwait")
+	t.Setenv("BRIG_WORKSPACE", filepath.Join(shortDir(t), "ws"))
+	t.Setenv("BRIG_STATE_DIR", shortDir(t))
+	// The ensure ends at the image check, which comes after its wait. The stub
+	// has no gateway to boot with.
+	t.Setenv("BRIG_VERIFY", "require")
+	t.Setenv("BRIG_COSIGN_BIN", "false")
+
+	d := newDaemon()
+	cfg, _, err := d.config(Request{Agent: agent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.remember(cfg)
+	free, err := cfg.LockForRemoval()
+	if err != nil {
+		t.Fatal(err)
+	}
+	freed := false
+	defer func() {
+		if !freed {
+			free()
+		}
+	}()
+
+	ensured, stopped := make(chan Response, 1), make(chan Response, 1)
+	go func() { ensured <- d.ensure(Request{Agent: agent}) }()
+	// Long enough for the ensure to reach its wait.
+	time.Sleep(500 * time.Millisecond)
+	go func() { stopped <- d.stop(Request{Agent: agent}) }()
+	select {
+	case resp := <-stopped:
+		if !resp.OK {
+			t.Errorf("stop = %+v, want it done", resp)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("the stop waited for the other command")
+	}
+	select {
+	case resp := <-ensured:
+		t.Errorf("the ensure did not wait for the other command: %+v", resp)
+	default:
+	}
+	free()
+	freed = true
+	select {
+	case <-ensured:
+	case <-time.After(60 * time.Second):
+		t.Fatal("the ensure did not go on once the other command was done")
+	}
+	// It took the daemon's lock back after the wait, and has let it go.
+	if l := d.lockFor(cfg.VMName); !l.TryLock() {
+		t.Error("the ensure left the daemon's lock held")
+	}
+}
