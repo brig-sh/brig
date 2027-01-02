@@ -631,8 +631,9 @@ func (h *hull) psState(name string) (string, error) {
 // discovery of a name the session index has no entry for (its network and
 // its legacy home), in reapOrphanHome and dropUnbootedHome, which delete a
 // home no session owns, in `brig rm`, which forgets the session of a
-// sandbox the reader asked to remove, and in releaseUnbooted, which gives back
-// the gateway, address and /30 of a boot that failed. Network recovery for a known legacy
+// sandbox the reader asked to remove, in releaseUnbooted, which gives back
+// the gateway, address and /30 of a boot that failed, and in Stop, which
+// stops the gateway of a sandbox `hull stop` says it has no instance of. Network recovery for a known legacy
 // session does not. It asks SandboxNetwork, so a posture hull cannot read
 // stays unknown rather than discarded.
 func (h *hull) Exists(name string) (bool, error) {
@@ -1725,10 +1726,33 @@ func (h *hull) replaceCmd(spec ExecSpec) (argv, env []string, err error) {
 // this sandbox alone, so a stopped sandbox holding one is 28.7 MB and a socket
 // spent on a VM that is not running -- a leak the shared gateway cannot have,
 // because it is still serving everything else.
+//
+// A stop that fails because hull holds no instance under the name still
+// releases it. Nothing is behind the gateway then, and a gateway left without
+// its record and with no instance (#781) had nothing else to stop it: Config.Stop
+// reads the failure as nothing running, and `brig stop` exited 0 with the
+// gateway still up. Any other failure keeps the gateway, as releaseGateway
+// says: the sandbox may still be up behind it.
+//
+// Run starts the gateway before hull creates the instance, and a stop does not
+// wait for a boot. A stop in that window also gets "instance not found", so it
+// takes the gateway away and the sandbox that is booting comes up without a
+// network. It gains no access by that.
 func (h *hull) Stop(name string) error {
 	err := h.quiet("stop", name, true)
+	if instanceNotFound(err) {
+		releaseGateway(name, nil)
+		return err
+	}
 	releaseGateway(name, err)
 	return err
+}
+
+// instanceNotFound reports whether a hull verb failed because hull holds no
+// instance under the name. quiet quotes what hull said on the error, and this
+// is the answer Exists reads as absence.
+func instanceNotFound(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "instance not found")
 }
 
 // Remove also gives the sandbox's address and network back. A stopped sandbox
@@ -1961,7 +1985,15 @@ func (h *hull) PruneNetworks(inUse []string) int {
 		if live[sock] {
 			continue
 		}
+		// Behind a stale record, stopGatewayAt stops the gateway listening on
+		// the socket instead, so that one counts too.
+		owned := false
 		if pid, ok := gatewayPID(sock); ok && ownsGateway(pid, sock) {
+			owned = true
+		} else if pid, ok := listenerPID(qemuGatewaySocket(sock)); ok && ownsGateway(pid, sock) {
+			owned = true
+		}
+		if owned {
 			gone++
 		}
 		stopGatewayAt(sock)
