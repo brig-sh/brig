@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/brig-sh/brig/internal/brigfile"
 	"github.com/brig-sh/brig/internal/runtime"
@@ -542,7 +543,7 @@ func TestPruningTheListingKeepsProjectSessions(t *testing.T) {
 	root := projectsHost(t, rt)
 	dev := seedProject(t, rt, root, "dev", "")
 	rt.unlisted[dev.Sandbox] = true
-	pruneSessionIndex(rt.Kind(), mustList(t, rt))
+	pruneSessionIndex(rt.Kind(), mustList(t, rt), time.Now())
 	if got, ok := wrap.LookupProject(dev.Sandbox); !ok || got != dev {
 		t.Errorf("the prune dropped the entry: %+v %v", got, ok)
 	}

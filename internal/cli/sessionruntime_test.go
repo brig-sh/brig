@@ -8,6 +8,7 @@ import (
 	goruntime "runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/wrap"
@@ -166,7 +167,7 @@ func TestListingUnderOneRuntimeKeepsAnothersSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	// hull lists nerdctl's container, if at all, by its ID and not its name.
-	pruneSessionIndex("hull", []runtime.Instance{{Name: "4f0c2a9e", State: "running"}})
+	pruneSessionIndex("hull", []runtime.Instance{{Name: "4f0c2a9e", State: "running"}}, time.Now())
 	if got := wrap.WorkspaceOfSandbox("brig-probe-x1"); got != "/ws/x1" {
 		t.Errorf("ls on hull pruned the session nerdctl is running: %q", got)
 	}

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/runtime"
@@ -412,7 +413,7 @@ func TestListingPrunesTheSessionsWhoseSandboxIsGone(t *testing.T) {
 	pruneSessionIndex("hull", []runtime.Instance{
 		{Name: "brig-claude-code-kept", State: "stopped"},
 		{Name: "some-other-container", State: "running"},
-	})
+	}, time.Now())
 
 	if got := wrap.WorkspaceOfSandbox("brig-claude-code-kept"); got != "/ws/kept" {
 		t.Errorf("ls pruned a session whose sandbox it just listed: %q", got)
@@ -433,7 +434,7 @@ func TestListingForAReportPrunesNothing(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "sessions.json"), []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	pruneUnlessKept(nil, nil)
+	pruneUnlessKept(nil, nil, time.Now())
 	if got := wrap.WorkspaceOfSandbox("brig-claude-code-stuck"); got != "/ws/stuck" {
 		t.Errorf("the listing for a report pruned the stuck session: %q", got)
 	}
@@ -603,7 +604,7 @@ func TestListingFromAnotherNamespaceKeepsThatNamespacesRecords(t *testing.T) {
 				`"brig-ubuntu-gone": {"bootedAt": "2026-12-05T19:30:00Z"}}`)
 
 			// The listing of the default namespace: neither sandbox is in it.
-			pruneSessionIndex(kind, nil)
+			pruneSessionIndex(kind, nil, time.Now())
 
 			keys := func(path string) map[string]bool {
 				t.Helper()

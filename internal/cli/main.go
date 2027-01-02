@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/brig-sh/brig/internal/creds"
 	"github.com/brig-sh/brig/internal/notice"
@@ -2493,6 +2494,10 @@ func listSandboxes(args []string, quiet, jsonOut bool) error {
 	if !quiet {
 		sayFallback(rt)
 	}
+	// Taken before the list is asked for: a sandbox that boots while the
+	// runtime answers is not in the list, and its records must outlive the
+	// prune below.
+	asked := time.Now()
 	list, err := rt.List()
 	if err != nil {
 		return err
@@ -2501,7 +2506,7 @@ func listSandboxes(args []string, quiet, jsonOut bool) error {
 	// an entry for a sandbox that went away without going through `brig rm`
 	// can be dropped. See wrap.PruneSessions. Not under brig report, which
 	// runs ls to show the listing and nothing else.
-	pruneUnlessKept(rt, list)
+	pruneUnlessKept(rt, list, asked)
 	rows := sandboxRows(list, rt)
 	// --json before either text form, so `brig -q --json ls` is JSON and not the
 	// -q refs: the two answer different readers, and asking for both asks for the
@@ -2645,9 +2650,9 @@ const lsKeepIndexEnv = "BRIG_LS_KEEP_INDEX"
 
 // pruneUnlessKept prunes the session index against what rt lists, unless
 // lsKeepIndexEnv is set.
-func pruneUnlessKept(rt runtime.Runtime, list []runtime.Instance) {
+func pruneUnlessKept(rt runtime.Runtime, list []runtime.Instance, asked time.Time) {
 	if os.Getenv(lsKeepIndexEnv) == "" {
-		pruneSessionIndex(rt.Kind(), list)
+		pruneSessionIndex(rt.Kind(), list, asked)
 	}
 }
 
@@ -2660,7 +2665,10 @@ func pruneUnlessKept(rt runtime.Runtime, list []runtime.Instance) {
 // there at all. For the same reason a sandbox the index records on another
 // runtime than kind counts as there: kind's runtime cannot list it, and it may
 // still be running.
-func pruneSessionIndex(kind string, list []runtime.Instance) {
+//
+// asked is when the runtime was asked for list. The record of a boot made
+// since then is kept: see wrap.PruneBoots.
+func pruneSessionIndex(kind string, list []runtime.Instance, asked time.Time) {
 	live := make([]string, 0, len(list))
 	for _, inst := range list {
 		live = append(live, inst.Name)
@@ -2668,7 +2676,7 @@ func pruneSessionIndex(kind string, list []runtime.Instance) {
 	live = append(live, sandboxesElsewhere(kind)...)
 	wrap.PruneSessions(live)
 	runtime.PruneBootedNets(live)
-	wrap.PruneBoots(live)
+	wrap.PruneBoots(live, asked)
 }
 
 // sandboxesElsewhere names the sandboxes a listing on kind cannot see and a
@@ -3713,6 +3721,7 @@ func removeAll(spelling string, args []string, o removeOpts) error {
 	// and nothing would be pruned. What matters here is what survived, which is
 	// a sandbox whose removal failed and whose network is therefore still in
 	// use.
+	asked := time.Now()
 	after, err := rt.List()
 	if err != nil {
 		// Pruning needs to know what is still running. Without that answer,
@@ -3737,7 +3746,7 @@ func removeAll(spelling string, args []string, o removeOpts) error {
 	// given a port and never booted, and for the network each one booted on.
 	runtime.PrunePublications(live)
 	runtime.PruneBootedNets(live)
-	wrap.PruneBoots(live)
+	wrap.PruneBoots(live, asked)
 	return nil
 }
 

@@ -154,7 +154,7 @@ func TestBootRecordsAreKeptPrunedAndForgotten(t *testing.T) {
 	if all["brig-a"].Image.Ref != a.Image || all["brig-b"].Image.Ref != b.Image {
 		t.Fatalf("records = %+v, want one per sandbox", all)
 	}
-	PruneBoots([]string{"brig-a"})
+	PruneBoots([]string{"brig-a"}, time.Now())
 	if _, ok := BootRecords()["brig-b"]; ok {
 		t.Error("the record of a sandbox the runtime no longer lists was kept")
 	}
@@ -281,7 +281,7 @@ func TestTheHomeOfABootIsRecordedBeforeIt(t *testing.T) {
 
 	var during BootRecord
 	g.onRun = func() {
-		PruneBoots(nil)
+		PruneBoots(nil, time.Now())
 		during = BootRecords()["brig-x"]
 	}
 	g.runErr = errors.New("the runtime went away")
@@ -346,12 +346,47 @@ func TestABootsFileThatDoesNotReadIsNotRewritten(t *testing.T) {
 				t.Errorf("the run did not say the record failed:\n%s", errOut.String())
 			}
 			ForgetBoot("brig-other")
-			PruneBoots(nil)
+			PruneBoots(nil, time.Now())
 			forgetBootOf("brig-other", time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
 			_ = os.Chmod(path, 0o600)
 			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
 				t.Errorf("boots.json is now %q, %v; want it left as %q", got, err, want)
 			}
 		})
+	}
+}
+
+// A sandbox that boots while the runtime answers a list is not in that list.
+// Its record is kept, because a host agent binds a create to it and a kill
+// needs it. One that booted before the list was asked for and is not in it is
+// gone, and its record goes.
+func TestPruneBootsKeepsABootMadeSinceTheListWasAskedFor(t *testing.T) {
+	t.Setenv("BRIG_STATE_DIR", t.TempDir())
+	old := verifyConfig(t, "ghcr.io/brig-sh/claude-code:arm64", verify.Off)
+	old.VMName = "brig-old"
+	old.recordBoot()
+	// Apart by more than the clock's step, so the two sides of asked differ.
+	time.Sleep(2 * time.Millisecond)
+	asked := time.Now()
+	time.Sleep(2 * time.Millisecond)
+	fresh := verifyConfig(t, "ghcr.io/brig-sh/codex:arm64", verify.Off)
+	fresh.VMName = "brig-fresh"
+	booted := fresh.recordBoot()
+
+	// The list named neither.
+	PruneBoots(nil, asked)
+
+	all := BootRecords()
+	if _, ok := all["brig-old"]; ok {
+		t.Error("the record of a sandbox that booted before the list and is not in it was kept")
+	}
+	if got, ok := all["brig-fresh"]; !ok || !got.BootedAt.Equal(booted.BootedAt) {
+		t.Errorf("the record of a boot made since the list was asked for = %+v, %v, want it kept", got, ok)
+	}
+
+	// A later list that still does not name it is of a sandbox that is gone.
+	PruneBoots(nil, time.Now().Add(time.Second))
+	if _, ok := BootRecords()["brig-fresh"]; ok {
+		t.Error("the record was kept past a list asked for after its boot")
 	}
 }
