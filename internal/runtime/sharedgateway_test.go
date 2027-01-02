@@ -136,6 +136,8 @@ func scratchSharedGateway(t *testing.T) string {
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	t.Setenv("BRIG_GATEWAY_DIR", dir)
 	t.Setenv("BRIG_GATEWAY_SOCK", "")
+	// A boot takes a lock in the host state directory.
+	t.Setenv("BRIG_STATE_DIR", t.TempDir())
 	sock, err := gatewaySocket()
 	if err != nil {
 		t.Fatal(err)

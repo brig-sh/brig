@@ -59,10 +59,12 @@ import (
 //
 // vz needs none of this: it gets NAT from vmnet directly.
 
+// gatewayReadyTimeout bounds the wait for a gateway we just started. It is a
+// local process opening two unix sockets, so this is generous. A variable so a
+// test can shorten it.
+var gatewayReadyTimeout = 10 * time.Second
+
 const (
-	// gatewayReadyTimeout bounds the wait for a gateway we just started. It
-	// is a local process opening two unix sockets, so this is generous.
-	gatewayReadyTimeout = 10 * time.Second
 	gatewayPollInterval = 100 * time.Millisecond
 
 	// gatewayStopTimeout bounds the wait for one to go away. Nothing is
@@ -538,7 +540,10 @@ func listensOn(pid int, sock string) bool {
 // reusing it would enforce the policy as it stood when the sandbox last
 // booted, or route guests on a network the process on the other end does not
 // serve. Restarting is safe here because this runs before the guest attaches.
-func ensureIsolatedGateway(bin string, path RunPath, name string, index int, policy Egress) (string, error) {
+//
+// flags are added to a gateway this starts and not to one it reuses. They are
+// no part of its spec: a cut is put on a running gateway by its API.
+func ensureIsolatedGateway(bin string, path RunPath, name string, index int, policy Egress, flags ...string) (string, error) {
 	sock, err := isolatedSocket(name)
 	if err != nil {
 		return "", err
@@ -582,7 +587,7 @@ func ensureIsolatedGateway(bin string, path RunPath, name string, index int, pol
 				"holding %s", name, name, qemuGatewaySocket(sock))
 		}
 	}
-	sock, err = startGateway(bin, sock, sandboxSubnet(index), sandboxGatewayIP(index), policy, want)
+	sock, err = startGateway(bin, sock, sandboxSubnet(index), sandboxGatewayIP(index), policy, want, flags...)
 	// A gateway that takes --divert and does not come up with it diverts
 	// nothing, and the guest's connections go nowhere brig serves. That is a
 	// refusal of the route, with exit 7.
@@ -601,7 +606,7 @@ func ensureIsolatedGateway(bin string, path RunPath, name string, index int, pol
 // isolated gateway and empty for the shared one. The shared gateway needs no
 // record: its network is in its name and it carries no rules. ensureGateway
 // says when it is replaced.
-func startGateway(bin, sock, subnet, gatewayIP string, policy Egress, spec string) (string, error) {
+func startGateway(bin, sock, subnet, gatewayIP string, policy Egress, spec string, flags ...string) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(sock), 0o700); err != nil {
 		return "", fmt.Errorf("could not create the gateway directory: %w", err)
 	}
@@ -639,6 +644,7 @@ func startGateway(bin, sock, subnet, gatewayIP string, policy Egress, spec strin
 	// would read "invalid IP", which the gateway refuses at start.
 	gw, _ := netip.ParseAddr(gatewayIP)
 	args = append(args, policy.divertArgs(gw)...)
+	args = append(args, flags...)
 
 	cmd := exec.Command(bin, args...)
 	cmd.Env = mergeEnv(telemetryEnv(false))
@@ -655,9 +661,13 @@ func startGateway(bin, sock, subnet, gatewayIP string, policy Egress, spec strin
 	// success from where we stand. What matters is whether a gateway is
 	// reachable when the wait is over, so that is the only thing checked.
 	pid := 0
+	exited := make(chan struct{})
 	if err := cmd.Start(); err == nil {
 		pid = cmd.Process.Pid
-		go func() { _ = cmd.Wait() }()
+		go func() {
+			defer close(exited)
+			_ = cmd.Wait()
+		}()
 	}
 
 	deadline := time.Now().Add(gatewayReadyTimeout)
@@ -673,6 +683,16 @@ func startGateway(bin, sock, subnet, gatewayIP string, policy Egress, spec strin
 			return sock, nil
 		}
 		time.Sleep(gatewayPollInterval)
+	}
+	// One of a sandbox's own that is only slow would come up later, on a /30
+	// its caller gives back. Nothing else waits for it. The shared gateway is
+	// left: the next boot joins it.
+	if spec != "" && pid != 0 {
+		_ = cmd.Process.Kill()
+		select {
+		case <-exited:
+		case <-time.After(gatewayStopTimeout):
+		}
 	}
 	return "", fmt.Errorf("the network gateway did not come up at %s within %s; see %s",
 		sock, gatewayReadyTimeout, logPath)

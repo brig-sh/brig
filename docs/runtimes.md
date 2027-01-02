@@ -118,8 +118,10 @@ names the answer in its `BUDGETS` row.
 Two more keys say what a hull can do to a sandbox that is running:
 `capabilities.pause.hvi` says `hull pause` and `hull resume` work on an `hvi`
 instance, and `capabilities.gateway.cut` says the network gateway takes
-`--cut` and serves `/cut`. A missing key, a report without the section, and a
-hull whose `version --json` fails all mean the hull does not support it.
+`--cut` and serves `/cut`. A missing key and a report without the section
+mean the hull does not support it. A hull whose `version --json` fails gives
+no answer either way: Brig counts on neither, and a call to pause or cut is
+`not confirmed` rather than unsupported.
 
 The name is the sandbox name without `brig-`, then 8 hex digits of an HMAC of
 the sandbox name and the guest home. A sandbox name with nothing left once
@@ -153,6 +155,70 @@ A route that vends is also reached at the link-local address
 its run also needs a gateway that diverts that address, which needs hull
 [v0.1.0](https://github.com/brig-sh/hull/releases/tag/v0.1.0) or later.
 Brig asks the gateway before boot, and refuses an older hull with exit `7`.
+
+## Cutting a sandbox's network
+
+Brig on hull can cut one sandbox off its network and restore it, while the
+sandbox keeps running. This is the `NetworkCutter` interface of
+`internal/runtime`. No `brig` command calls it yet.
+
+The cut is made on the sandbox's own network gateway, so it needs a sandbox
+that has one: an [isolated](#run-paths-compared) sandbox, which every sandbox
+under a policy is, on `hvi` or on hull on Linux.
+
+| sandbox | answer |
+| --- | --- |
+| on a gateway of its own | cut and restored on that gateway |
+| with no network (`--network offline`) | counts as cut once recorded |
+| stopped | recorded, and boots cut |
+| on the shared network | refused, `unsupported_shared_network`. The network stays open |
+| on `vz`, on `qemu`, or on the CNI bridge of an old sandbox on Linux | refused, `unsupported_backend_no_gateway` |
+| on a hull without `capabilities.gateway.cut`, or behind a running gateway from before it | refused, `unsupported_runtime_too_old` |
+
+The gateway keeps the cut in memory. Brig keeps a record of it, one file for
+each sandbox, mode 0600, in `host/netcut` under the state directory
+(`~/.brig`, or `BRIG_STATE_DIR`). Every later boot of the sandbox starts its
+gateway with `--cut`, and boots the guest only when the gateway says the
+network is cut. A stop, a restart and a recreate keep the record. `brig rm`
+drops it once the sandbox is gone.
+
+Each answer fails closed:
+
+- A cut is confirmed only when the gateway says the network is cut. A restore
+  is confirmed only when the gateway says it is not, and the record is gone.
+  Anything else is `not confirmed`, and the state is then unknown.
+- A record that cannot be read counts as cut.
+- A boot with a record is refused when hull does not say it can cut, or when
+  the run would put the sandbox on the shared network or on a backend with no
+  gateway.
+- A hull that does not answer `version --json` is not one that cannot cut, so
+  the answer is `not confirmed` and not `unsupported_runtime_too_old`. A cut
+  still writes the record and cuts a gateway of the sandbox's own. A restore
+  changes nothing.
+- hull says `instance not found` of a sandbox it cannot read too, so that
+  alone does not make a sandbox stopped. Brig looks for what it holds for the
+  name: an address on the shared network, a network of its own, or the record
+  of its boot. With one of these, a cut writes the record and is
+  `not confirmed`, and `NetworkCut` returns an error. A live gateway of the
+  sandbox's own is still cut and read back, unless a shared address is held
+  too.
+- A restore is not blocked by these when no gateway of the sandbox's own
+  answers, because no cut is then in force. It drops the record and is
+  confirmed. It stays `not confirmed` when Brig cannot read what it holds.
+- A failed boot, or a sandbox removed outside `brig rm`, can leave such a
+  trace behind. `brig ls`, `brig rm <ref>` or a successful boot clears the
+  record of a boot. A successful boot also ends the doubt that a held address
+  or network raises.
+- Each cut or restore takes at most 10 seconds. One made while the same
+  sandbox is booting waits for the boot's lock, and if that takes too long it
+  is not confirmed and records nothing. Make the call again.
+
+The limits:
+
+- A published port keeps its listener on the host.
+- Bytes the gateway had already read may still arrive.
+- The record follows the state directory. A boot with another
+  `BRIG_STATE_DIR` does not see it.
 
 ## Where the boundary sits
 
@@ -240,6 +306,7 @@ hull network-gateway --socket <path> --qemu-socket <path>.qemu
       --host brig.internal=<gateway-ip>]                   # brig.internal
      [--host <route>.brig.internal=<gateway-ip>]...       # each host route
      [--divert 169.254.170.2:80=<divert socket>]          # a route that vends
+     [--cut]                                              # a sandbox recorded as cut
 ```
 
 Every exec goes through `hull exec`, and every kind of exec builds the same

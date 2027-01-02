@@ -745,6 +745,11 @@ func (h *hull) Run(spec RunSpec) error {
 		return err
 	}
 	net := orDefault(spec.Net, "shared")
+	cut, releaseCut, err := h.holdBootCut(spec, net, hv == "hvi")
+	if err != nil {
+		return err
+	}
+	defer releaseCut()
 	// hvi has no egress without the gateway, so brig guarantees one rather
 	// than booting a sandbox whose network silently swallows every
 	// connection. See gateway.go.
@@ -753,11 +758,16 @@ func (h *hull) Run(spec RunSpec) error {
 	if hv == "hvi" && net != "none" {
 		var release func()
 		var err error
-		gatewaySock, gatewayCidr, usedIsolated, release, err = h.joinGateway(spec.Name, net, spec.Egress)
+		gatewaySock, gatewayCidr, usedIsolated, release, err = h.joinGateway(spec.Name, net, spec.Egress, cut)
 		if err != nil {
 			return err
 		}
 		defer release()
+		// A gateway of this sandbox's own is up, and cut if it has to be, so
+		// a cut or a restore from here on reaches it. See cut.go.
+		if usedIsolated {
+			releaseCut()
+		}
 		// Before the boot, so a port that cannot be published stops the run
 		// rather than leaving a sandbox up with an envelope naming a hole
 		// nothing is listening on. The gateway forwards to an address, and the
@@ -830,6 +840,13 @@ func (h *hull) releaseUnbooted(name string) {
 	releaseSandboxNet(name)
 }
 
+// ownGatewayAnswers reports whether a gateway of the sandbox's own is up. A
+// socket path that cannot be made counts as one that is.
+func ownGatewayAnswers(name string) bool {
+	sock, err := isolatedSocket(name)
+	return err != nil || gatewayReachable(sock)
+}
+
 // joinGateway picks the gateway a networked sandbox joins on net, starting it
 // if nothing serves it yet, and returns its control socket and the address the
 // guest takes on it. isolated says the gateway is this sandbox's own. release
@@ -838,18 +855,43 @@ func (h *hull) releaseUnbooted(name string) {
 // hull takes the socket and the address together and configures the guest
 // statically, so both are ours to assign. Both hulls join a gateway the same
 // way, so both ask this.
-func (h *hull) joinGateway(name, net string, policy Egress) (sock, cidr string, isolated bool, release func(), err error) {
+//
+// cut is a sandbox whose network is recorded as cut. Its gateway is started
+// cut, and has to say it is before the guest joins it, or the boot is refused.
+// holdBootCut lets such a boot through only on a gateway of its own.
+func (h *hull) joinGateway(name, net string, policy Egress, cut bool) (sock, cidr string, isolated bool, release func(), err error) {
 	if isolatedNet(net, policy) {
 		// A network of this sandbox's own, which is also the only place a
 		// policy can be enforced: the rules go on this gateway, and no
 		// other sandbox is behind it. See gateway.go and sandboxnet.go.
+		_, held := lookupSandboxNet(name)
 		index, err := sandboxNet(name)
 		if err != nil {
 			return "", "", false, nil, err
 		}
-		sock, err := ensureIsolatedGateway(h.bin, h.gatewayPath(), name, index, policy)
+		var flags []string
+		if cut {
+			flags = []string{"--cut"}
+		}
+		sock, err := ensureIsolatedGateway(h.bin, h.gatewayPath(), name, index, policy, flags...)
 		if err != nil {
+			// A /30 this boot assigned goes back, since no guest will join a
+			// gateway on it. One held before stays: an old gateway that could not
+			// be stopped may still serve it. So does one whose gateway still
+			// answers: the Remove before a boot gives the /30 back whether or not
+			// it could stop the gateway, and this boot may have been assigned the
+			// same one.
+			if !held && !ownGatewayAnswers(name) {
+				releaseSandboxNet(name)
+			}
 			return "", "", false, nil, err
+		}
+		if cut {
+			if err := confirmBootCut(sock); err != nil {
+				h.releaseUnbooted(name)
+				return "", "", false, nil, fmt.Errorf("the network of %s is recorded as cut, and its "+
+					"gateway did not confirm the cut, so the sandbox is not booted: %w", name, err)
+			}
 		}
 		return sock, sandboxCIDR(index), true, func() {}, nil
 	}
@@ -932,16 +974,25 @@ func (h *hull) runLinux(spec RunSpec) error {
 		return err
 	}
 	net := orDefault(spec.Net, "shared")
+	cut, releaseCut, err := h.holdBootCut(spec, net, true)
+	if err != nil {
+		return err
+	}
+	defer releaseCut()
 	gatewaySock, gatewayCidr := "", ""
 	usedIsolated := false
 	if net != "none" {
 		var release func()
 		var err error
-		gatewaySock, gatewayCidr, usedIsolated, release, err = h.joinGateway(spec.Name, net, spec.Egress)
+		gatewaySock, gatewayCidr, usedIsolated, release, err = h.joinGateway(spec.Name, net, spec.Egress, cut)
 		if err != nil {
 			return err
 		}
 		defer release()
+		// As on macOS. See Run.
+		if usedIsolated {
+			releaseCut()
+		}
 		// Before the boot, so a port that cannot be published stops the run
 		// rather than leaving a sandbox up with an envelope naming a hole
 		// nothing is listening on. The gateway forwards to an address, and the

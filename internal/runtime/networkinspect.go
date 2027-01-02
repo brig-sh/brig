@@ -25,8 +25,18 @@ func (h *hull) SandboxNetwork(name string) (string, error) {
 		// recover. See hull.Exists.
 		return "", fmt.Errorf("inspect network of %s: %w: %s", name, err, firstLines(stderr, 3))
 	}
-	if h.linux {
-		return linuxHullSandboxNetwork(name, out)
+	return readInspectedNetwork(name, out, h.linux, inspectedGatewayControl)
+}
+
+// gatewayReader says which network a sandbox on the gateway with this control
+// socket is on.
+type gatewayReader func(name, control string) (string, error)
+
+// readInspectedNetwork is the network in what `hull inspect` printed for name.
+// gateway is asked about a sandbox that hull records on a gateway.
+func readInspectedNetwork(name string, out []byte, linux bool, gateway gatewayReader) (string, error) {
+	if linux {
+		return linuxHullSandboxNetwork(name, out, gateway)
 	}
 	var state struct {
 		ID      string   `json:"id"`
@@ -74,12 +84,12 @@ func (h *hull) SandboxNetwork(name string) (string, error) {
 		if hasArg(args, "--net-fd") || hasArg(args, "--no-net") {
 			return "", unknown
 		}
-		gateway, hasGateway := argvValue(args, "--net-gateway")
+		sock, hasGateway := argvValue(args, "--net-gateway")
 		if hasGateway {
-			if gateway == "" || hasArg(args, "--net") {
+			if sock == "" || hasArg(args, "--net") {
 				return "", unknown
 			}
-			return inspectedGateway(name, gateway)
+			return inspectedGateway(name, sock, gateway)
 		}
 		if hasArg(args, "--net") {
 			return "shared", nil
@@ -109,7 +119,7 @@ func (h *hull) SandboxNetwork(name string) (string, error) {
 		if hasNetdev && strings.HasPrefix(netdev, "stream,") && strings.Contains(","+netdev+",", ",addr.type=unix,") {
 			for _, field := range strings.Split(netdev, ",") {
 				if sock, ok := strings.CutPrefix(field, "addr.path="); ok {
-					return inspectedGateway(name, sock)
+					return inspectedGateway(name, sock, gateway)
 				}
 			}
 		}
@@ -130,7 +140,7 @@ func (h *hull) SandboxNetwork(name string) (string, error) {
 // container with no label, from another client or an older hull, is unknown,
 // as is a gateway with no socket and anything else: neither is evidence of a
 // shared network.
-func linuxHullSandboxNetwork(name string, out []byte) (string, error) {
+func linuxHullSandboxNetwork(name string, out []byte, gateway gatewayReader) (string, error) {
 	var state struct {
 		ID            string `json:"id"`
 		Network       string `json:"network"`
@@ -149,7 +159,7 @@ func linuxHullSandboxNetwork(name string, out []byte) (string, error) {
 		if state.GatewaySocket == "" {
 			return "", fmt.Errorf("inspect network of %s: hull names no socket for its gateway", name)
 		}
-		return inspectedGatewayControl(name, state.GatewaySocket)
+		return gateway(name, state.GatewaySocket)
 	case "":
 		return "", fmt.Errorf("inspect network of %s: hull recorded no network for it", name)
 	}
