@@ -1564,6 +1564,12 @@ line names the digest instead of the tag it came from.
 Every cosign call is bounded, so an outage fails in seconds and does not hang
 the boot.
 
+Brig runs one cosign at a time for each Sigstore cache, which is `TUF_ROOT` or
+`~/.sigstore/root`, because a cosign that finds its cache in use fails. The
+other starts wait for their turn, for at most 2 minutes each time. A check that
+does not get its turn is one that cosign did not answer. The lock is a file in
+`~/.brig/locks`.
+
 Pinning is for images under `ghcr.io/brig-sh/`. An image Brig did not publish
 carries no signature of ours, so Brig makes no cosign call for it. It boots
 by tag, with one line that says whose image it is.
@@ -1610,6 +1616,31 @@ The signature covers the bundle's manifest, which lists a sha256 for each
 file. Before the boot, Brig reads the manifest by the verified digest and
 compares the kernel and initrd it boots with that list.
 `brig: image and boot assets verified` appears only after both files match.
+
+A process that starts many sandboxes, such as `brigd`, remembers in memory
+that the signature of a bundle verified, and the digests its manifest lists,
+for at most 5 minutes after that check. So a bundle tag that moves, or a
+signature that is withdrawn, is noticed at most 5 minutes late by a process
+that already verified that bundle. It remembers in the same way that the
+signature on the signed record of
+[the Linux runtime bundle](#the-linux-runtime-bundle) verified.
+
+- Only a signature that verified is remembered, for the same reference,
+  digest, mode and trust policy. Every other result is checked again on the
+  next start.
+- For a signed record, the directory takes the place of the reference, and the
+  sha256 of `checksums.txt`, of its signature and of its certificate that of
+  the digest. Every start reads and hashes those three files, so a change in
+  any of them is checked again.
+- The kernel and initrd on disk are still hashed on every start. A file that
+  differs ends the remembered check, and that start checks the signature
+  again. A file that differs from the signed record refuses before the
+  signature is asked about.
+- Nothing is written to disk, so a `brig run` of its own always makes the
+  whole check.
+- A directory named in `BRIG_BOOT_ASSETS` is never remembered. The one
+  exception is the `share/guest` of an installed Linux runtime bundle, which
+  the bundle's own launcher puts there, and only its signed record is.
 
 Brig refuses a registry answer that is not that digest, an index, a
 redirect loop, or a token realm or redirect over plain http.
@@ -1680,13 +1711,18 @@ paragraph of this section says:
 | Result | `warn` | `require` |
 | --- | --- | --- |
 | A file the record does not list, a record the release does not list, or a signature that does not verify | Refuses | Refuses |
-| Files match a record Brig cannot check (no cosign, no signature files beside it, or no answer from Sigstore) | States it and boots | Refuses |
+| Files match a record Brig cannot check (no cosign, no signature files beside it, no answer from Sigstore, or a cosign that could not set itself up) | States it and boots | Refuses |
 
 The bundle chose those files, so the first row refuses under both modes. To
 put the files back, reinstall the bundle with `install.sh`.
 
 The first two checks need no network, so a changed file refuses even where
 the signature cannot be checked.
+
+Brig counts a cosign that failed as one that could not check only when its
+error says that it ended before it judged the signature: it got no answer, or
+could not fetch its keys or open its own cache. Every other failure, one that
+Brig does not know among them, is a signature that does not verify.
 
 On hull on Linux, a `SHA256SUMS` alone takes a named
 directory to this check, so a bundle with a signature file missing is

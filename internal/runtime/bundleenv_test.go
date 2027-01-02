@@ -158,3 +158,23 @@ func TestMissingBundleEnvQuietOutsideABundle(t *testing.T) {
 		t.Error("a directory at the environment file's path was reported")
 	}
 }
+
+// The bundle's own guest directory is the share/guest of a tree with its
+// brig-env.sh. The same path without one, and any other directory of the tree,
+// are not it.
+func TestIsBundleGuestKnowsTheBundlesOwnDirectory(t *testing.T) {
+	prefix := t.TempDir()
+	bundleTree(t, prefix)
+	for dir, want := range map[string]bool{
+		filepath.Join(prefix, "share", "guest"):       true,
+		filepath.Join(prefix, "share", "guest") + "/": true,
+		filepath.Join(prefix, "share", "other"):       false,
+		filepath.Join(prefix, "share", "my-guest"):    false,
+		prefix: false,
+		filepath.Join(t.TempDir(), "share", "guest"): false,
+	} {
+		if got := IsBundleGuest(dir); got != want {
+			t.Errorf("IsBundleGuest(%s) = %v, want %v", dir, got, want)
+		}
+	}
+}

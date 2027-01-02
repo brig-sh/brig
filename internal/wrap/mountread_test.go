@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/brig-sh/brig/internal/creds"
 	"github.com/brig-sh/brig/internal/runtime"
@@ -29,11 +31,23 @@ func (f *flakyMarker) Output(spec runtime.ExecSpec) (string, error) {
 	return f.livenessRuntime.Output(spec)
 }
 
+// markerReads is how many reads a guest that never answers gets: one, and one
+// after each pause of 25, 50, 100, 200, 400 and 800 ms.
+const markerReads = 7
+
+// recordPauses takes the place of the sleep between marker reads, and returns
+// the pauses asked for.
+func recordPauses(t *testing.T) *[]time.Duration {
+	t.Helper()
+	saved, pauses := mountReadSleep, &[]time.Duration{}
+	mountReadSleep = func(d time.Duration) { *pauses = append(*pauses, d) }
+	t.Cleanup(func() { mountReadSleep = saved })
+	return pauses
+}
+
 func flakyConfig(t *testing.T, failures int) (*Config, *flakyMarker) {
 	t.Helper()
-	saved := mountReadBackoff
-	mountReadBackoff = 0
-	t.Cleanup(func() { mountReadBackoff = saved })
+	recordPauses(t)
 	rt := &livenessRuntime{running: true}
 	c := livenessConfig(t, rt)
 	// What hull's exec client prints when the agent connection drops, and it
@@ -64,15 +78,15 @@ func TestEnsureRunningKeepsASandboxWhoseMarkerReadFailed(t *testing.T) {
 	if said := c.Err.(*bytes.Buffer).String(); strings.Contains(said, "went stale") {
 		t.Errorf("a failed marker read was reported as a stale share:\n%s", said)
 	}
-	if f.reads != mountReadAttempts {
-		t.Errorf("read the marker %d times, want %d", f.reads, mountReadAttempts)
+	if f.reads != markerReads {
+		t.Errorf("read the marker %d times, want %d", f.reads, markerReads)
 	}
 }
 
 // A failed read is tried again, and a guest that then reads its marker is
 // reused as it is.
 func TestEnsureRunningRetriesAMarkerReadThatFailed(t *testing.T) {
-	c, f := flakyConfig(t, mountReadAttempts-1)
+	c, f := flakyConfig(t, markerReads-1)
 
 	if err := c.EnsureRunning(creds.Set{}); err != nil {
 		t.Fatalf("a guest that answered on a later read was refused: %v", err)
@@ -80,6 +94,65 @@ func TestEnsureRunningRetriesAMarkerReadThatFailed(t *testing.T) {
 	if f.boots != 0 || f.stops != 0 || f.removes != 0 {
 		t.Errorf("a sandbox mounting this workspace was restarted (%d boots, %d stops, %d removes)",
 			f.boots, f.stops, f.removes)
+	}
+}
+
+// A guest that drops one read and answers the next is asked again after 25 ms,
+// not after the half second every such read used to cost.
+func TestAGuestThatAnswersTheSecondReadIsNotKeptWaiting(t *testing.T) {
+	c, f := flakyConfig(t, 1)
+	writeWorkspaceFile(t, c.Workspace, markerFile, "this workspace\n")
+	pauses := recordPauses(t)
+
+	if got := c.guestMountsWorkspace(0); got != mountMatches {
+		t.Fatalf("a guest that answered the second read reads as %v, want %v", got, mountMatches)
+	}
+	if f.reads != 2 || !slices.Equal(*pauses, []time.Duration{25 * time.Millisecond}) {
+		t.Errorf("made %d reads with pauses %v, want 2 with one of 25ms", f.reads, *pauses)
+	}
+}
+
+// A guest that never answers still gets at least the 1.5 s it had when the
+// pauses were 500 ms and 1 s, and then the read gives up.
+func TestAGuestThatNeverAnswersTheReadGetsTheSameTime(t *testing.T) {
+	c, f := flakyConfig(t, -1)
+	writeWorkspaceFile(t, c.Workspace, markerFile, "this workspace\n")
+	pauses := recordPauses(t)
+
+	if got := c.guestMountsWorkspace(0); got != mountUnknown {
+		t.Fatalf("a guest that never answered reads as %v, want %v", got, mountUnknown)
+	}
+	var total time.Duration
+	want := 25 * time.Millisecond
+	for i, p := range *pauses {
+		if p != want {
+			t.Errorf("pause %d is %v, want %v", i+1, p, want)
+		}
+		total += p
+		want *= 2
+	}
+	// Past the old total, and by no more than the rounding of the last pause.
+	if total < 1500*time.Millisecond || total > 1600*time.Millisecond {
+		t.Errorf("waited %v in all (%v), want 1.5s or a little more", total, *pauses)
+	}
+	if f.reads != len(*pauses)+1 {
+		t.Errorf("made %d reads around %d pauses: the last pause was not followed by a read", f.reads, len(*pauses))
+	}
+}
+
+// Negative: a read that ran into the deadline is not tried again, and nothing
+// is waited for.
+func TestAMarkerReadThatTimedOutIsNotPausedFor(t *testing.T) {
+	c, f := flakyConfig(t, -1)
+	f.err = fmt.Errorf("the guest did not answer: %w", context.DeadlineExceeded)
+	writeWorkspaceFile(t, c.Workspace, markerFile, "this workspace\n")
+	pauses := recordPauses(t)
+
+	if got := c.guestMountsWorkspace(0); got != mountUnknown {
+		t.Fatalf("a read that timed out reads as %v, want %v", got, mountUnknown)
+	}
+	if f.reads != 1 || len(*pauses) != 0 {
+		t.Errorf("made %d reads with pauses %v, want one read and no pause", f.reads, *pauses)
 	}
 }
 
@@ -250,8 +323,8 @@ func TestEnsureRunningCountsTheFirstReadAsAnAttempt(t *testing.T) {
 	if err := c.EnsureRunning(creds.Set{}); err == nil {
 		t.Fatal("a marker read that failed every time let the run go on")
 	}
-	if g.reads != mountReadAttempts || g.probes != 1 {
-		t.Errorf("made %d reads and %d probes, want %d and 1", g.reads, g.probes, mountReadAttempts)
+	if g.reads != markerReads || g.probes != 1 {
+		t.Errorf("made %d reads and %d probes, want %d and 1", g.reads, g.probes, markerReads)
 	}
 	if g.boots != 0 || g.stops != 0 || g.removes != 0 {
 		t.Errorf("a sandbox whose marker read failed was restarted (%d boots, %d stops, %d removes)",

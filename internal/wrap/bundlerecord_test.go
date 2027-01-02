@@ -23,9 +23,17 @@ func hexDigest(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// cacheWarning is what cosign 3.1.3 prints, and goes on after, when another
+// cosign writes its cache at the same moment.
+const cacheWarning = "WARNING: Could not fetch trusted_root.json from the TUF repository. " +
+	"Continuing with individual targets. Error from TUF: error getting live trusted root: " +
+	"failed to create TUF client failed to load metadata: tuf refresh failed: failed to persist metadata"
+
 // blobCosign is fakeCosign that also answers verify-blob, with blob: "ok",
-// "bad" for a signature that does not verify, or "offline" for a cosign that
-// cannot reach Sigstore. Every call is appended to the log it returns.
+// "bad" for a signature that does not verify, "offline" for a cosign that
+// cannot reach Sigstore, "busy" for one that cannot open its cache, or "busy
+// then bad" for one that warns about its cache and rejects the signature
+// after that. Every call is appended to the log it returns.
 func blobCosign(t *testing.T, blob string) (bin, log string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -34,6 +42,10 @@ func blobCosign(t *testing.T, blob string) (bin, log string) {
 		"ok":      "echo 'Verified OK' >&2",
 		"bad":     "echo 'Error: none of the expected identities matched what was in the certificate' >&2; exit 1",
 		"offline": `echo 'Error: getting rekor public keys: Get "https://tuf-repo-cdn.sigstore.dev/13.root.json": dial tcp: lookup tuf-repo-cdn.sigstore.dev: no such host' >&2; exit 1`,
+		"busy": "echo '" + cacheWarning + "' >&2; echo 'Error: setting up clients and keys: getting rekor public keys: " +
+			"creating cached local store: resource temporarily unavailable' >&2; exit 1",
+		"busy then bad": "echo '" + cacheWarning + "' >&2; " +
+			"echo 'Error: none of the expected identities matched what was in the certificate' >&2; exit 1",
 	}[blob]
 	script := "#!/bin/bash\n" +
 		"echo \"$*\" >> " + log + "\n" +
@@ -258,6 +270,7 @@ func TestARuntimeBundleRecordBrigCannotCheckWarnsOrRefuses(t *testing.T) {
 	}{
 		{"offline", func(t *testing.T) runtime.BootAssets { return runtimeBundleDir(t, publishedKernel) }, "offline", "could not reach Sigstore"},
 		{"no signature", noSig, "ok", "checksums.txt.sig"},
+		{"cache in use", func(t *testing.T) runtime.BootAssets { return runtimeBundleDir(t, publishedKernel) }, "busy", "creating cached local store: resource temporarily unavailable"},
 	}
 	onBundleRuntimes(t, func(t *testing.T, on bundleRuntime) {
 		for _, tc := range cases {
@@ -278,6 +291,24 @@ func TestARuntimeBundleRecordBrigCannotCheckWarnsOrRefuses(t *testing.T) {
 			refused(t, tc.name+", require", err, rr)
 			if !strings.Contains(err.Error(), "BRIG_VERIFY=require") {
 				t.Errorf("%s: the refusal does not name the setting: %v", tc.name, err)
+			}
+			if !strings.Contains(err.Error(), tc.cause) || strings.Contains(err.Error(), "are not the ones") {
+				t.Errorf("%s: the refusal does not say why, or calls the files changed: %v", tc.name, err)
+			}
+		}
+	})
+}
+
+// Negative: a cosign that warns about its cache and then rejects the signature
+// has judged it, and that refuses under warn as it does without the warning.
+func TestARejectionAfterACacheWarningStillRefuses(t *testing.T) {
+	onBundleRuntimes(t, func(t *testing.T, on bundleRuntime) {
+		for _, mode := range []verify.Mode{verify.Warn, verify.Require} {
+			c, rr, _ := bundleRecordRun(t, on, mode, runtimeBundleDir(t, publishedKernel), "busy then bad")
+			err := c.EnsureRunning(creds.Set{})
+			refused(t, string(mode), err, rr)
+			if !strings.Contains(err.Error(), "did not verify (Error: none of the expected identities") {
+				t.Errorf("%s: the refusal does not give cosign's verdict: %v", mode, err)
 			}
 		}
 	})

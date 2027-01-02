@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/brig-sh/brig/internal/notice"
 	"github.com/brig-sh/brig/internal/runtime"
@@ -34,6 +35,23 @@ var (
 	checkTag    = verify.Policy.Image
 	checkDigest = verify.Policy.Verify
 )
+
+// waitNotice says once in this run that a check waits for another cosign, on
+// the line a long operation is reported on.
+func (c *Config) waitNotice() *verify.WaitNotice {
+	if c.cosignWait == nil {
+		c.cosignWait = verify.NewWaitNotice(func(what string) (end func()) {
+			if s := c.spinner(); s != nil {
+				return s.Spin(what)
+			}
+			if w := c.runtimeNotice(); w != nil {
+				fmt.Fprintf(w, "brig: %s...\n", what)
+			}
+			return func() {}
+		})
+	}
+	return c.cosignWait
+}
 
 // verifyImage checks the guest image before booting it, and decides what to
 // do about the answer.
@@ -102,7 +120,9 @@ func (c *Config) verifyImage() error {
 // not be the same bytes -- the limitation documented in docs/security.md.
 func (c *Config) verifyTag() error {
 	end := c.phase("verifying " + c.Image)
-	res := checkTag(c.VerifyPolicy, c.Image)
+	policy := c.VerifyPolicy
+	policy.Waiting = c.waitNotice()
+	res := checkTag(policy, c.Image)
 	end()
 	c.imageCheck = &res
 
@@ -165,7 +185,9 @@ func (c *Config) verifyDigest() error {
 	// "no local copy" and raises no mismatch.
 	end := c.phase("verifying " + c.Image)
 	local, _ := c.Runtime.LocalDigest(c.Image)
-	res := checkDigest(c.VerifyPolicy, c.Image, local)
+	policy := c.VerifyPolicy
+	policy.Waiting = c.waitNotice()
+	res := checkDigest(policy, c.Image, local)
 	end()
 	c.imageCheck = &res
 
@@ -371,7 +393,15 @@ func (c *Config) confirm(question string) bool {
 // disk, so a signature that verified records the digest and checkBootDigests
 // compares the files with it once they are resolved. The summary names the
 // boot assets only after that comparison.
-func (c *Config) verifyBootAssets() error {
+//
+// A check this process made for the same bundle in the last bootCheckWindow
+// stands in for a new one. See bootmemo.go.
+func (c *Config) verifyBootAssets() error { return c.checkBootSignature(false) }
+
+// checkBootSignature is verifyBootAssets. With fresh it takes no remembered
+// check for an answer.
+func (c *Config) checkBootSignature(fresh bool) error {
+	c.bundleRef, c.bundleDigest, c.bundleFiles, c.bundleFilesErr, c.bundleMemo = "", "", nil, nil, nil
 	if c.Verify == verify.Off || !c.Profile.GenericBoot {
 		return nil
 	}
@@ -410,8 +440,21 @@ func (c *Config) verifyBootAssets() error {
 	policy := verify.BootAssetsPolicy()
 	policy.Cosign = c.VerifyPolicy.Cosign
 	end := c.phase("verifying the boot assets " + ref)
-	res := checkDigest(policy, ref, "")
+	key := bootCheckKey{ref: ref, mode: c.Verify, policy: policy}
+	// After the key: who hears about a wait is no part of the question.
+	policy.Waiting = c.waitNotice()
+	run := func() bootCheck { return checkBootBundle(policy, ref) }
+	var check bootCheck
+	remembered := false
+	if os.Getenv("BRIG_BOOT_ASSETS") != "" {
+		// Somebody's build, which may change between two starts. Nothing about
+		// a start from it is remembered or taken from another start.
+		check = run()
+	} else {
+		check, remembered = bootChecks.check(key, fresh, run)
+	}
 	end()
+	res := check.res
 
 	switch res.Outcome {
 	case verify.Verified:
@@ -420,6 +463,14 @@ func (c *Config) verifyBootAssets() error {
 		// it. The summary waits for checkBootDigests, because the signature
 		// vouches for a manifest and not yet for the files that boot.
 		c.bundleRef, c.bundleDigest = ref, res.Digest
+		c.bundleFiles, c.bundleFilesErr = check.files, check.filesErr
+		if remembered {
+			key.digest = res.Digest
+			c.bundleMemo = &key
+			c.progressf("boot assets %s: signature verified by this process %s ago", ref,
+				bootCheckNow().Sub(check.at).Round(time.Second))
+			return nil
+		}
 		c.progressf("boot assets %s: signature verified", ref)
 		return nil
 
@@ -516,6 +567,10 @@ var registryDigests = verify.BundleDigests
 // Only a signature that verified gets here. A bundle that is not brig's, or
 // one brig cannot check, has already said so, and there is no digest to
 // bind.
+//
+// The files are hashed on every start, also when the signature check is a
+// remembered one. Files that are not the ones its manifest lists end it, and
+// this start makes the whole check.
 func (c *Config) checkBootDigests(assets runtime.BootAssets) error {
 	if c.Verify == verify.Off || !c.Profile.GenericBoot {
 		return nil
@@ -532,16 +587,31 @@ func (c *Config) checkBootDigests(assets runtime.BootAssets) error {
 			fmt.Errorf("this %s finds the kernel and initrd inside its own run", c.Runtime.Kind()))
 	}
 
-	// The registry is asked for the bundle's manifest, which can take seconds.
 	comparing := "checking the kernel and initrd against " + c.bundleRef
 	end := c.phase(comparing)
-	differ, source, fallback, err := compareBootDigests(c.bundleRef, c.bundleDigest, assets)
+	// Another start may be fetching into the directory at this moment. Files
+	// hashed half-written differ from every bundle, so the comparison, and the
+	// question whose files they are, wait for that fetch and keep the next one
+	// out.
+	release := c.holdBootAssets(assets)
+	differ, source, fallback, err := c.compareBootDigests(assets)
+	stale := differ != "" && c.staleBundle(assets)
+	release()
 	end()
+	if c.bundleMemo != nil && (differ != "" || err != nil || !c.rememberedCheckStands()) {
+		bootChecks.drop(*c.bundleMemo)
+		c.progressf("boot assets %s: the remembered check does not hold, checking again", c.bundleRef)
+		if err := c.checkBootSignature(true); err != nil {
+			return err
+		}
+		// Fresh, so bundleMemo is nil and this happens once.
+		return c.checkBootDigests(assets)
+	}
 	// Files an earlier fetch left, of a bundle the tag named before it moved,
 	// are fetched again: brig chose the directory and fetches into it, so
 	// replacing them is its own business. A run after every publish refused
 	// until somebody deleted them by hand.
-	if differ != "" && c.staleBundle(assets) {
+	if stale {
 		if rerr := c.refetchBootAssets(assets); rerr != nil {
 			var hull *runtime.HullBundleError
 			if errors.As(rerr, &hull) {
@@ -551,7 +621,14 @@ func (c *Config) checkBootDigests(assets runtime.BootAssets) error {
 				"one that verified, %s, and fetching that one failed: %v", filepath.Dir(assets.Kernel), bundle, rerr)
 		}
 		end := c.phase(comparing)
-		differ, source, fallback, err = compareBootDigests(c.bundleRef, c.bundleDigest, assets)
+		// The fetch went through, so a registry that did not answer before it
+		// may answer now.
+		if c.bundleFilesErr != nil {
+			c.bundleFiles, c.bundleFilesErr = registryDigests(c.bundleRef, c.bundleDigest)
+		}
+		release := c.holdBootAssets(assets)
+		differ, source, fallback, err = c.compareBootDigests(assets)
+		release()
 		end()
 	}
 	switch {
@@ -569,6 +646,25 @@ func (c *Config) checkBootDigests(assets runtime.BootAssets) error {
 	return nil
 }
 
+// rememberedCheckStands reports whether the remembered check this run took its
+// digest from is still there. The resolve after it can download for minutes, so
+// the entry is asked for again, by the digest too: it may have run out, or a
+// newer check may have found another bundle.
+func (c *Config) rememberedCheckStands() bool {
+	_, ok := bootChecks.lookup(*c.bundleMemo)
+	return ok
+}
+
+// holdBootAssets keeps other starts from fetching over assets until release is
+// called. A directory somebody named is never fetched into, so nothing is held
+// there.
+func (c *Config) holdBootAssets(assets runtime.BootAssets) (release func()) {
+	if assets.Named {
+		return func() {}
+	}
+	return runtime.HoldBootAssets(filepath.Dir(assets.Kernel), c.runtimeNotice())
+}
+
 // verifiedBootRef is the boot bundle at the digest whose signature verified,
 // or "" when none did.
 func (c *Config) verifiedBootRef() string {
@@ -583,8 +679,8 @@ func (c *Config) verifiedBootRef() string {
 // source names where the list came from. fallback is the registry's error
 // when that list is hull's record, as expectedBootDigests returns it. err is
 // a list brig could not read.
-func compareBootDigests(ref, digest string, assets runtime.BootAssets) (differ, source string, fallback, err error) {
-	expected, source, fallback, err := expectedBootDigests(ref, digest, filepath.Dir(assets.Kernel))
+func (c *Config) compareBootDigests(assets runtime.BootAssets) (differ, source string, fallback, err error) {
+	expected, source, fallback, err := c.expectedBootDigests(filepath.Dir(assets.Kernel))
 	var other *verify.OtherBundleError
 	switch {
 	case errors.As(err, &other):
@@ -654,9 +750,9 @@ func (c *Config) refetchBootAssets(assets runtime.BootAssets) error {
 	return nil
 }
 
-// expectedBootDigests reads what the verified bundle lists for its files: the
+// expectedBootDigests is what the verified bundle lists for its files: the
 // registry manifest at that digest first, and hull's provenance record in dir
-// when the manifest cannot be read. fallback is the registry's error when the
+// when the manifest could not be read. fallback is the registry's error when the
 // list comes from the record, and nil when it comes from the registry. A
 // record of another bundle comes back as verify.OtherBundleError, whatever the
 // registry said.
@@ -664,8 +760,8 @@ func (c *Config) refetchBootAssets(assets runtime.BootAssets) error {
 // A registry that answered with a manifest brig refused gets no fallback. A
 // record that agrees with the files would say nothing about the registry
 // answering the signed digest with other bytes.
-func expectedBootDigests(ref, digest, dir string) (files verify.BootDigests, source string, fallback, err error) {
-	files, err = registryDigests(ref, digest)
+func (c *Config) expectedBootDigests(dir string) (files verify.BootDigests, source string, fallback, err error) {
+	files, err = c.bundleFiles, c.bundleFilesErr
 	if err == nil {
 		return files, "the registry manifest", nil, nil
 	}
@@ -673,7 +769,7 @@ func expectedBootDigests(ref, digest, dir string) (files verify.BootDigests, sou
 	if errors.As(err, &refused) {
 		return nil, "", nil, fmt.Errorf("brig refused the registry's answer for it: %w", err)
 	}
-	recorded, perr := verify.ProvenanceDigests(dir, digest)
+	recorded, perr := verify.ProvenanceDigests(dir, c.bundleDigest)
 	if perr == nil {
 		return recorded, "hull's provenance record", err, nil
 	}
@@ -765,9 +861,12 @@ const linuxBundleOld = "the Linux runtime bundle's launcher sets BRIG_BOOT_ASSET
 // chose does. So does a record the release's checksums.txt does not list, and
 // a checksums.txt whose signature does not verify. The files are compared with
 // the record first, since that needs no network: a record brig cannot check
-// -- no cosign, no signature files beside it, no answer from Sigstore -- is
-// "cannot check" only for files that match it. That is said under warn, and a
-// refusal under require.
+// -- no cosign, no signature files beside it, no answer from Sigstore, a
+// cosign that could not open its own cache -- is "cannot check" only for files
+// that match it. That is said under warn, and a refusal under require.
+//
+// The files and the record are read and compared on every start. Only the
+// answer about the signature may be a remembered one; see recordSignature.
 func (c *Config) checkBundleRecord(assets runtime.BootAssets) error {
 	dir := c.bundleRecord
 	if assets.Kernel == "" || assets.Initrd == "" {
@@ -820,15 +919,16 @@ func (c *Config) checkBundleRecord(assets runtime.BootAssets) error {
 	}
 	policy.Cosign = c.VerifyPolicy.Cosign
 	end := c.phase("verifying the signed record of " + rec.Release)
-	res := policy.Blob(rec.Checksums, rec.Signature, rec.Cert)
+	check, remembered := c.recordSignature(policy, rec)
 	end()
+	res := check.res
 	switch res.Outcome {
 	case verify.Verified:
 	case verify.NoTooling:
 		return c.bundleRecordUnread(dir, errors.New(c.VerifyPolicy.CosignMissing()))
 	case verify.Unresolved:
 		return c.bundleRecordUnread(dir,
-			fmt.Errorf("cosign could not reach Sigstore to check the release's signature: %s", res.Detail))
+			fmt.Errorf("cosign could not reach Sigstore, or not set itself up, to check the release's signature: %s", res.Detail))
 	default:
 		fork := "a bundle released from a fork needs BRIG_VERIFY_RUNTIME_IDENTITY set to its release workflow"
 		if !runtime.BootsLinuxBundle(c.Runtime) {
@@ -836,6 +936,10 @@ func (c *Config) checkBundleRecord(assets runtime.BootAssets) error {
 		}
 		return c.bundleRecordDiffers(dir,
 			fmt.Sprintf("the signature on the release's checksums.txt did not verify (%s); %s", res.Detail, fork))
+	}
+	if remembered {
+		c.progressf("boot assets: the signature on %s was verified by this process %s ago", rec.Release,
+			bootCheckNow().Sub(check.at).Round(time.Second))
 	}
 	c.verified = append(c.verified, "boot assets")
 	whose := "the runtime bundle's signed record"

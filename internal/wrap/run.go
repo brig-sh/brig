@@ -344,7 +344,7 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		// A guest that answers the marker read is ready, and that read is
 		// one exec where a probe and a read are two. ready keeps its
 		// answer for ask. A read that failed says nothing, so the probe
-		// follows it, and ask reads again with the attempts that are left.
+		// follows it, and ask reads again with the time that is left.
 		// That holds for a read that timed out too: the agent socket
 		// accepts before the guest's agent listens, so a timeout here can
 		// be a guest that is still booting. The rule that a timed-out read
@@ -974,6 +974,17 @@ func (c *Config) ended() error {
 	return context.Cause(c.ctx)
 }
 
+// The pauses between the probes of waitReady, as variables for tests: one of
+// readyFirstPauses after each of the first probes, and readyPause after every
+// later one. Most guests answer about half a second after the runtime's start,
+// and a fixed 300 ms left one that had just become ready waiting for most of
+// another pause. A guest that takes long is asked no more often than before.
+var (
+	readyFirstPauses = []time.Duration{25 * time.Millisecond, 50 * time.Millisecond,
+		100 * time.Millisecond, 200 * time.Millisecond}
+	readyPause = 300 * time.Millisecond
+)
+
 // waitReady waits for the in-guest agent, until the run's context ends if it
 // has one.
 //
@@ -987,14 +998,18 @@ func (c *Config) waitReady() bool {
 	end := c.phase("waiting for sandbox " + c.VMName + " to answer")
 	defer end()
 	deadline := time.Now().Add(c.ReadyTimeout)
-	for {
+	for probes := 0; ; probes++ {
 		if c.Runtime.Probe(runtime.ExecSpec{Name: c.VMName, Cmd: []string{"/bin/true"}, Ctx: c.ctx}) {
 			return true
 		}
 		if c.ended() != nil || time.Now().After(deadline) {
 			return false
 		}
-		time.Sleep(300 * time.Millisecond)
+		pause := readyPause
+		if probes < len(readyFirstPauses) {
+			pause = readyFirstPauses[probes]
+		}
+		time.Sleep(pause)
 	}
 }
 
@@ -1141,12 +1156,15 @@ const (
 // back as an answer: an empty one, with the exec succeeding.
 const markerReadScript = `cat -- "$1" 2>/dev/null || :`
 
-// mountReadAttempts is how many times guestMountsWorkspace reads the marker
-// before it gives up. mountReadBackoff times the attempt is the pause after a
-// failed read. Vars for tests.
+// mountReadBackoff is the pause after the first marker read that failed, and
+// each pause after it is twice the one before. guestMountsWorkspace gives up at
+// the read that fails once the pauses add up to mountReadBudget. The first
+// pauses are short because a guest that drops one read usually answers the
+// next. Vars for tests, as is the sleep.
 var (
-	mountReadAttempts = 3
-	mountReadBackoff  = 500 * time.Millisecond
+	mountReadBackoff = 25 * time.Millisecond
+	mountReadBudget  = 1500 * time.Millisecond
+	mountReadSleep   = time.Sleep
 )
 
 // guestMountsWorkspace asks the guest which workspace it actually has.
@@ -1165,24 +1183,29 @@ var (
 // caller has seen this guest answer, so it has stopped answering, and waiting
 // on it again only holds the run longer.
 //
-// tried is how many of the mountReadAttempts the caller has already made.
+// tried is how many of the reads the caller has already made. The pause after
+// each of those counts as taken.
 func (c *Config) guestMountsWorkspace(tried int) workspaceMount {
 	want, ok := c.hostMarker()
 	if !ok {
 		return mountStale
 	}
-	for attempt := tried + 1; ; attempt++ {
-		if attempt > mountReadAttempts {
-			return mountUnknown
-		}
+	pause, waited := mountReadBackoff, time.Duration(0)
+	for ; tried > 0; tried-- {
+		waited += pause
+		pause *= 2
+	}
+	for {
 		mount, err := c.readGuestMarker(want)
 		if err == nil {
 			return mount
 		}
-		if errors.Is(err, context.DeadlineExceeded) || attempt >= mountReadAttempts {
+		if errors.Is(err, context.DeadlineExceeded) || waited >= mountReadBudget {
 			return mountUnknown
 		}
-		time.Sleep(time.Duration(attempt) * mountReadBackoff)
+		mountReadSleep(pause)
+		waited += pause
+		pause *= 2
 	}
 }
 

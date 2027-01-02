@@ -41,6 +41,19 @@ func TestMain(m *testing.M) {
 			panic(err)
 		}
 	}
+	// The lock on cosign's cache is under ~/.brig whatever BRIG_STATE_DIR says.
+	// Without this a case with a stand-in cosign leaves one in the home of
+	// whoever runs the tests, and waits for the cosign of their brig.
+	// In a directory of its own under /tmp, not under gw: a sandbox's agent
+	// socket lives under the home, and on macOS the default temp directory is
+	// long enough to push that path past what a unix socket takes.
+	home, err := os.MkdirTemp("/tmp", "brig-home-")
+	if err != nil {
+		panic(err)
+	}
+	if err := os.Setenv("HOME", home); err != nil {
+		panic(err)
+	}
 	// Load reads which policies bind a profile from the policy directory.
 	// Without this a policy that whoever runs the tests attached to
 	// claude-code forces the network or refuses the run in cases that have
@@ -62,6 +75,7 @@ func TestMain(m *testing.M) {
 	hostOS = "darwin"
 	code := m.Run()
 	_ = os.RemoveAll(gw)
+	_ = os.RemoveAll(home)
 	os.Exit(code)
 }
 

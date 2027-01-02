@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"syscall"
 )
 
 // Booting an image that was never built to be a guest.
@@ -174,13 +175,14 @@ func bootAssetsDir(locate assetLocator) (dir, explicit string, err error) {
 }
 
 func bootArtifacts(locate assetLocator, fetch assetFetcher) (kernel, initrd string, err error) {
-	return replaceBootArtifacts(locate, fetch, false)
+	return replaceBootArtifacts(locate, fetch, false, nil)
 }
 
 // replaceBootArtifacts is bootArtifacts that, with replace, fetches over files
 // that are there, in a directory brig chose. A directory named in
-// BRIG_BOOT_ASSETS keeps what it holds.
-func replaceBootArtifacts(locate assetLocator, fetch assetFetcher, replace bool) (kernel, initrd string, err error) {
+// BRIG_BOOT_ASSETS keeps what it holds. notice hears about a wait for another
+// start that holds the directory.
+func replaceBootArtifacts(locate assetLocator, fetch assetFetcher, replace bool, notice io.Writer) (kernel, initrd string, err error) {
 	dir, explicit, err := bootAssetsDir(locate)
 	if err != nil {
 		return "", "", err
@@ -188,6 +190,22 @@ func replaceBootArtifacts(locate assetLocator, fetch assetFetcher, replace bool)
 	kernel = filepath.Join(dir, bootKernelName())
 	initrd = filepath.Join(dir, bootInitrdName)
 
+	// Held until the files have been looked at for the last time below. brig
+	// never writes into a directory somebody named, so that one needs no lock.
+	if explicit == "" {
+		release := HoldBootAssets(dir, notice)
+		if fetch != nil && (replace || !bootArtifactsPresent(kernel, initrd)) {
+			release()
+			// So there is a directory to lock. The fetch reports a directory
+			// that cannot be made.
+			_ = os.MkdirAll(dir, 0o755)
+			release = lockBootAssets(dir, syscall.LOCK_EX, notice)
+		}
+		defer release()
+	}
+
+	// Looked at again under the lock: the start this one waited for may have
+	// fetched the files.
 	if !bootArtifactsPresent(kernel, initrd) || (replace && explicit == "") {
 		switch {
 		case explicit != "":
@@ -294,8 +312,8 @@ var _ BootResolver = (*hull)(nil)
 
 // resolveBootAssets is bootArtifacts in the shape BootResolver returns, for
 // the adapters' ResolveBootAssets.
-func resolveBootAssets(locate assetLocator, fetch assetFetcher, replace bool) (BootAssets, error) {
-	kernel, initrd, err := replaceBootArtifacts(locate, fetch, replace)
+func resolveBootAssets(locate assetLocator, fetch assetFetcher, replace bool, notice io.Writer) (BootAssets, error) {
+	kernel, initrd, err := replaceBootArtifacts(locate, fetch, replace, notice)
 	if err != nil {
 		return BootAssets{}, err
 	}
