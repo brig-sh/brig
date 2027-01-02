@@ -16,8 +16,12 @@
 #     with a notice and without failing.
 #   - The tag already exists. A second push event for the same commit finds
 #     the tag the first run made. If its release is published there is
-#     nothing left to publish; a draft or a bare tag left by a run that failed
-#     part way was never installable, so it is removed and replaced.
+#     nothing left to publish, but the steps after this one still run: the
+#     casks are rendered from the release's own archives, downloaded into
+#     dist/, so a tap push that failed earlier can be repaired without the
+#     casks naming hashes this run's freshly signed copies would give them.
+#     A draft or a bare tag left by a run that failed part way was never
+#     installable, so it is removed and replaced.
 #
 # Usage:
 #   script/channel-release.sh              publish the build in the current tree
@@ -45,7 +49,15 @@ publish() {
 	# gh release view exits non-zero when there is no release for the tag.
 	if state="$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)"; then
 		if [ "$state" = "false" ]; then
-			echo "::notice::$tag is already published; nothing to publish"
+			# The casks hash what is in dist/, and this run built its own
+			# copies: the macOS binaries are signed again in every run, so
+			# their hashes are not the ones the release holds. Render from the
+			# release's archives instead, which keeps the tap repair below
+			# working and the casks installable.
+			gh release download "$tag" --dir dist --clobber \
+				--pattern 'brig-*.tar.gz' --pattern 'brig-enterprise-*.tar.gz' \
+				--pattern 'checksums.txt'
+			echo "::notice::$tag is already published; the casks render from its archives"
 			echo "tag=$tag" >> "$GITHUB_OUTPUT"
 			return 0
 		fi
@@ -131,6 +143,17 @@ case "${1-} ${2-}" in
 		echo "release not found" >&2
 		exit 1
 	fi ;;
+"release download")
+	# gh release download <tag> --dir <dir> --clobber --pattern ...
+	downloaded_tag="$3"
+	dir=.
+	while [ $# -gt 0 ]; do
+		[ "$1" = "--dir" ] && dir="$2"
+		shift
+	done
+	for name in $(cat "$STATE/assets-$downloaded_tag"); do
+		printf 'published\n' > "$dir/$name"
+	done ;;
 "release create")
 	git -C "$REMOTE" rev-parse -q --verify "refs/tags/$3" >/dev/null || exit 1
 	rm -f "$STATE/tag-$3"
@@ -250,6 +273,8 @@ EOF
 	git -C "$repo" push -q "$REMOTE" "refs/tags/$tag"
 	before="$(git -C "$REMOTE" rev-parse "refs/tags/$tag")"
 	printf 'false\n' > "$STATE/release-$tag"
+	printf 'brig-%s-linux-amd64.tar.gz\nbrig-enterprise-%s-linux-amd64.tar.gz\nchecksums.txt\n' \
+		"$v" "$v" > "$STATE/assets-$tag"
 	: > "$GH_LOG"
 	if ! run "$repo" "$out" main "$v" > "$tmp/log3" 2>&1; then
 		echo "FAIL: already published: exited non-zero"
@@ -263,6 +288,12 @@ EOF
 		bad=1
 	elif grep -Eq '^release (create|delete|edit)' "$GH_LOG"; then
 		echo "FAIL: already published: touched the release: $(grep -E '^release (create|delete|edit)' "$GH_LOG")"
+		bad=1
+	elif [ "$(cat "$repo/dist/brig-$v-linux-amd64.tar.gz")" != "published" ]; then
+		echo "FAIL: already published: the release's archives were not put in dist"
+		bad=1
+	elif [ "$(cat "$repo/dist/checksums.txt")" != "published" ]; then
+		echo "FAIL: already published: checksums.txt was not replaced by the release's"
 		bad=1
 	fi
 
