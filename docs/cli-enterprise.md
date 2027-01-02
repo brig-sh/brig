@@ -844,15 +844,18 @@ body of a sandbox report, so the batch signature covers them:
 | --- | --- |
 | `brig_version` | The version `brig version` prints, of the agent's binary. |
 | `os`, `arch` | The platform of the binary, such as `linux` or `darwin`, and `amd64` or `arm64`. |
-| `os_version` | `PRETTY_NAME` of `/etc/os-release` on Linux, the product version on macOS. Only its first line and printable characters are sent, at most 64 of them. |
+| `os_version` | `PRETTY_NAME` of `/etc/os-release` on Linux, or of `/usr/lib/os-release` when the first cannot be read or names none; the product version on macOS. Only its first line and printable characters are sent, at most 64 of them. |
 | `cpus` | The logical CPUs the agent can use. |
 | `memory_mb` | The physical memory in MiB: `MemTotal` of `/proc/meminfo` on Linux, `hw.memsize` on macOS. |
 | `runtime.kind` | The runtime the agent found when it started, as `brig info` names it. |
 | `runtime.version` | The version number in the answer of the runtime's `--version`. The agent asks when it starts, again after an hour, and when the binary's path, size or modification time changes. When a question fails it asks again after a minute, and that wait doubles with each further failure up to an hour; while the binary is unchanged the last known version stays. It does not wait for the answer to send a report. |
 
 A field that cannot be read is left out, and so is `runtime` when the agent
-found none. The object names no user, home directory, path, host name, serial
-number, machine id, network address or environment variable.
+found none. So is `brig_version` or `runtime.version` when it holds anything
+but ASCII letters, digits and `.`, `-`, `+`, `_` and `~`, or is longer than 64
+characters. The object names no
+user, home directory, path, host name, serial number, machine id, network
+address or environment variable.
 
 The agent sends the object with the first report after the control plane asks
 for it, and again when a value changes. It looks for a change each time it sends
@@ -862,6 +865,12 @@ keeps the last one in memory only. If a report that carries the object fails,
 the next one goes without it until an answer asks again. The agent then sends
 the object again, changed or not, as it does when a control plane stops asking
 and later asks again.
+
+A control plane can ask for the object and still refuse the report that carries
+it, with a `4xx` other than `401`, `403`, `408`, `409` or `429`. The agent then
+holds the object back for 5 minutes, and twice as long after each further
+refusal, up to an hour. Its other reports go on as usual. A change of a value
+does not shorten the wait, and an accepted object ends it.
 
 ### `brig host enroll`
 

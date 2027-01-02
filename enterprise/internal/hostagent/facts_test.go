@@ -155,6 +155,90 @@ func TestOSVersionIsBoundedAndCleaned(t *testing.T) {
 	}
 }
 
+// A version word that is long or holds anything but version characters is
+// left out, not cut.
+func TestAVersionWordIsBoundedOrLeftOut(t *testing.T) {
+	// A word of n runes with the shape of a version.
+	word := func(n int) string { return "1.2.3-" + strings.Repeat("a", n-len("1.2.3-")) }
+	for name, c := range map[string]struct{ in, want string }{
+		"normal":             {"0.3.1-rc2", "0.3.1-rc2"},
+		"escape byte":        {"0.3.1\x1b[31m", ""},
+		"control character":  {"0.3.1\x01", ""},
+		"a path":             {"1.2.3/home/x", ""},
+		"a non-ASCII letter": {"1.2.3-é", ""},
+		"every allowed sign": {"1.2.3-rc.1+build_7~x", "1.2.3-rc.1+build_7~x"},
+		"65 runes":           {word(maxOSVersion + 1), ""},
+		"64 runes":           {word(maxOSVersion), word(maxOSVersion)},
+		"not UTF-8":          {"0.3.1\xff", ""},
+		"empty":              {"", ""},
+	} {
+		f := fakeFactReaders("linux", "amd64", "", "hull "+c.in)
+		f.version = c.in
+		h := &hostFacts{readers: f, rt: factsRuntime{kind: "hull", bin: "/usr/bin/hull"}}
+		h.refresh(time.Now())
+		got := h.read()
+		if got.BrigVersion != c.want {
+			t.Errorf("%s: brig_version = %q, want %q", name, got.BrigVersion, c.want)
+		}
+		if got.Runtime.Version != c.want {
+			t.Errorf("%s: runtime version = %q, want %q", name, got.Runtime.Version, c.want)
+		}
+	}
+}
+
+// TestOSReleaseFallsBackWhenTheFirstFileNamesNothing: an /etc/os-release that
+// can be read but holds no PRETTY_NAME does not end the search.
+func TestOSReleaseFallsBackWhenTheFirstFileNamesNothing(t *testing.T) {
+	dir := t.TempDir()
+	etc, lib := filepath.Join(dir, "etc"), filepath.Join(dir, "lib")
+	if err := os.WriteFile(etc, []byte("NAME=x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lib, []byte("PRETTY_NAME=\"Lib OS\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := releaseName([]string{etc, lib}); got != "Lib OS" {
+		t.Fatalf("releaseName = %q, want the name from the second file", got)
+	}
+}
+
+func TestOSReleaseFallsBackToUsrLib(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		etc, lib string // the PRETTY_NAME of each file, "" for no file
+		want     string
+	}{
+		{name: "only etc", etc: "Etc OS", want: "Etc OS"},
+		{name: "only usr/lib", lib: "Lib OS", want: "Lib OS"},
+		{name: "both", etc: "Etc OS", lib: "Lib OS", want: "Etc OS"},
+		{name: "neither"},
+	} {
+		dir := t.TempDir()
+		paths := []string{filepath.Join(dir, "etc"), filepath.Join(dir, "lib")}
+		for i, name := range []string{c.etc, c.lib} {
+			if name == "" {
+				continue
+			}
+			if err := os.WriteFile(paths[i], []byte("PRETTY_NAME=\""+name+"\"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f := fakeFactReaders("linux", "amd64", "", "")
+		f.osVersion = func() string { return releaseName(paths) }
+		got := encodeFacts(t, f, nil)
+		if c.want == "" {
+			if strings.Contains(got, "os_version") {
+				t.Errorf("%s: facts = %s, want no os_version", c.name, got)
+			}
+		} else if !strings.Contains(got, `"os_version":"`+c.want+`"`) {
+			t.Errorf("%s: facts = %s, want os_version %q", c.name, got, c.want)
+		}
+	}
+	if want := []string{"/etc/os-release", "/usr/lib/os-release"}; !slices.Equal(osReleasePaths, want) {
+		t.Errorf("paths = %q, want %q", osReleasePaths, want)
+	}
+}
+
 // readAtOnce is h.read(), failing the test when it waits.
 func readAtOnce(t *testing.T, h *hostFacts) controlroom.HostFacts {
 	t.Helper()

@@ -32,6 +32,15 @@ const (
 	reprobeAfter = time.Hour
 )
 
+// Waits before a host_facts block the control plane refused is sent again,
+// doubled with each refusal that follows. The reports go on without it
+// meanwhile, so it is apart from the wait after a failure, which any report
+// that succeeds ends.
+const (
+	minFactsBackoff = 5 * time.Minute
+	maxFactsBackoff = time.Hour
+)
+
 // A Registry names the sandboxes a node runs.
 type Registry interface {
 	// Running returns the containers running now, each with the name of the
@@ -73,7 +82,8 @@ type Reporter struct {
 	SkipSandboxes bool
 	// HostFacts, when set, reads the facts of the host. They go with a
 	// snapshot once the control plane has announced CapabilityHostFacts: the
-	// first time, and again when a value changes.
+	// first time, and again when a value changes. After a refusal they are
+	// held back, from minFactsBackoff up to maxFactsBackoff.
 	HostFacts func() HostFacts
 	Sources   []Source
 	// Runtime is reported with each sandbox, e.g. "hull" or "kubernetes".
@@ -109,11 +119,13 @@ type Reporter struct {
 	backoff time.Duration
 	next    time.Time
 
-	lastSnapshot   string    // the last full snapshot sent, as compared
-	lastSnapshotAt time.Time // when it was sent
-	takesHostFacts bool      // the last snapshot's answer announced them
-	lastHostFacts  string    // the last host facts sent, encoded; not kept in State
-	takesTerminal  bool      // the last snapshot's answer announced CapabilitySandboxTerminal
+	lastSnapshot   string        // the last full snapshot sent, as compared
+	lastSnapshotAt time.Time     // when it was sent
+	takesHostFacts bool          // the last snapshot's answer announced them
+	lastHostFacts  string        // the last host facts sent, encoded; not kept in State
+	takesTerminal  bool          // the last snapshot's answer announced CapabilitySandboxTerminal
+	factsBackoff   time.Duration // the wait after the last refusal, 0 once one is accepted
+	factsNext      time.Time     // when a refused block may go again
 }
 
 // Stats is what the reporter did.
@@ -346,7 +358,10 @@ func (r *Reporter) reportSnapshot(ctx context.Context, now time.Time) error {
 	}
 	key := string(compared)
 	r.mu.Lock()
-	takes := r.takesHostFacts && r.HostFacts != nil
+	// An answer goes on announcing the capability while the block is
+	// refused, so the wait is asked about apart from it. A change of the
+	// facts does not shorten it.
+	takes := r.takesHostFacts && r.HostFacts != nil && !now.Before(r.factsNext)
 	// Facts never sent do not wait for the next repeat.
 	due := key != r.lastSnapshot || now.Sub(r.lastSnapshotAt) >= snapshotEvery ||
 		takes && r.lastHostFacts == ""
@@ -380,7 +395,17 @@ func (r *Reporter) reportSnapshot(ctx context.Context, now time.Time) error {
 			r.mu.Lock()
 			r.takesHostFacts = false
 			r.lastHostFacts = ""
+			// A report that got no answer or a failing one says nothing
+			// against the block, so only a refusal holds it back.
+			var wait time.Duration
+			if isRefusal(err) {
+				wait = min(max(2*r.factsBackoff, minFactsBackoff), maxFactsBackoff)
+				r.factsBackoff, r.factsNext = wait, now.Add(wait)
+			}
 			r.mu.Unlock()
+			if wait > 0 {
+				r.logf("controlroom: the report with the host facts was refused; they are not sent again for %s", wait)
+			}
 		}
 		if terminals && refusesReport(err) {
 			// One that went back to a version without the key refuses the report
@@ -403,6 +428,9 @@ func (r *Reporter) reportSnapshot(ctx context.Context, now time.Time) error {
 	case host != nil:
 		r.lastHostFacts = encoded
 	}
+	if host != nil {
+		r.factsBackoff, r.factsNext = 0, time.Time{}
+	}
 	r.lastSnapshot, r.lastSnapshotAt = key, now
 	r.stats.Sandboxes += len(kept)
 	r.mu.Unlock()
@@ -415,6 +443,15 @@ func (r *Reporter) reportSnapshot(ctx context.Context, now time.Time) error {
 func refusesReport(err error) bool {
 	var se *StatusError
 	return errors.As(err, &se) && se.Status >= 400 && se.Status <= 499 && se.Status != http.StatusTooManyRequests
+}
+
+// isRefusal reports whether err is the deployment refusing what a report
+// holds: a 4xx it writes nothing for (see discards), other than a 401 or a
+// 403, which are about the key.
+func isRefusal(err error) bool {
+	var se *StatusError
+	return errors.As(err, &se) && discards(se.Status) &&
+		se.Status != http.StatusUnauthorized && se.Status != http.StatusForbidden
 }
 
 // pending is one event with where its line ends in its file.
