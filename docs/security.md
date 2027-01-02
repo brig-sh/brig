@@ -1326,6 +1326,10 @@ The warning is a look between two brig commands, not a guard:
 - The first look at a sandbox has nothing to compare against: the first
   command for it, and the first after an upgrade from a Brig that did not
   look. Whatever the guest had planted by then is recorded with no warning.
+- The looks are in `~/.brig/git-watch.json`. If that file does not parse, the
+  next command that records a look moves it aside, to
+  `git-watch.json.damaged-<UTC time>`, and says so, unless `-q` or `--json`
+  hides its warnings. The next look at every sandbox is then a first look.
 - A hook that is a symlink is recorded by where it points, not by what that
   file holds. After the first warning, the guest can change the file it
   points to, an ignored one in the working tree for instance, and no second

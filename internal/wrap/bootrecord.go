@@ -29,7 +29,7 @@ import (
 // the digest of the document as it was bound, not the file as it is now.
 //
 // A file of its own, for the reason networks.json gives: an older release
-// rewrites sessions.json with the fields it knows. Unlike sessions.json, every
+// rewrites sessions.json with the fields it knows. As for sessions.json, every
 // read-modify-write holds a lock on boots.json.lock. A host agent refuses to
 // contain a sandbox it has no record for, so a record lost to a race, such as
 // a removal of one sandbox writing back the file it read before another

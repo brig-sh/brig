@@ -94,6 +94,27 @@ while its sandbox exists. After you remove the sandbox, pass
 
 </details>
 
+### A damaged session index
+
+Brig keeps the guest home and the project of each session in
+`~/.brig/sessions.json`. If that file does not parse, the next run that
+records a session moves it aside, to
+`sessions.json.damaged-<UTC time>` in the same directory, and starts a new
+one. Brig names the new path on stderr, and never deletes that file or writes
+over it.
+
+Brig then has no record of the earlier sessions until each one runs again:
+
+- A session whose guest home you named needs `--home <dir>` on its next run.
+  Without it, the run uses the default home.
+- A guest home that Brig created is deleted before the next run of its
+  session, as above, if no sandbox of that name exists.
+
+To keep such a home, copy it out of `~/.brig/homes` before that run. Brig
+does not move or replace a `sessions.json` that it cannot read, for example
+because of its permissions. It says so on each run that cannot record its
+session.
+
 ## The project
 
 Name a directory on the run line:

@@ -10,6 +10,7 @@ import (
 	goruntime "runtime"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/brig-sh/brig/internal/notice"
 	"github.com/brig-sh/brig/internal/runtime"
@@ -71,11 +72,17 @@ import (
 // machine, or point two sandbox names at it, and it would carry a claim about
 // which sandbox owns it.
 //
-// Two brig processes recording at once can lose one of the two entries, since
-// each reads the file, edits its own key and writes the whole map back. The
-// cost is one restart for whichever session lost, which is the cost of not
-// having the index at all -- worth less than a lock file on the path every
-// boot takes.
+// Every change reads the file, edits its own key and writes the whole map
+// back, so each holds a lock on sessions.json.lock from before the read until
+// after the write: see updateEntries. Without it two brig processes that
+// record at once lose one of the two entries. A read takes no lock, since a
+// write replaces the file whole. An older brig takes none for its writes
+// either, and can still lose an entry that way.
+//
+// A change that finds the file damaged moves it aside under that lock and
+// starts a new one. What an older release kept under this name does not parse
+// as sessions either: see migrateSlugClaims, which a run reaches before it
+// records its session here.
 
 // sessionIndexName is the file, inside stateDir. legacyWorkspaceIndexName is
 // the sandbox-keyed file it replaces, kept as a name only so it can be
@@ -251,14 +258,126 @@ func writeStateFile(name string, v any) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-// readSessionIndex and writeSessionIndex are the session index's names for the
-// shared read and write above.
+// beforeStoreLock is called when a change is about to take the lock of a store,
+// so a test can change the store there, as another brig can.
+var beforeStoreLock = func() {}
+
+// storeClock is the time a damaged store is moved aside under, a variable so a
+// test can make two moves want one name.
+var storeClock = time.Now
+
+// updateEntries reads the map recorded under name, lets change edit it, and
+// writes it back when change reports that it did, all under an exclusive lock
+// beside the file, on the terms updateBoots gives.
+//
+// change sees what the file holds once the lock is held. Whatever its caller
+// read before that can be out of date, so change decides again and does not
+// write back what the caller read. It only edits the map: every other brig
+// that changes the store waits for it, so it asks no runtime and no person.
+// The lock is not reentrant, and no caller holds the lock of two stores, so
+// change must not change a store.
+//
+// A file that does not parse is moved aside, unlike a damaged boots.json, and
+// the change starts from an empty map. Left in place it would fail every
+// change from then on: no session would be recorded, and every run would
+// restart its sandbox. readIndex takes such a file for an empty one too, but
+// the write after it would replace the only copy of what the file held. warn
+// says where that went, once the lock is released, since a terminal can be
+// slow to take it.
+//
+// A file that is there and cannot be read fails the change and is left as it
+// is, and so is a damaged one that cannot be moved.
+func updateEntries[V any](name string, warn func(format string, a ...any), change func(index map[string]V) bool) error {
+	path, err := indexPath(name)
+	if err != nil {
+		return err
+	}
+	aside, err := changeEntries(path, name, change)
+	if aside != "" {
+		warn("%s", notice.Newf("%s did not parse, so brig moved it aside and starts a new one", path).
+			Note("what it held is in %s", aside))
+	}
+	return err
+}
+
+// changeEntries is updateEntries without the warning: it returns the path a
+// damaged file was moved to, and "" when none was, also beside an error.
+func changeEntries[V any](path, name string, change func(index map[string]V) bool) (aside string, err error) {
+	beforeStoreLock()
+	unlock, err := runtime.LockBeside(path)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	blob, err := readStateFile(name)
+	if err != nil {
+		return "", fmt.Errorf("%s cannot be read, so brig leaves it as it is: %w", path, err)
+	}
+	index := map[string]V{}
+	// A file of no bytes holds nothing to keep, so it is as one that is not
+	// there.
+	if len(blob) != 0 {
+		if perr := json.Unmarshal(blob, &index); perr != nil {
+			if aside, err = moveAside(path); err != nil {
+				return "", fmt.Errorf("%s does not parse (%w), and brig could not move it aside, so it stays as it is: %w", path, perr, err)
+			}
+			// The unmarshal can have filled in part of it before it failed.
+			index = map[string]V{}
+		}
+		// The JSON literal null, as in readIndex.
+		if index == nil {
+			index = map[string]V{}
+		}
+	}
+	if !change(index) {
+		return aside, nil
+	}
+	return aside, writeIndex(name, index)
+}
+
+// moveAside renames the damaged file at path to a name beside it that no file
+// has, and returns that name. Call it with the lock of path held: without it,
+// what is at path by then can be the file another brig has just written.
+//
+// A rename replaces what has the new name, which would be a file moved aside
+// earlier. So the name is taken first by creating it, which fails when it
+// exists, and the rename replaces only that empty file.
+func moveAside(path string) (string, error) {
+	// No colons, which some file systems and tools do not take in a name.
+	base := path + ".damaged-" + storeClock().UTC().Format("20060102T150405Z")
+	aside := base
+	for n := 2; ; n++ {
+		f, err := os.OpenFile(aside, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			_ = f.Close()
+			break
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return "", err
+		}
+		aside = fmt.Sprintf("%s-%d", base, n)
+	}
+	if err := os.Rename(path, aside); err != nil {
+		_ = os.Remove(aside)
+		return "", err
+	}
+	return aside, nil
+}
+
+// warnStderr is the warn of updateEntries for a change that has no Config to
+// say it through.
+func warnStderr(format string, a ...any) {
+	(&Config{Err: os.Stderr}).warnf(format, a...)
+}
+
+// readSessionIndex is the session index's name for the shared read above, and
+// updateSessionIndex for the shared change.
 func readSessionIndex() map[string]sessionEntry {
 	return readIndex[sessionEntry](sessionIndexName)
 }
 
-func writeSessionIndex(index map[string]sessionEntry) error {
-	return writeIndex(sessionIndexName, index)
+func updateSessionIndex(warn func(format string, a ...any), change func(index map[string]sessionEntry) bool) error {
+	return updateEntries(sessionIndexName, warn, change)
 }
 
 // dropLegacyWorkspaceIndex deletes the sandbox-keyed file this index replaces.
@@ -477,25 +596,39 @@ type RecordedSession struct {
 // the runtime does not have needs it, since forgetting the session is all
 // that rm does.
 func ForgetSandbox(vmName string) (bool, error) {
-	forgetGitWatch(func(name string) bool { return name != vmName })
+	// One lock after the other, and never both: the git watch index first.
+	forgetGitWatch(vmName, warnStderr, func(gitWatchEntry) bool { return true })
 	return dropSessionEntries(vmName)
 }
 
 // dropSessionEntries is ForgetSandbox without the look at the project's .git,
 // for a recreate, which removes the sandbox and keeps the session.
 func dropSessionEntries(vmName string) (bool, error) {
-	index := readSessionIndex()
-	dropped := false
-	for key, entry := range index {
-		if entry.Sandbox == vmName {
-			delete(index, key)
-			dropped = true
+	names := func(index map[string]sessionEntry) bool {
+		for _, entry := range index {
+			if entry.Sandbox == vmName {
+				return true
+			}
 		}
+		return false
 	}
-	if !dropped {
+	// Read first without the lock, as ForgetBoot does. An index that cannot be
+	// read names no sandbox here, so an rm on such a host still answers as it
+	// does for a sandbox with no entry.
+	if !names(readSessionIndex()) {
 		return false, nil
 	}
-	return true, writeSessionIndex(index)
+	dropped := false
+	err := updateSessionIndex(warnStderr, func(index map[string]sessionEntry) bool {
+		for key, entry := range index {
+			if entry.Sandbox == vmName {
+				delete(index, key)
+				dropped = true
+			}
+		}
+		return dropped
+	})
+	return dropped || err != nil, err
 }
 
 // runtimeKind is rt's kind, or "" when there is no runtime to name.
@@ -738,21 +871,28 @@ func PruneSessions(live []string) {
 	// that run just took, and the next command would record whatever the guest
 	// had planted by then with no warning. An entry left by a sandbox removed
 	// outside brig costs at most a warning about changes made since.
-	index := readSessionIndex()
-	if len(index) == 0 {
-		return
-	}
-	dropped := false
-	for key, entry := range index {
-		if !have[entry.Sandbox] {
-			delete(index, key)
-			dropped = true
+	gone := readSessionIndex()
+	for key, entry := range gone {
+		if have[entry.Sandbox] {
+			delete(gone, key)
 		}
 	}
-	if !dropped {
+	// As ForgetBoot, nothing to drop is nothing to lock.
+	if len(gone) == 0 {
 		return
 	}
-	_ = writeSessionIndex(index)
+	_ = updateSessionIndex(warnStderr, func(index map[string]sessionEntry) bool {
+		dropped := false
+		for key, was := range gone {
+			// Only the entry that was looked at. One recorded since is of a
+			// sandbox booted since, which live may be too old to name.
+			if entry, ok := index[key]; ok && entry == was {
+				delete(index, key)
+				dropped = true
+			}
+		}
+		return dropped
+	})
 }
 
 // rememberSession records what this run has just started: the ref it is filed
@@ -779,12 +919,19 @@ func (c *Config) rememberSession() {
 		Runtime:   runtimeKind(c.Runtime),
 		Place:     runtime.ContainerdPlace(runtimeKind(c.Runtime)),
 	}
-	index := readSessionIndex()
-	if index[key] == entry {
+	// Read first without the lock: a session brig already knows about is the
+	// ordinary case, and changes nothing.
+	if readSessionIndex()[key] == entry {
 		return
 	}
-	index[key] = entry
-	if err := writeSessionIndex(index); err != nil {
+	err := updateSessionIndex(c.warnf, func(index map[string]sessionEntry) bool {
+		if index[key] == entry {
+			return false
+		}
+		index[key] = entry
+		return true
+	})
+	if err != nil {
 		c.warnf("%s", notice.Newf("could not record %s as the workspace of %s: %v", c.Workspace, c.VMName, err).
 			Note("a later command that names no workspace falls back to the default one "+
 				"and restarts the sandbox"))
