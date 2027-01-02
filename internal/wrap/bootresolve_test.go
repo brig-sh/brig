@@ -2,10 +2,13 @@ package wrap
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/brig-sh/brig/internal/creds"
 	"github.com/brig-sh/brig/internal/runtime"
@@ -169,5 +172,106 @@ func TestEnsureRunningDoesNotResolveWithoutGenericBoot(t *testing.T) {
 	}
 	if rr.booted != nil && rr.booted.BootAssets != (runtime.BootAssets{}) {
 		t.Errorf("Run got boot assets for a profile that boots its own image: %+v", rr.booted.BootAssets)
+	}
+}
+
+// turnRuntime is a runtime whose resolve says that it began and waits to be let
+// go, as one that downloads does.
+type turnRuntime struct {
+	runtime.Runtime
+	began   chan struct{}
+	release chan struct{}
+	active  *atomic.Int32
+	most    *atomic.Int32
+}
+
+func (r turnRuntime) ResolveBootAssets(runtime.BootFetch, io.Writer, io.Writer) (runtime.BootAssets, error) {
+	if n := r.active.Add(1); n > r.most.Load() {
+		r.most.Store(n)
+	}
+	defer r.active.Add(-1)
+	r.began <- struct{}{}
+	<-r.release
+	return runtime.BootAssets{}, nil
+}
+
+func newTurnRuntime() turnRuntime {
+	return turnRuntime{Runtime: verifyRuntime{}, began: make(chan struct{}, 2), release: make(chan struct{}),
+		active: &atomic.Int32{}, most: &atomic.Int32{}}
+}
+
+// turnRun starts the boot-asset step of a run on r, and returns its error.
+func turnRun(r turnRuntime, ctx context.Context) <-chan error {
+	c := &Config{Err: &bytes.Buffer{}, Runtime: r, Verify: verify.Off, ctx: ctx}
+	c.Profile.GenericBoot = true
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.readyBootAssets()
+		done <- err
+	}()
+	return done
+}
+
+// Two runs of one process that boot from the directory brig chose resolve it
+// one after the other: the first may be downloading into it. A directory that
+// BRIG_BOOT_ASSETS names is never written, so there neither waits.
+func TestBootAssetsAreResolvedOneRunAtATime(t *testing.T) {
+	for _, named := range []bool{false, true} {
+		t.Run(map[bool]string{false: "chosen by brig", true: "named"}[named], func(t *testing.T) {
+			t.Setenv("BRIG_BOOT_ASSETS", "")
+			if named {
+				t.Setenv("BRIG_BOOT_ASSETS", t.TempDir())
+			}
+			r := newTurnRuntime()
+			first, second := turnRun(r, nil), turnRun(r, nil)
+			<-r.began
+			select {
+			case <-r.began:
+				if !named {
+					t.Error("both runs resolve at once")
+				}
+			case <-time.After(200 * time.Millisecond):
+				if named {
+					t.Error("a run waited for another, though nothing writes the directory")
+				}
+			}
+			close(r.release)
+			for _, done := range []<-chan error{first, second} {
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}
+			if most, want := r.most.Load(), map[bool]int32{false: 1, true: 2}[named]; most != want {
+				t.Errorf("%d runs resolved at once, want %d", most, want)
+			}
+		})
+	}
+}
+
+// A run whose context ends while it waits for the download of another stops at
+// once, and resolves nothing.
+func TestARunThatEndsStopsWaitingForAnothersBootAssets(t *testing.T) {
+	t.Setenv("BRIG_BOOT_ASSETS", "")
+	r := newTurnRuntime()
+	first := turnRun(r, nil)
+	<-r.began
+	ctx, end := context.WithCancelCause(context.Background())
+	second := turnRun(r, ctx)
+	why := errors.New("a kill ended the create")
+	end(why)
+	select {
+	case err := <-second:
+		if !errors.Is(err, why) {
+			t.Errorf("the second run ended with %v, want %v", err, why)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("the second run waits for the first though its context ended")
+	}
+	close(r.release)
+	if err := <-first; err != nil {
+		t.Error(err)
+	}
+	if most := r.most.Load(); most != 1 {
+		t.Errorf("%d runs resolved at once, want 1", most)
 	}
 }

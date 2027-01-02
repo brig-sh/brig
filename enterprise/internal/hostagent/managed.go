@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"runtime"
 	"slices"
 	"sync"
 	"time"
@@ -44,6 +45,17 @@ var managedCapabilities = []string{controlroom.CapabilitySandboxPolicy}
 // row asks. See run.
 var grantRefusals = map[string]bool{"manage_not_granted": true, "contain_not_granted": true}
 
+// maxActs bounds the creates, stops and removes that run at once: see actBound.
+// One over it waits its turn. See managedCommander.acts.
+var maxActs = actBound(runtime.NumCPU())
+
+// actBound is the bound for a host with cpus CPUs, one act for every four of
+// them. A start keeps several processes busy until the guest is up. The floor
+// of two keeps one slow create from holding up every other sandbox of a small
+// host, and the cap of 32 limits what a large one starts at once, as starts
+// share more than its CPUs.
+func actBound(cpus int) int { return min(max(cpus/4, 2), 32) }
+
 // maxManagedInFlight and maxHostInFlight bound the commands taken at once,
 // the first the managed commands and the second the host commands, a kill or
 // a credential revoke. A command delivered while its bound is reached is
@@ -53,9 +65,12 @@ var grantRefusals = map[string]bool{"manage_not_granted": true, "contain_not_gra
 // eight of them would keep out every stop and kill. Nor is one left for a
 // later poll, which would deliver it without its values. The terminal commands
 // have a bound of their own: see maxTerminalInFlight. So has the prepare of a
-// workspace, which takes minutes and holds a bundle on disk.
+// workspace, which takes minutes and holds a bundle on disk. The first is more
+// than maxActs, so that it never is what limits how many acts run: a command
+// that waits for its sandbox, or whose result is being posted, is in flight too.
+var maxManagedInFlight = maxActs + 8
+
 const (
-	maxManagedInFlight = 8
 	maxHostInFlight    = 8
 	maxPrepareInFlight = 4
 )
@@ -125,12 +140,13 @@ type managedRecord struct {
 // managedCommander takes a managed host's commands. It polls while the
 // managed gate is open and hands each command to a goroutine of its own, so
 // a slow stop does not hold up the poll or a kill of another sandbox. Two
-// commands for one sandbox run one after the other, and so do any two
-// creates, stops or removes. One that waits for another holds nothing a kill
-// needs, so a kill waits only for one of its own sandbox that has started,
-// and for any other kill or credential revoke, as those run one at a time
-// among themselves. A create of its own sandbox it ends first: see endCreate.
-// An exec holds up none of them once it has started.
+// commands for one sandbox run one after the other. Creates, stops and removes
+// of different sandboxes run at the same time, up to maxActs of them. One that
+// waits its turn holds nothing a kill needs, so a kill waits only for one of
+// its own sandbox that has started, and for any other kill or credential
+// revoke, as those run one at a time among themselves. A create of its own
+// sandbox it ends first: see endCreate. An exec holds up none of them once it
+// has started.
 //
 // A brig.host-command/v0 statement, a kill or a credential revoke, goes to
 // host, the commander a laptop uses, with its journal and its nonce store.
@@ -217,21 +233,44 @@ type managedCommander struct {
 	// terminals are the directories of those programs.
 	terminals *terminals
 
+	// The locks a command takes, in their order. None is taken while a later one
+	// is held:
+	//
+	//  1. acts, of its sandbox: a create, stop or remove only.
+	//  2. slots, one of them: a create, stop or remove only.
+	//  3. locks, of its sandbox: every command.
+	//  4. hostMu: a kill or a credential revoke only.
+	//  5. The turn to fetch and check the boot assets, inside the start of a
+	//     create: see bootAssetsTurn in internal/wrap. It is held through a
+	//     download, and the wait for it ends with the create.
+	//  6. The lock of one file or map that sandboxes share: mu, those of the
+	//     journals, of the leaser, of the stopper and of the terminals, and the
+	//     file locks of internal/wrap and internal/runtime. Each is held only
+	//     while that file or map is read and changed, never through a start, a
+	//     wait for a guest, a request or a post. No two are held at once, but for
+	//     slug-claims.json before sessions.json: see migrateSlugClaims in
+	//     internal/wrap.
+	//
+	// A kill takes only 3, 4 and 6, and nothing that waits for another sandbox
+	// holds the 3 of its own, but for a create that waits for 5, which the kill
+	// ends first. So a kill waits for no create, stop or remove of another
+	// sandbox.
+
+	// acts runs the creates, stops and removes of one sandbox one after the
+	// other, before they wait for a slot: several commands for one sandbox would
+	// otherwise hold slots that other sandboxes wait for.
+	acts keyedLocks
+	// slots bounds how many creates, stops and removes run at once. A create
+	// holds its slot through its start and its wait for the guest. A slot is
+	// taken before the sandbox's lock, never after, so a command that waits here
+	// does not hold up a kill of its own sandbox. A host command takes none, so a
+	// kill does not wait for slow stops or slow boots of other sandboxes.
+	slots actSlots
 	locks keyedLocks
 	// hostMu runs one host command at a time: host's nonce store reads and
 	// rewrites one file for each check, and two at once could lose a nonce. It
 	// orders no post, so it is released before one.
 	hostMu sync.Mutex
-	// actMu runs one create, stop or remove at a time, whatever its sandbox:
-	// each reads and rewrites whole files that every sandbox shares, such as
-	// the session index, and two at once could lose one's change. A create
-	// holds it through its start too, since the start writes the session index
-	// once the runtime has booted the sandbox, before the wait for the guest.
-	// It is taken before the sandbox's lock, never after, so one that waits
-	// here does not hold up a kill of its own sandbox. A host command does not
-	// take it, so a kill does not wait for a slow stop or a slow boot of
-	// another sandbox.
-	actMu sync.Mutex
 
 	// mu guards the commands in flight, by id, the count of each class, the
 	// creates in progress, by sandbox, and unjournaled.
@@ -492,7 +531,7 @@ func (m *managedCommander) beganAt(cmd hoststmt.ManagedCommand, prev managedEntr
 }
 
 // beginCreate notes a create, begun at began, as in progress. The caller has
-// not waited for actMu yet: a kill that comes while the create waits there
+// not waited for its turn yet: a kill that comes while the create waits there
 // must find it, or it would be refused as of an unknown sandbox and the create
 // would then boot. A create that registerCreates noted already keeps its one
 // entry, ended if a kill ended it since. It returns nil when another create of
@@ -562,7 +601,7 @@ func (m *managedCommander) createOf(sandbox string) *runningCreate {
 
 // endUnjournaled journals r as accepted and done, failed, in one append, when a
 // kill or a credential revoke ended it before the journal held it: while the
-// in-flight bound held it back, while it waited for actMu, or when the journal
+// in-flight bound held it back, while it waited its turn, or when the journal
 // could not be read for it, also while the goroutine that met the read error
 // has yet to return. The caller does so before it answers the kill. An agent
 // that died after that answer would otherwise leave a create that the next one
@@ -1107,7 +1146,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	}
 	// Read before any lock: an id is in flight only once, so no other command
 	// writes its line meanwhile, and an answer the journal holds does not
-	// wait for another sandbox's stop.
+	// wait for other sandboxes' stops.
 	prev, seen, err := m.journal.find(id)
 	if err != nil {
 		// Whether the command was done is not known, and a result would say
@@ -1147,13 +1186,15 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 			creating.taken = true
 			m.mu.Unlock()
 		}
-		// Before the sandbox's lock: see actMu.
-		m.actMu.Lock()
+		// Before the sandbox's lock: see acts and slots.
+		releaseSandbox := m.acts.lock(cmd.Sandbox)
+		releaseSlot := m.slots.take()
 		releaseAct = sync.OnceFunc(func() {
 			if creating != nil {
 				m.createDone(cmd.Command)
 			}
-			m.actMu.Unlock()
+			releaseSlot()
+			releaseSandbox()
 		})
 		defer releaseAct()
 	}
@@ -1164,7 +1205,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	if creating != nil {
 		creating.turned = true
 	}
-	// Judged again now that both locks are held: the wait for them can
+	// Judged again now that it is the command's turn: the wait for it can
 	// outlast not_after, and nothing may run past it.
 	expired = expired || cmd.Expired(m.now())
 	entry := managedEntry{ID: id, Kind: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce, NotAfter: cmd.NotAfter}
@@ -1296,10 +1337,10 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	if errors.Is(ended, errCreateEnded) && !res.Confirmed {
 		creating.answer = res.Detail
 	}
-	// Both locks are released before the result is posted, so that no other
-	// command waits for the deployment to answer. The next create, stop or
-	// remove of this sandbox waits for the sandbox's lock while it holds actMu,
-	// so that lock held through the post would hold up those of every sandbox.
+	// The slot and the locks are released before the result is posted, so that no
+	// other command waits for the deployment to answer. The next create, stop or
+	// remove of this sandbox waits for the sandbox's lock while it holds a slot,
+	// so that lock held through the post would hold up those of other sandboxes.
 	// It is held until the done line is written and the record of a removed
 	// sandbox is gone: a create of the name writes a new one.
 	releaseAct()
@@ -1390,7 +1431,7 @@ func (m *managedCommander) unjournaledResult(id string) (managedResult, bool) {
 }
 
 // act runs a create, a stop or a remove and words its result. The caller
-// holds actMu and the sandbox's lock.
+// holds a slot and the sandbox's lock.
 func (m *managedCommander) act(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord) managedResult {
 	switch cmd.Kind {
 	case hoststmt.ManagedCreate:
@@ -1487,6 +1528,19 @@ func peekManaged(stmt []byte) managedClaim {
 	var c managedClaim
 	_ = json.Unmarshal(stmt, &c)
 	return c
+}
+
+// actSlots is maxActs slots. The zero value is ready to use.
+type actSlots struct {
+	once sync.Once
+	held chan struct{}
+}
+
+// take waits for a slot and returns its release.
+func (s *actSlots) take() func() {
+	s.once.Do(func() { s.held = make(chan struct{}, maxActs) })
+	s.held <- struct{}{}
+	return func() { <-s.held }
 }
 
 // keyedLocks is one mutex for each key in use, dropped once no one holds or

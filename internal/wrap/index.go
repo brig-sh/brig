@@ -274,8 +274,9 @@ var storeClock = time.Now
 // read before that can be out of date, so change decides again and does not
 // write back what the caller read. It only edits the map: every other brig
 // that changes the store waits for it, so it asks no runtime and no person.
-// The lock is not reentrant, and no caller holds the lock of two stores, so
-// change must not change a store.
+// The lock is not reentrant, so change must not change a store. Only
+// migrateSlugClaims holds the lock of two stores, slug-claims.json before
+// sessions.json.
 //
 // A file that does not parse is moved aside, unlike a damaged boots.json, and
 // the change starts from an empty map. Left in place it would fail every

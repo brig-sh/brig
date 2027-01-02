@@ -624,9 +624,10 @@ func TestManagedSlowStopDoesNotBlockThePoll(t *testing.T) {
 	}
 }
 
-// Two removes of different sandboxes delivered in one poll do not overlap:
-// each rewrites files both share, and one's change could be lost.
+// Two removes of different sandboxes delivered in one poll do not overlap when
+// the bound is one: the second waits its turn, and is then run.
 func TestManagedRemovesOfDifferentSandboxesDoNotOverlap(t *testing.T) {
+	boundActs(t, 1)
 	m := newManagedCmdEnv(t)
 	var active, overlaps atomic.Int32
 	m.cfg.contain.remove = func(string, func() string) readBack {
@@ -756,12 +757,13 @@ func (m *managedCmdEnv) killOf(t *testing.T, id, sandbox string) controlroom.Com
 	return delivered(id, stmt, m.signer.Sign(stmt))
 }
 
-// whileStopHangs runs the agent with a stop of ubuntu@build-1 that hangs,
-// delivers queued behind it, calls then once those have had many polls' time
+// whileStopHangs runs the agent, bound to one act at a time, with a stop of
+// ubuntu@build-1 that hangs, delivers queued behind it, calls then once those have had many polls' time
 // to reach their locks, and waits for cond. The stop hangs until cond held or
 // the wait for it ran out.
 func (m *managedCmdEnv) whileStopHangs(t *testing.T, queued []controlroom.Command, then func(), cond func() bool) {
 	t.Helper()
+	boundActs(t, 1)
 	m.release = make(chan struct{})
 	m.deliver(m.managedNamed(cid("hung"), hoststmt.ManagedStop, "build-1"))
 	done, cancel := m.start(t)
@@ -885,6 +887,7 @@ func (m *managedCmdEnv) dropManage(t *testing.T) bool {
 // delivers it again once the gate opens. The stop, already started, is
 // answered.
 func TestManagedQueuedWhenTheGateClosesIsNotRun(t *testing.T) {
+	boundActs(t, 1)
 	m := newManagedCmdEnv(t)
 	m.mr.lifetime = 10 * time.Minute
 	m.release = make(chan struct{})
@@ -1588,6 +1591,7 @@ func TestManagedJournalIsPrunedWhileRunning(t *testing.T) {
 // neither run nor answered, and nothing is journaled for it: the next agent
 // gets it again. The stop, already started, finishes.
 func TestManagedQueuedWhenTheAgentStopsIsNotRun(t *testing.T) {
+	boundActs(t, 1)
 	m := newManagedCmdEnv(t)
 	m.release = make(chan struct{})
 	m.deliver(m.managedNamed(cid("slow"), hoststmt.ManagedStop, "build-1"))
@@ -1835,6 +1839,7 @@ func (*hangingPost) AppendCommandOutput(context.Context, string, int64, []byte) 
 // the second does not wait for the sandbox while it holds the lock every
 // create, stop and remove needs.
 func TestManagedHungPostHoldsUpNoOtherCommand(t *testing.T) {
+	boundActs(t, 1)
 	m := newManagedCmdEnv(t)
 	client := &hangingPost{hung: cid("first"), posted: make(chan string, 3), release: make(chan struct{})}
 	mc := m.bareCommander(t, client)
@@ -1865,6 +1870,7 @@ func TestManagedHungPostHoldsUpNoOtherCommand(t *testing.T) {
 // its sandbox runs and is answered, and so are a stop and a kill of another
 // sandbox after it. The command is journaled before its post, and runs once.
 func TestManagedHungPostOfAKillHoldsUpNoOtherCommand(t *testing.T) {
+	boundActs(t, 1)
 	for _, op := range []string{hoststmt.OpKill, hoststmt.OpRevokeCredentials} {
 		t.Run(op, func(t *testing.T) {
 			c := newCreateEnv(t)
@@ -2115,6 +2121,7 @@ func TestManagedHostCommandQueuedWhenTheAgentEndsWithNoSignalIsRun(t *testing.T)
 // each of them pending. A create that waits then still boots nothing, as no
 // agent is left to take a kill for its sandbox.
 func TestManagedQueuedWhenTheAgentEndsWithNoSignalIsRun(t *testing.T) {
+	boundActs(t, 1)
 	c := newCreateEnv(t)
 	c.leaseWith(policyEntry("web", 1, webSpec))
 	c.created(t, "build-1", "build-2", "build-3")

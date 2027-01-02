@@ -184,3 +184,52 @@ func TestACorruptClaimIndexDoesNotBreakARun(t *testing.T) {
 		t.Errorf("a corrupt claim index failed the run: %v", err)
 	}
 }
+
+// Two names that land on one sandbox look for its owner at once, and both find
+// none. The one that gets the lock second is refused all the same.
+func TestANameClaimedOnTheWayToTheLockIsRefused(t *testing.T) {
+	isolateState(t)
+	first := mustLoad(t, Options{Name: "acme-corp"})
+	second := mustLoad(t, Options{Name: "Acme Corp"})
+	if first.VMName != second.VMName {
+		t.Fatalf("the names land on %s and %s, want one sandbox", first.VMName, second.VMName)
+	}
+	onceBeforeStoreLock(t, func() {
+		if err := first.claimSlug(); err != nil {
+			t.Errorf("the first name was refused: %v", err)
+		}
+	})
+	if err := second.claimSlug(); err == nil || !strings.Contains(err.Error(), `"acme-corp"`) {
+		t.Errorf("the second name got %v, want a refusal that names the first", err)
+	}
+	if got := readIndex[string](slugClaimIndexName)[first.VMName]; got != "acme-corp" {
+		t.Errorf("the sandbox is claimed by %q, want the first name", got)
+	}
+}
+
+// Two first commands after an upgrade both find an older release's claims under
+// the session index's name. By the time the second gets the locks, the first
+// has carried them over, claimed its sandbox and recorded its session, and the
+// second must neither delete that session nor put the old claims back.
+func TestASecondMigrationKeepsWhatTheFirstRunRecorded(t *testing.T) {
+	dir := isolateState(t)
+	body := `{"brig-claude-code-old": "old"}`
+	if err := os.WriteFile(filepath.Join(dir, sessionIndexName), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	first := mustLoad(t, Options{Name: "first"})
+	onceBeforeStoreLock(t, func() {
+		if err := first.claimSlug(); err != nil {
+			t.Errorf("the first run was refused: %v", err)
+		}
+		first.rememberSession()
+	})
+	migrateSlugClaims()
+	if got := WorkspaceOfSandbox(first.VMName); got != first.Workspace {
+		t.Errorf("the first run's session is recorded with the home %q, want %q", got, first.Workspace)
+	}
+	claims := readIndex[string](slugClaimIndexName)
+	if len(claims) != 2 || claims["brig-claude-code-old"] != "old" || claims[first.VMName] != "first" {
+		t.Errorf("the claims are %v, want the old one and the first run's", claims)
+	}
+}
