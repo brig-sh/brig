@@ -815,7 +815,7 @@ func TestTheMarkOfAFailedV1Create(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(v.stateDir, "boots.json"), []byte(blob), 0o600); err != nil {
 			t.Error(err)
 		}
-		wrap.PruneBoots(nil)
+		wrap.PruneBoots(nil, time.Now())
 		if !wrap.BootRecords()[managedSandbox].NoHostCredentials {
 			t.Error("brig ls dropped the mark")
 		}

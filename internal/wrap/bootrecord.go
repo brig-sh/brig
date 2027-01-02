@@ -401,7 +401,13 @@ func forgetBootOf(name string, bootedAt time.Time) {
 // that it holds no credential of the host, and a host agent cannot tell a
 // person's sandbox while it boots. brig rm, the next boot of the name and the
 // host agent's cleanup of a failed create drop such a record.
-func PruneBoots(keep []string) {
+//
+// So does the record of a boot made at or after listed, the moment the caller
+// asked the runtime for keep. That sandbox was started while the list was read,
+// or after it, so the list could not name it. Dropped then, a host agent that
+// started it finds no boot to bind its create to and fails the create, and a
+// kill or a credential revoke of the sandbox is refused as of one unknown.
+func PruneBoots(keep []string, listed time.Time) {
 	// As ForgetBoot, nothing recorded is nothing to lock.
 	if len(BootRecords()) == 0 {
 		return
@@ -409,7 +415,7 @@ func PruneBoots(keep []string) {
 	_ = updateBoots(func(all map[string]BootRecord) bool {
 		pruned := false
 		for name, rec := range all {
-			if rec.BootedAt.IsZero() || rec.Replacing {
+			if rec.BootedAt.IsZero() || rec.Replacing || !rec.BootedAt.Before(listed) {
 				continue
 			}
 			if !slices.Contains(keep, name) {

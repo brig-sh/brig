@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/brig-sh/brig/internal/creds"
 	"github.com/brig-sh/brig/internal/profile"
@@ -349,7 +350,7 @@ func TestARestartThatFailsKeepsTheCredentialsOut(t *testing.T) {
 		// It sees no sandbox while the image is checked.
 		"after a brig ls": func(g *sourceGuest, c *Config) {
 			g.runErr = refused
-			g.onRemove = func() { PruneSessions(nil); PruneBoots(nil) }
+			g.onRemove = func() { PruneSessions(nil); PruneBoots(nil, time.Now()) }
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -468,7 +469,7 @@ func TestAMarkIsNotPrunedBeforeTheBoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	PruneSessions(nil)
-	PruneBoots(nil)
+	PruneBoots(nil, time.Now())
 	g.exists, g.running = true, true
 	if !load(Options{}).NoHostCredentials {
 		t.Error("brig ls during the pull dropped the mark, and a run would pass the sandbox credentials")
@@ -482,7 +483,7 @@ func TestAMarkIsNotPrunedBeforeTheBoot(t *testing.T) {
 	if _, err := bringUp(load(Options{NoHostCredentials: true})); err != nil {
 		t.Fatal(err)
 	}
-	PruneBoots(nil)
+	PruneBoots(nil, time.Now())
 	if n := len(BootRecords()); n != 0 {
 		t.Errorf("%d records are left of a sandbox that booted and is gone", n)
 	}
