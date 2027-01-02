@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -16,7 +16,7 @@ import (
 
 // expireWhenReady makes the deadline of every agent call in this test fall
 // as soon as the file ready exists, which the stand-in for hull writes once
-// it has set its trap.
+// it catches the signal.
 //
 // The tests used to shorten agentCallTimeout to half a second instead. On a
 // loaded machine the shell had not reached its trap by then, the signal
@@ -108,38 +108,57 @@ func (d *readyDeadline) Err() error {
 // signalHull writes a stand-in for hull that hangs in exec, the way a real
 // one does while it waits for the guest's agent, and writes TERM to termed
 // if it is sent SIGTERM. SIGKILL cannot be caught, so termed stays absent
-// when hull is killed outright. The trap is set first and ready written
-// after it, so a test can tell a hull killed outright from one signalled
-// before it could catch anything. The sleep it waits on is killed at
-// cleanup, since a hull killed outright leaves it behind.
+// when hull is killed outright. It catches SIGTERM first and writes ready
+// after that, so a test can tell a hull killed outright from one signalled
+// before it could catch anything.
+//
+// The stand-in is this test binary and not a shell with a trap. A shell that
+// gets the signal just before it blocks in wait runs the trap only when wait
+// returns. The backstop killed it by then, and about one run in a thousand
+// said that no SIGTERM was sent.
 func signalHull(t *testing.T) (bin, termed, ready string) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell stand-in is not portable to windows")
 	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 	dir := t.TempDir()
 	bin, termed, ready = filepath.Join(dir, "hull"), filepath.Join(dir, "termed"), filepath.Join(dir, "ready")
-	pidFile := filepath.Join(dir, "sleep.pid")
 	script := "#!/bin/sh\n" +
-		"trap 'echo TERM > \"" + termed + "\"; [ -n \"$pid\" ] && kill $pid; exit 143' TERM\n" +
-		": > '" + ready + "'\n" +
-		"sleep 300 &\n" +
-		"pid=$!\n" +
-		"echo $pid > '" + pidFile + "'\n" +
-		"wait $pid\n"
+		signalHullDir + "='" + dir + "' exec '" + self + "' -test.run='^TestSignalHullHelperProcess$'\n"
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		b, err := os.ReadFile(pidFile)
-		if err != nil {
-			return
-		}
-		if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
-			_ = syscall.Kill(pid, syscall.SIGKILL)
-		}
-	})
 	return bin, termed, ready
+}
+
+// signalHullDir names the directory that TestSignalHullHelperProcess writes
+// to, and makes it act as the stand-in.
+const signalHullDir = "BRIG_TEST_SIGNAL_HULL_DIR"
+
+// TestSignalHullHelperProcess is the stand-in of signalHull, and no test.
+func TestSignalHullHelperProcess(t *testing.T) {
+	dir := os.Getenv(signalHullDir)
+	if dir == "" {
+		t.Skip("run by signalHull")
+	}
+	term := make(chan os.Signal, 1)
+	signal.Notify(term, syscall.SIGTERM)
+	if err := os.WriteFile(filepath.Join(dir, "ready"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-term:
+		if err := os.WriteFile(filepath.Join(dir, "termed"), []byte("TERM\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		os.Exit(143)
+	case <-time.After(5 * time.Minute):
+		t.Fatal("nobody ended the stand-in")
+	}
 }
 
 // trapWasSet fails the test unless signalHull's stand-in had set its trap
